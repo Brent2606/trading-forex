@@ -11,6 +11,14 @@ point, 10 cents of gold, a cent of silver or oil):
   open_by_server_hour  the spread in the first minute of each hour (what an entry on the hour pays)
   commission_pips, slip_pips, the swap per night as a share of the price, group and home session
 
+Two things the first real export taught (28 November 2026):
+  - this broker's hourly history only starts in 2015 or 2016; before that the "hourly" series holds
+    one bar a day. Those older bars are left out: the hourly history starts at the first month
+    after which every month has at least 200 bars;
+  - the spread measurement of one market can fail when its ticks are not in yet. A second, small
+    script (mt5/NeonfxSpreads.mq5) measures the named markets again and writes spreads_extra.csv,
+    which replaces their rows here.
+
 Checks, each of which must pass before the data is used:
   - the server keeps "New York time + 7 hours" (as for currencies), also in the weeks in which
     the United States and Europe are on different sides of a clock change: the busiest hour of
@@ -49,6 +57,15 @@ DAYS = ['MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY', 'SUN
 def true_range(df):
     pc = df['close'].shift(1)
     return pd.concat([df['high'] - df['low'], (df['high'] - pc).abs(), (df['low'] - pc).abs()], axis=1).max(axis=1)
+
+
+def hourly_start(h1):
+    """The first month from which the history really is hourly: after it no month has fewer than 200 bars
+    (a month of daily bars has about 21, a month of hourly bars 300 to 500). The running month is not judged."""
+    per_month = h1.groupby(h1.index.tz_localize(None).to_period('M')).size()
+    sparse = np.flatnonzero(per_month.to_numpy()[:-1] < 200)
+    first = per_month.index[sparse[-1] + 1] if len(sparse) else per_month.index[0]
+    return first.start_time.tz_localize('UTC')
 
 
 def check_bars(name, df, kind):
@@ -125,6 +142,11 @@ def main(src, dst):
     for sub in ('hourly', 'daily', 'm15'):
         os.makedirs(os.path.join(dst, sub), exist_ok=True)
     sp = pd.read_csv(os.path.join(src, 'spreads.csv'))
+    extra = os.path.join(src, 'spreads_extra.csv')
+    if os.path.exists(extra):   # markets measured again by mt5/NeonfxSpreads.mq5
+        again = pd.read_csv(extra)
+        sp = pd.concat([sp[~sp['pair'].isin(again['pair'].unique())], again])
+        print(f"spread measured again for: {', '.join(sorted(again['pair'].unique()))}")
     ses = pd.read_csv(os.path.join(src, 'sessions.csv'))
 
     problems = 0
@@ -145,6 +167,12 @@ def main(src, dst):
         h1 = raw.copy()
         h1.index = server_to_utc(h1['time'])
         h1 = h1[h1.index.notna()]
+        start = hourly_start(h1)
+        if start > h1.index[0]:
+            older = int((h1.index < start).sum())
+            print(f'  the hourly history really starts in {start:%Y-%m}: {older} older bars (about one a day since {h1.index[0]:%Y}) are left out')
+            h1 = h1[h1.index >= start]
+            raw = raw[raw['time'].isin(h1['time'])]
         problems += not check_bars(name, h1, 'hourly')
         d1.index = pd.DatetimeIndex(pd.to_datetime(d1['time'], unit='s', utc=True)).normalize()
         d1 = d1[d1.index.dayofweek < 5]

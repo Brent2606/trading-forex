@@ -121,6 +121,18 @@ def main(folder, spreads):
     print('Per entry hour (broker clock): trades a seed, side worth, cost')
     g = two.groupby('hour')
     print(' '.join(f'{int(h):02d}: {len(x) / len(seeds):.0f} {x["direction"].mean():+.3f} {x["cost"].mean():.3f} |' for h, x in g if len(x) >= 30 * len(seeds)))
+    # Buys and sells apart. A gain that sat in buys just after the rollover would smell of the bid-price trap
+    # (the bid is still low while the spread is wide, and recovers by itself).
+    print('Buys and sells apart: trades a seed, side worth')
+    for name, sel in (('all hours', two['hour'] >= 0), ('hours 02-04', two['hour'].between(2, 4)), ('hours 05 and later', two['hour'] >= 5)):
+        part = two[sel]
+        print(f'  {name:<20}' + ' · '.join(f'{label} {len(x) / len(seeds):.0f} {x["direction"].mean():+.3f}R (t {tval(x["direction"]):+.1f})'
+                                         for label, x in (('buys', part[part['side'] == 1]), ('sells', part[part['side'] == -1]))))
+    print('Per block of years, what choosing the side was worth (per-day t) and what a trade cost:')
+    for name, sel in ((f'up to {SPLIT}', two['day'].dt.year <= SPLIT), (f'after {SPLIT}', two['day'].dt.year > SPLIT), ('2024 and later', two['day'].dt.year >= 2024)):
+        part = two[sel]
+        dd = part['direction'].groupby(part['day']).sum() / len(seeds)
+        print(f'  {name:<16}{part["direction"].mean():+.3f}R (t {tval(dd):+.2f}) · cost {part["cost"].mean():.3f}R · {len(part) / len(seeds):.0f} trades a seed')
     d = two['direction']
     daily_dir = d.groupby([two['day']]).sum() / len(seeds)
     print(f'All of it: choosing the side is worth {d.mean():+.3f}R a trade (per-day t {tval(daily_dir):+.2f}); a trade costs {two["cost"].mean():.3f}R')

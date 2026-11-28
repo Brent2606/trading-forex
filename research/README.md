@@ -356,6 +356,24 @@ in one test round out of three, so:
 A cell that clears all five is a candidate; it then has to hold with neighbouring settings
 before anything is proposed for the bot. A t-value between 2 and 3 is a lead, not a result.
 
+**What the export showed (28 November 2026, written down before any test was run on it).**
+- All fifteen markets exist under these names. The broker's hourly history for them only starts
+  in 2015 or 2016 (silver: April 2017); before that the "hourly" series holds one bar a day.
+  The importer leaves those older bars out, by a fixed rule: the history starts at the first
+  month after which every month has at least 200 bars. That leaves 10 to 12 years of hourly
+  bars, so the model's unseen years run from early 2020 (two years up to 2021, five after) and
+  the pattern rules have three of the four periods to be judged on: all three must be positive.
+- AUS200 has under two years of history and is left out, as the six-year rule says.
+- The ticks of DE40 did not arrive in time (a time-out in MetaTrader); its spread was measured
+  again with `mt5/NeonfxSpreads.mq5`, the same way.
+- Index swaps are steep: about 5.5% a year on top of the benchmark rate on either side (a long
+  US500 position pays close to 10% a year). It only touches pattern 7, the one rule that holds
+  overnight.
+- One lot of oil is 100 barrels here, so "7 dollars a lot, to be safe" comes to 7 cents a
+  barrel on a 2-cent spread. That is almost certainly more than the broker charges (its general
+  help text says commission is for currencies and metals only). The rule stands for the
+  verdict as written; the cost table shows oil both ways.
+
 ## Four traps this folder already fell into
 
 1. **Asking the data source for "all" daily history returns monthly bars.** The first trend
@@ -411,6 +429,7 @@ docker run --rm -e SPREADS=/work/icm/spreads.json -v /opt/neonfx-research:/work 
 ./fx_matched.sh                           # direction or cheap moments? the same runs with two more yardsticks
 
 # gold, oil and stock indices: run mt5/NeonfxExportMarkets.mq5 in MetaTrader 5, copy MQL5/Files/neonfx_markets/* to mkt_raw/
+# (mt5/NeonfxSpreads.mq5 measures the spread of named markets again when their ticks came too late)
 docker run --rm -v /opt/neonfx-research:/work -w /work neonfx-research python icm_import_markets.py mkt_raw mkt
 ./markets_icm.sh                          # costs against the hourly move, the pattern rules, the learning model, the verdict
 ```
