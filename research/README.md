@@ -534,6 +534,28 @@ test rounds. A cell clears the bar only if
 a per-day t of about 1 for an edge of 0.03R; only an edge of 0.08R or more can reach 2.5 here.
 If no cell clears the bar, this line of research is closed.
 
+**Result (28 November 2026, `cheap_icm.sh`, `cheap_verdict.log`): no counted cell clears the bar.**
+The judged years ran from February 2016 (where the hourly history starts) to December 2019.
+
+| Counted cell, average of three seeds | Per trade after costs | Per-day t | Checks passed |
+| --- | --- | --- | --- |
+| M1, most confident 10% (1,858 trades a seed) | −0.024R | −1.1 | none |
+| M1, most confident 5% | −0.037R | −1.3 | none |
+| M2, most confident 10% (1,056 trades a seed) | +0.004R | +0.1 | none |
+| M2, most confident 5% | +0.031R | +0.6 | 5 only |
+
+As fixed beforehand, this line is closed. M2 again buys almost only (85-90%), and its sells
+lose about 0.19R: stock indices rising, not skill. What choosing the side was worth (M1,
+most confident 10%): +0.040R (per-day t +2.0), against a cost of 0.063R at the chosen moments -
+lower than in step 3 (0.077R), still more than the skill.
+
+For information only (a bucket that does not count): M1's most confident 1%, about 150
+trades a seed in four years, made +0.122R (per-day t +1.9), positive in both halves for every
+seed, and choosing its side was worth +0.18R (t +2.9). It fails the bar twice (t below 2.5,
+and −0.03R with doubled costs), it trades once a week, and it is one bucket out of sixteen
+printed: the same shape as the stacking candidate that turned out to be luck. It is written
+down here, not followed.
+
 ## Four traps this folder already fell into
 
 1. **Asking the data source for "all" daily history returns monthly bars.** The first trend
