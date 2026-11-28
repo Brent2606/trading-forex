@@ -20,7 +20,9 @@ import sys
 import numpy as np
 import pandas as pd
 
-BAR_T = 3.0
+BAR_T = float(os.environ.get('BAR_T', 3.0))
+# BUCKETS=10,5 judges only those buckets (the others are printed for information).
+BUCKETS = [int(x) for x in os.environ.get('BUCKETS', '10,5,2,1').split(',')]
 
 
 def load(path):
@@ -96,8 +98,10 @@ def main(folder, split=2021):
                     print(f'          choosing the side is worth {direction.mean():+.3f}R (per-day t {tval(daily_dir):+.2f}); a trade at the moments the model picks costs {-(two["r"] + two["other"]).mean() / 2:.3f}R on either side')
             print(f'          same sides at random {same.mean():+.3f}R, model minus that {edge:+.3f}R (t {edge_t:+.2f}) · doubled costs {stress_r:+.3f}R · '
                   f'checks 1-5: {" ".join("yes" if c else "NO" for c in checks)}' + ('  <== CANDIDATE' if all(checks) else ''))
-            if all(checks):
+            if all(checks) and bucket in BUCKETS:
                 candidates.append(f'{setting}, top {bucket}%')
+            elif all(checks):
+                print('          (clears the checks, but this bucket does not count in this test)')
             elif t_all >= 2 and checks[1]:
                 print('          a lead (t between 2 and 3), not a result')
     print('\nCells that clear the bar: ' + (', '.join(candidates) if candidates else 'none'))

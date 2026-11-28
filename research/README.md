@@ -516,6 +516,11 @@ every month), and only after that could anything be proposed for the bot.
   a stress run with doubled spreads and slippage, the same yardsticks.
 - Only four cells count: the most confident 10% and 5% of M1 and M2 (the largest samples; the
   2% and 1% buckets are printed for information only).
+- Amended before the first run (found while writing the code): the clock feature "habit" (each
+  market's average move at this hour over the last three years) is left out, because when
+  judging backwards it would carry test-year outcomes into the training rows of 2020-2022. The
+  broker hour stays. Training starts at least 30 days after the test years, so that no feature
+  window reaches back into them.
 
 **The bar.** With four cells, a per-day t-value of 2.5 turns up by luck about once in twenty
 test rounds. A cell clears the bar only if

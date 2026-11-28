@@ -36,6 +36,10 @@ Settings come from the environment:
   is direction; a model can also beat random entries merely by picking the cheap hours)
   BOOKS=folder writes every trade of the run to <folder>/<LABEL>.csv (markets_verdict.py reads them)
   MATCHED=1 prints that same-market-hour-and-side yardstick for currency pairs too
+  ONLY=XAUUSD,USTEC,... limits the markets; HOME_ONLY=1 allows entries only on bars that open in the
+  market's home session (HOME in common.py)
+  TEST_FROM=2016-01-01 TEST_TO=2020-01-01 judges backwards: one model trained on everything after
+  TEST_TO (minus the purge gap), judged on the years in between
 
 Usage: python ml_lab.py <hourly csv folder> <daily csv folder>
 """
@@ -80,6 +84,10 @@ MARKETS = os.environ.get('MARKETS', '0') == '1'
 MIN_YEARS = float(os.environ.get('MIN_YEARS', 6))
 BOOKS = os.environ.get('BOOKS', '')
 MATCHED = MARKETS or os.environ.get('MATCHED', '0') == '1'
+ONLY = {x.strip() for x in os.environ.get('ONLY', '').split(',') if x.strip()}
+HOME_ONLY = os.environ.get('HOME_ONLY', '0') == '1'
+TEST_FROM, TEST_TO = os.environ.get('TEST_FROM', ''), os.environ.get('TEST_TO', '')
+REVERSE = bool(TEST_FROM and TEST_TO)
 # Train on the last TRAIN_MONTHS only (0 = on everything before the test period).
 TRAIN_MONTHS = int(os.environ.get('TRAIN_MONTHS', 0))
 MAJORS = ['EURUSD', 'GBPUSD', 'USDJPY', 'USDCHF', 'AUDUSD', 'USDCAD', 'NZDUSD']
@@ -222,6 +230,9 @@ def features(sym, df, strength):
     if CLOCK and TF != 'D1':
         srv = server_hours(df.index)
         f['broker_hour'] = srv
+    if CLOCK and TF != 'D1' and not REVERSE:
+        # (Left out when judging backwards: it averages three years of later moves, so training rows
+        # after the test years would carry part of the test years' outcomes.)
         # The pair's own habit: its average move over the next HORIZON bars from this hour of the day, over
         # about the last three years. The two latest days are left out, so no move that is still
         # running (or still to come) can leak in.
@@ -306,6 +317,9 @@ def barrier_outcomes(sym, df, a):
         contiguous = np.r_[False, (df.index[1:] - df.index[:-1]) == pd.Timedelta(hours=1)]
         last_bar = np.r_[day[1:] != day[:-1], True]
         can_enter = np.isfinite(sp_open) & contiguous & ~last_bar
+        if HOME_ONLY:
+            first, final = HOME[sym]
+            can_enter &= (srv >= first) & (srv <= final)
         sp_exit = np.where(np.isfinite(sp_open), sp_open, np.nanmax(sp_open))
     res = {}
     for side in (1, -1):
@@ -433,7 +447,7 @@ def main(hourly_folder, daily_folder):
     d = BARS_PER_DAY
     windows = sorted({d, 5 * d} | ({20 * d} if HTF else set()))
     if MARKETS:
-        known = [s for s in sorted(data) if s in GROUP and s in (SPREAD_PROFILE or {})]
+        known = [s for s in sorted(data) if s in GROUP and s in (SPREAD_PROFILE or {}) and (not ONLY or s in ONLY)]
         pairs = [s for s in known if (data[s].index[-1] - data[s].index[0]).days >= MIN_YEARS * 365.25]
         if len(pairs) < len(known):
             print(f'left out, fewer than {MIN_YEARS:g} years of bars: ' + ', '.join(s for s in known if s not in pairs))
@@ -480,22 +494,42 @@ def main(hourly_folder, daily_folder):
     rng = np.random.default_rng(1)
     rng_same = np.random.default_rng(2)
     days = 0
-    for m in months[MIN_TRAIN_MONTHS::STEP_MONTHS]:
-        start = m.start_time.tz_localize('UTC')
-        end = (m + STEP_MONTHS).start_time.tz_localize('UTC')
-        train = allf[allf.index < start - gap]
-        if TRAIN_MONTHS:
-            train = train[train.index >= start - pd.DateOffset(months=TRAIN_MONTHS)]
+    if REVERSE:
+        # Judged backwards: one model trained on everything after the test years, judged year by year.
+        t_from, t_to = pd.Timestamp(TEST_FROM, tz='UTC'), pd.Timestamp(TEST_TO, tz='UTC')
+        periods, y = [], max(t_from, allf.index.min())
+        while y < t_to:
+            nxt = min(pd.Timestamp(year=y.year + 1, month=1, day=1, tz='UTC'), t_to)
+            periods.append((str(y.year), y, nxt))
+            y = nxt
+        span_from, span_to = periods[0][1], min(t_to, allf.index.max())
+        # Thirty days at least between the test years and the first training row: the longest feature
+        # window (the volatility ratio, 250 hourly bars) then holds no test-year bar.
+        train_from = t_to + max(gap, pd.Timedelta(days=30))
+        print(f'judged backwards: trained on {train_from:%Y-%m-%d} to {allf.index.max():%Y-%m-%d}, judged on {span_from:%Y-%m-%d} to {span_to:%Y-%m-%d}')
+    else:
+        periods = [(str(m), m.start_time.tz_localize('UTC'), (m + STEP_MONTHS).start_time.tz_localize('UTC')) for m in months[MIN_TRAIN_MONTHS::STEP_MONTHS]]
+        span_from, span_to = months[MIN_TRAIN_MONTHS].start_time.tz_localize('UTC'), allf.index.max()
+    fitted = None
+    for m, start, end in periods:
+        if REVERSE:
+            train = allf[allf.index >= train_from]
+        else:
+            train = allf[allf.index < start - gap]
+            if TRAIN_MONTHS:
+                train = train[train.index >= start - pd.DateOffset(months=TRAIN_MONTHS)]
         test = allf[(allf.index >= start) & (allf.index < end)]
         if len(test) < 50 or len(train) < 5000:
             continue
         days += (min(end, allf.index.max()) - start).days * 5 / 7
-        cut = train.index[int(len(train) * 0.8)]
-        fit, val = train[train.index < cut - gap], train[train.index >= cut]
-        # Confidence levels are set on validation data only: "the model's top 5%" there.
-        conf_val = np.maximum(*(lgb.train(PARAMS, lgb.Dataset(fit[feat], fit[f'w_{n}']), ROUNDS).predict(val[feat]) for n in ('l', 's')))
-        thr = {q: float(np.quantile(conf_val, q)) for q in QUANTILES}
-        tp = {n: lgb.train(PARAMS, lgb.Dataset(train[feat], train[f'w_{n}']), ROUNDS).predict(test[feat]) for n in ('l', 's')}
+        if fitted is None or not REVERSE:
+            cut = train.index[int(len(train) * 0.8)]
+            fit, val = train[train.index < cut - gap], train[train.index >= cut]
+            # Confidence levels are set on validation data only: "the model's top 5%" there.
+            conf_val = np.maximum(*(lgb.train(PARAMS, lgb.Dataset(fit[feat], fit[f'w_{n}']), ROUNDS).predict(val[feat]) for n in ('l', 's')))
+            thr = {q: float(np.quantile(conf_val, q)) for q in QUANTILES}
+            fitted = {n: lgb.train(PARAMS, lgb.Dataset(train[feat], train[f'w_{n}']), ROUNDS) for n in ('l', 's')}
+        tp = {n: fitted[n].predict(test[feat]) for n in ('l', 's')}
         test = test.assign(pl=tp['l'], ps=tp['s'])
         for q in QUANTILES:
             got = []
@@ -547,7 +581,7 @@ def main(hourly_folder, daily_folder):
                       f'a trade at these moments costs {-(two["r"] + two["other"]).mean() / 2:.3f}R on either side')
     if SPLIT_YEAR:
         # Two blocks of unseen years: the choice of a setting is made on the first, the verdict on the second.
-        all_days = pd.bdate_range(allf.index[allf.index >= months[MIN_TRAIN_MONTHS].start_time.tz_localize('UTC')].min().date(), allf.index.max().date())
+        all_days = pd.bdate_range(allf.index[allf.index >= span_from].min().date(), span_to.date())
         for name, block in ((f'years up to {SPLIT_YEAR}', all_days[all_days.year <= SPLIT_YEAR]), (f'years after {SPLIT_YEAR}', all_days[all_days.year > SPLIT_YEAR])):
             print(f'\n--- {name} ({len(block)} trading days), per bucket: trades, mean R, mean pips, result per day')
             for q in QUANTILES:
@@ -578,10 +612,10 @@ def main(hourly_folder, daily_folder):
     if BOOKS:
         # Every trade of this run, and the same-side random trades, for markets_verdict.py.
         os.makedirs(BOOKS, exist_ok=True)
-        first = allf.index[allf.index >= months[MIN_TRAIN_MONTHS].start_time.tz_localize('UTC')].min().date()
+        first = allf.index[allf.index >= span_from].min().date()
         parts = [pd.DataFrame(book[q], columns=BOOK).assign(bucket=round(100 - q * 100), kind='model') for q in QUANTILES]
         parts += [pd.DataFrame({'r': same[q]}).assign(bucket=round(100 - q * 100), kind='same') for q in QUANTILES]
-        parts.append(pd.DataFrame({'day': [first, allf.index.max().date()], 'kind': 'span'}))
+        parts.append(pd.DataFrame({'day': [first, span_to.date()], 'kind': 'span'}))
         pd.concat(parts).to_csv(os.path.join(BOOKS, f'{LABEL}.csv'), index=False)
     print(f'done in {time.time() - t0:.0f}s')
 
