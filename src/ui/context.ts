@@ -43,6 +43,8 @@ export interface UiPrefs {
   tradesTab: boolean;
   /** Which of the three views is open: the 3D overview, the terminal or the lab. */
   view: 'overview' | 'terminal' | 'lab';
+  /** The chart stands in 3D (the flat chart is one click away). */
+  chart3d: boolean;
 }
 
 export const DEFAULT_PREFS: UiPrefs = {
@@ -59,6 +61,7 @@ export const DEFAULT_PREFS: UiPrefs = {
   deskMax: false,
   tradesTab: false,
   view: 'overview',
+  chart3d: true,
 };
 
 export function loadPrefs(): UiPrefs {

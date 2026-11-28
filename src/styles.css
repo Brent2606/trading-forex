@@ -2867,3 +2867,163 @@ html:not(.no-webgl):not(.fx-off) .floor {
 .panel::after {
   display: none;
 }
+
+/* ============================== the chart in 3D (src/ui/chart3d.ts) ============================== */
+.chart3d {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: grab;
+  touch-action: none;
+}
+.chart3d:active {
+  cursor: grabbing;
+}
+#chart.behind {
+  visibility: hidden;
+  pointer-events: none;
+}
+.chart3d-labels {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.chart3d-labels > div {
+  position: absolute;
+  left: 0;
+  top: 0;
+  white-space: nowrap;
+  font: 500 10.5px/1 var(--font-data);
+  color: var(--dim);
+  will-change: transform;
+}
+.chart3d-labels .c3-time {
+  font-size: 10px;
+  color: var(--faint);
+}
+.chart3d-labels .c3-tag {
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: var(--c, var(--accent));
+  color: #07060d;
+  font-weight: 700;
+}
+.chart3d-labels .c3-tag.ghost {
+  background: rgb(7 6 13 / 0.82);
+  border: 1px solid var(--c, var(--accent));
+  color: var(--c, var(--text));
+  font-weight: 500;
+}
+.chart3d-labels .c3-mark {
+  padding: 2px 4px;
+  border: 1px solid var(--c, var(--accent));
+  border-radius: 3px;
+  background: rgb(7 6 13 / 0.85);
+  color: var(--c, var(--text));
+  font-weight: 700;
+}
+.chart3d-labels .c3-tip {
+  left: 10px;
+  top: 8px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: rgb(7 6 13 / 0.72);
+  color: var(--text);
+}
+.c3-tip b {
+  margin-right: 8px;
+  font-weight: 500;
+  color: var(--dim);
+}
+.c3-tip i {
+  font-style: normal;
+}
+.c3-tip .pos {
+  color: var(--up);
+}
+.c3-tip .neg {
+  color: var(--down);
+}
+.c3-btn {
+  position: absolute;
+  top: 8px;
+  right: 86px;
+  z-index: 3;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  background: rgb(7 6 13 / 0.7);
+}
+/* In 3D the times run along the floor, down to the right: the zoom buttons move to the free corner on the left. */
+.chart-wrap.is-3d .chart-zoom {
+  left: 10px;
+  bottom: 8px;
+  transform: none;
+}
+.chartp.has-3d #lower-sel {
+  opacity: 0.4;
+}
+.chart-wrap.is-3d .c3-btn {
+  right: 10px;
+}
+.c3-btn[aria-pressed='true'] {
+  color: #fff;
+  border-color: var(--accent);
+  background: var(--accent-a);
+  box-shadow: var(--glow-accent);
+}
+
+/* ============================== the terminal as a cockpit in 3D ============================== */
+/* On a large screen the side panels lean in like the wings of a cockpit and the desk lies back
+   towards the chart; the chart itself stays flat, so nothing you read on it is distorted. The
+   picture shifts a little with the pointer (--px, --py, set by src/ui/deck.ts). FX off: flat. */
+@media (min-width: 1280px) and (min-height: 720px) {
+  html:not(.fx-off) .app.v-terminal {
+    perspective: 1500px;
+    perspective-origin: calc(50% + var(--px, 0) * 3%) calc(38% + var(--py, 0) * 3%);
+  }
+  html:not(.fx-off):not(.no-webgl) .app.v-terminal::before {
+    display: none; /* the world behind shows through the gaps */
+  }
+  html:not(.fx-off) .app.v-terminal > :is(.watch, .side) {
+    transform: rotateY(10deg);
+    transform-origin: 0 50%;
+    box-shadow:
+      18px 18px 44px rgb(0 0 0 / 0.55),
+      inset -1px 0 0 rgb(45 226 255 / 0.3),
+      inset 0 1px 0 rgb(255 255 255 / 0.05);
+  }
+  html:not(.fx-off) .app.v-terminal > .rail {
+    transform: rotateY(-10deg);
+    transform-origin: 100% 50%;
+  }
+  html:not(.fx-off) .app.v-terminal > .rail > .panel {
+    box-shadow:
+      -18px 18px 44px rgb(0 0 0 / 0.55),
+      inset 1px 0 0 rgb(45 226 255 / 0.3),
+      inset 0 1px 0 rgb(255 255 255 / 0.05);
+  }
+  html:not(.fx-off) .app.v-terminal > .dock {
+    transform: rotateX(8deg);
+    transform-origin: 50% 100%;
+    box-shadow:
+      0 -14px 40px rgb(0 0 0 / 0.5),
+      inset 0 1px 0 rgb(45 226 255 / 0.3);
+  }
+  html:not(.fx-off) .app.v-terminal > .chartp {
+    box-shadow:
+      0 0 0 1px rgb(138 107 255 / 0.3),
+      0 26px 70px rgb(0 0 0 / 0.65),
+      0 0 60px rgb(138 107 255 / 0.14);
+  }
+  html:not(.fx-off) .world.dim {
+    opacity: 0.5;
+  }
+  /* The wings and the desk are glass: the world glows through them. The chart stays solid. */
+  html:not(.fx-off):not(.no-webgl) .app.v-terminal > :is(.watch, .side, .dock),
+  html:not(.fx-off):not(.no-webgl) .app.v-terminal > .rail > .panel {
+    background: linear-gradient(180deg, rgb(24 21 48 / 0.87), rgb(12 10 24 / 0.9));
+  }
+}

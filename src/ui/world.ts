@@ -406,7 +406,7 @@ export function initWorld(canvas: HTMLCanvasElement, labels: HTMLElement): World
   const VIEWS: Record<WorldView, { dist: number; elev: number; shiftX: number; shiftY: number; ring: number; spin: number }> = {
     overview: { dist: 5.0, elev: 0.3, shiftX: 0, shiftY: 0.045, ring: 0.8, spin: 0.035 },
     lab: { dist: 6.9, elev: 0.46, shiftX: 0.012, shiftY: 0.05, ring: 1.0, spin: 0.02 },
-    terminal: { dist: 7.5, elev: 0.3, shiftX: 0, shiftY: 0, ring: 0.3, spin: 0.01 },
+    terminal: { dist: 3.1, elev: 0.5, shiftX: 0, shiftY: 0.36, ring: 0.9, spin: 0.012 },
   };
   let view: WorldView = 'overview';
   // People who asked their system for less motion get a still globe that only moves when dragged.
@@ -476,7 +476,8 @@ export function initWorld(canvas: HTMLCanvasElement, labels: HTMLElement): World
   const satPos = new Vector3();
   function frame(t: number): void {
     raf = requestAnimationFrame(frame);
-    if (t - last < 30) return; // about 30 frames a second is plenty
+    // About 30 frames a second is plenty; behind the terminal's panels a slow turn is enough.
+    if (t - last < (view === 'terminal' ? 110 : 30)) return;
     const dt = Math.min(0.1, (t - last) / 1000);
     last = t;
     time += dt;
@@ -529,7 +530,7 @@ export function initWorld(canvas: HTMLCanvasElement, labels: HTMLElement): World
   }
 
   function running(): boolean {
-    return enabled && view !== 'terminal' && document.visibilityState === 'visible';
+    return enabled && document.visibilityState === 'visible';
   }
   function sync(): void {
     cancelAnimationFrame(raf);

@@ -144,6 +144,8 @@ export class CandleChart {
   glow = true;
   /** Called when the user pans away from / back to the live edge. */
   onFollowChange: ((follow: boolean) => void) | null = null;
+  /** Called after every redraw: the 3D view of the same data follows the flat chart. */
+  onDraw: (() => void) | null = null;
 
   private raw: readonly Candle[] = [];
   private bars: readonly Candle[] = [];
@@ -412,7 +414,36 @@ export class CandleChart {
 
   // ---------------------------------------------------------------------------
 
+  /** What is on screen right now, for the 3D view (src/ui/chart3d.ts). */
+  snapshot(): import('./chart3d').ChartSnapshot {
+    const n = this.bars.length;
+    const to = Math.max(0, Math.min(n - 1, Math.floor(this.right)));
+    const count = Math.max(12, Math.ceil((this.w - AXIS_W) / this.barW));
+    return {
+      bars: this.bars,
+      from: Math.max(0, to - count + 1),
+      to,
+      digits: this.digits,
+      tf: this.tf,
+      lines: this.lines,
+      type: this.type,
+      ema20: this.overlays.ema20,
+      ema50: this.overlays.ema50,
+      ema200: this.overlays.ema200,
+      bb: this.overlays.bb,
+      volume: this.overlays.volume,
+      ind: this.indicators(),
+      markers: this.markers,
+      busy: !!this.zone || !!this.study,
+    };
+  }
+
   private draw(): void {
+    this.paint();
+    this.onDraw?.();
+  }
+
+  private paint(): void {
     const { ctx, theme: th } = this;
     const w = this.w;
     const h = this.h;

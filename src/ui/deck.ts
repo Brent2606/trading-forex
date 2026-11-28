@@ -119,6 +119,21 @@ export function initDeck(src: DeckSources): Deck {
     }
   });
 
+  // The terminal's cockpit leans a little with the pointer (the CSS reads --px and --py).
+  let lean = 0;
+  window.addEventListener(
+    'pointermove',
+    (e) => {
+      if (view !== 'terminal' || lean) return;
+      lean = requestAnimationFrame(() => {
+        lean = 0;
+        app.style.setProperty('--px', ((e.clientX / window.innerWidth) * 2 - 1).toFixed(3));
+        app.style.setProperty('--py', ((e.clientY / window.innerHeight) * 2 - 1).toFixed(3));
+      });
+    },
+    { passive: true },
+  );
+
   function renderNav(): void {
     const items: [WorldView, string][] = [
       ['overview', L('Overview', 'Overzicht')],

@@ -21,6 +21,7 @@ import type { BotStatus, LiveDump, MarketDump, NotesDump } from '../core/botType
 import { liveMean } from '../core/autopilot';
 import { isFxOpen } from '../core/time';
 import { initDeck, type Deck, type ResearchDump } from './deck';
+import { initChart3d } from './chart3d';
 import { botGet, readBotLink, RemoteEngine, RemoteMarket, type BotLink } from './remote';
 import { initDesk } from './desk';
 import { $, pressSeg, priceHtml, setSigned, setText } from './dom';
@@ -387,6 +388,7 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
 
   // The views and the 3D world are set up further down; the toggles above them only use it once it exists.
   let deck: Deck | null = null;
+  let applyChart3dLate: (() => void) | null = null;
 
   // ---- language
   const langBtn = $('lang-toggle');
@@ -408,6 +410,7 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
     trades.render();
     help.render();
     deck?.render();
+    applyChart3dLate?.();
     renderTape();
     if (prefs.tab === 'performance') desk.renderPerformance();
     log(getLang() === 'nl' ? 'Taal: Nederlands' : 'Language: English', 'info');
@@ -424,6 +427,7 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
     chart.glow = prefs.fx;
     chart.request();
     deck?.setFx(prefs.fx);
+    applyChart3dLate?.();
   }
   fxBtn.addEventListener('click', () => {
     prefs.fx = !prefs.fx;
@@ -555,6 +559,25 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
     chart.request();
     app.savePrefs();
   });
+  // The chart in 3D: follows the flat chart; effects off (FX) switches it off with the rest.
+  const chart3d = initChart3d($('chart-wrap'), chart, $<HTMLCanvasElement>('chart'));
+  const c3Btn = $('chart-3d');
+  const applyChart3d = () => {
+    c3Btn.hidden = !chart3d;
+    c3Btn.setAttribute('aria-pressed', String(prefs.chart3d && prefs.fx));
+    chart3d?.setActive(prefs.chart3d && prefs.fx);
+    // The indicator under the chart is only drawn on the flat one: say so where it is chosen.
+    lowerSel.title = chart3d && prefs.chart3d && prefs.fx ? tr('Only on the flat chart. Click 3D to go back to it') : '';
+  };
+  c3Btn.addEventListener('click', () => {
+    prefs.chart3d = !(prefs.chart3d && prefs.fx);
+    if (prefs.chart3d && !prefs.fx) {
+      prefs.fx = true;
+      applyFx();
+    }
+    applyChart3d();
+    app.savePrefs();
+  });
   $('zoom-in').addEventListener('click', () => chart.zoom(1.25));
   $('zoom-out').addEventListener('click', () => chart.zoom(1 / 1.25));
   $('go-live').addEventListener('click', () => chart.goLive());
@@ -562,6 +585,8 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
   chart.onFollowChange = (f) => goLiveBtn.setAttribute('aria-pressed', String(f));
   goLiveBtn.setAttribute('aria-pressed', 'true');
 
+  applyChart3dLate = applyChart3d;
+  applyChart3d();
   chart.type = prefs.chartType;
   chart.overlays = { ...prefs.overlays };
   chart.lower = prefs.lower;
