@@ -456,6 +456,40 @@ US30, USTEC) the rules end close to zero after costs, as a coin flip with small 
 oil, silver and the European indices at night the costs do the rest. (Costs per trade look
 large in R because the stop of a pattern trade is often well under one hourly ATR.)
 
+### Step 3, the learning model (`markets_icm.sh`, `mkt_verdict.log`): no cell reaches the bar
+
+Fourteen markets, unseen years April 2020 to November 2026, a new model every year, three seeds.
+Per trade after costs, average of the seeds:
+
+| Bucket | M1: stop and target, flat at 23:00 | M2: in for four hours |
+| --- | --- | --- |
+| Most confident 10% | −0.030R (t = −2.5) | −0.019R (t = −1.2) |
+| Most confident 5% | −0.023R | −0.023R |
+| Most confident 2% | −0.020R | +0.002R |
+| Most confident 1% | −0.023R (t = −0.7) | +0.029R (t = +0.7) |
+
+None of the eight cells clears even the first check (per-day t of 3). The best, M2's most
+confident 1%, passes two of five: positive in both blocks of years and not negative with
+doubled costs, but t = 0.7, one seed below zero up to 2021, and it is four fifths buys while
+its sells lose (−0.12R) - stock indices went up over these years.
+
+What the yardsticks show, most confident 10%:
+
+| | M1 | M2 |
+| --- | --- | --- |
+| Choosing the side is worth | +0.047R (per-day t = +4.0) | +0.024R (t = +1.6) |
+| A trade at the moments the model picks costs | 0.077R | 0.043R |
+| Against all entries in the same market, hour and side | +0.043R | +0.023R |
+
+**Reading it.** The same picture as on currencies: the model reads direction a little (about
+0.05R a trade for M1, far beyond chance), and costs take more than that. The low cost of
+these markets does not reach the model's trades: M1 trades mostly in the quiet night hours
+(02:00-05:00 on the broker's clock), where index spreads are two to four times their day
+level and the hourly move is small, and a quarter of its trades are oil, charged the cautious
+commission. At the moments it picks, a trade costs as much as on currencies. Restricting it to
+the cheap markets and hours would be a choice made after seeing this, so it is not done here;
+it would need its own test, written down first, on years this one did not use.
+
 ## Four traps this folder already fell into
 
 1. **Asking the data source for "all" daily history returns monthly bars.** The first trend
