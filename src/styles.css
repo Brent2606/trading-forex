@@ -2881,6 +2881,15 @@ html:not(.no-webgl):not(.fx-off) .floor {
   .journal {
     max-height: none;
   }
+  /* The research column holds the state, both lanes and the journal: the journal keeps room for a
+     few entries, and the column scrolls when the screen is not tall enough for all of it. */
+  .lab-left {
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+  .lab-left .journal {
+    min-height: 210px;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .led.on,
