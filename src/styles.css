@@ -2965,3 +2965,178 @@ html:not(.no-webgl):not(.fx-off) .floor {
     background: linear-gradient(180deg, rgb(24 21 48 / 0.87), rgb(12 10 24 / 0.9));
   }
 }
+
+/* ============================== things to touch in the world (src/ui/world.ts, src/ui/deck.ts) ============================== */
+/* Labels in the world can be clicked; a hidden one cannot. */
+.wl.gone {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+.wl.city,
+.wl.sat,
+.wl.planet {
+  pointer-events: auto;
+  cursor: pointer;
+}
+.wl.city:hover b,
+.wl.sat:hover b {
+  background: rgb(138 107 255 / 0.38);
+  color: #fff;
+}
+.wl.planet {
+  gap: 4px;
+  margin: -7px 0 0 12px;
+  font: 600 9.5px/1 var(--font-data);
+  letter-spacing: 0.03em;
+  text-transform: none;
+  color: var(--dim);
+  opacity: 0.72;
+  transition:
+    opacity 0.25s ease,
+    filter 0.25s ease;
+}
+.wl.planet b {
+  padding: 2px 6px;
+}
+.wl.planet em {
+  padding: 2px 5px;
+  border-radius: 6px;
+  background: rgb(7 6 13 / 0.6);
+  font-style: normal;
+}
+.wl.planet em.pos {
+  color: var(--up);
+}
+.wl.planet em.neg {
+  color: var(--down);
+}
+.wl.planet.hover,
+.wl.planet:hover {
+  opacity: 1;
+  z-index: 2;
+  color: #fff;
+  filter: drop-shadow(0 0 8px rgb(138 107 255 / 0.6));
+}
+.wl.planet.hover b {
+  background: rgb(138 107 255 / 0.4);
+}
+
+/* Cards lean towards the pointer, with a glint where the light would catch them. */
+:is(.ov, .labv) .hud,
+.hud.inspect {
+  transition:
+    transform 0.5s cubic-bezier(0.2, 0.8, 0.2, 1),
+    box-shadow 0.3s ease,
+    border-color 0.3s ease;
+}
+.hud::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.3s ease;
+  background: radial-gradient(circle at var(--gx, 50%) var(--gy, 0%), rgb(255 255 255 / 0.1), transparent 46%);
+}
+html:not(.fx-off) .hud.tilt {
+  transform: perspective(1000px) rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)) translateY(-3px);
+  transition:
+    transform 0.08s linear,
+    box-shadow 0.3s ease,
+    border-color 0.3s ease;
+  border-color: rgb(138 107 255 / 0.55);
+  box-shadow:
+    0 30px 70px rgb(0 0 0 / 0.6),
+    0 0 26px rgb(138 107 255 / 0.18),
+    inset 0 1px 0 rgb(255 255 255 / 0.1);
+}
+html:not(.fx-off) .hud.tilt::after {
+  opacity: 1;
+}
+
+/* The card of what was clicked in the world: rises at the bottom, under the globe. */
+.hud.inspect {
+  position: fixed;
+  left: 50%;
+  bottom: 26px;
+  z-index: 6;
+  width: min(380px, calc(100vw - 24px));
+  margin-left: calc(min(380px, calc(100vw - 24px)) / -2);
+  pointer-events: auto;
+  animation: inspect-in 0.4s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.hud.inspect[hidden] {
+  display: none;
+}
+.app.v-terminal .hud.inspect {
+  display: none;
+}
+@keyframes inspect-in {
+  from {
+    opacity: 0;
+    transform: translateY(18px) scale(0.96);
+  }
+}
+.inspect h3 {
+  margin: -4px 0 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font: 600 24px/1.1 var(--font-display);
+  color: #fff;
+  text-shadow: 0 0 20px rgb(138 107 255 / 0.5);
+}
+.inspect h3 .dir {
+  font: 700 10px/1 var(--font-display);
+  letter-spacing: 0.14em;
+  padding: 4px 7px;
+  border-radius: 5px;
+}
+.inspect h3 .dir.buy {
+  color: var(--up);
+  background: var(--up-a);
+}
+.inspect h3 .dir.sell {
+  color: var(--down);
+  background: var(--down-a);
+}
+.inspect .kv {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.inspect .kv b {
+  display: block;
+  margin-top: 5px;
+  font: 600 15px/1.15 var(--font-data);
+  color: var(--text);
+}
+.inspect .kv b.pos {
+  color: var(--up);
+}
+.inspect .kv b.neg {
+  color: var(--down);
+}
+.inspect .x {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: rgb(7 6 13 / 0.5);
+  color: var(--dim);
+  font: 400 17px/1 var(--font-data);
+  cursor: pointer;
+}
+.inspect .x:hover {
+  color: #fff;
+  border-color: var(--accent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .hud.inspect {
+    animation: none;
+  }
+}

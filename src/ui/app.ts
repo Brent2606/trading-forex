@@ -1022,6 +1022,12 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
   };
   deck = initDeck({
     status: bot ? () => botGet<BotStatus>(bot.link, '/api/status', 8000) : async () => localStatus(),
+    quotes: () =>
+      INSTRUMENTS.map((i) => {
+        const q = market.quote(i.symbol);
+        return { symbol: i.symbol, bid: q?.bid ?? NaN, digits: i.digits, change: dayChange(i.symbol), spread: q ? (q.ask - q.bid) / i.pip : i.spread };
+      }),
+    openSymbol: (sym) => select(sym),
     research: bot ? () => botGet<ResearchDump>(bot.link, '/api/research', 8000).catch(() => null) : async () => null,
     view: prefs.view,
     fx: prefs.fx,

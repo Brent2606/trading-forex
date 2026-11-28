@@ -11,9 +11,9 @@ import type { BotStatus } from '../core/botTypes';
 import { duration, escapeHtml, integer, money, moneySigned } from '../core/format';
 import { displaySymbol } from '../core/instruments';
 import { getLang } from '../core/i18n';
-import { isSessionOpen, nextSessionChange, SESSIONS } from '../core/time';
+import { isSessionOpen, nextSessionChange, SESSIONS, zonedParts } from '../core/time';
 import { $ } from './dom';
-import { initWorld, type World, type WorldView } from './world';
+import { initWorld, type World, type WorldPick, type WorldView } from './world';
 
 const L = (en: string, nl: string) => (getLang() === 'nl' ? nl : en);
 const SESSION_ID: Record<string, string> = { SYDNEY: 'SYD', TOKYO: 'TYO', LONDON: 'LON', 'NEW YORK': 'NYC' };
@@ -66,9 +66,23 @@ export interface ResearchDump {
   entries: ResearchEntry[];
 }
 
+export interface DeckQuote {
+  symbol: string;
+  bid: number;
+  digits: number;
+  /** Today's change in percent. */
+  change: number;
+  /** The spread right now, in pips. */
+  spread: number;
+}
+
 export interface DeckSources {
   /** The bot's status, or what the browser's own account looks like in the same shape. */
   status(): Promise<BotStatus | null>;
+  /** Prices of the pairs right now (the planets around the globe). */
+  quotes?(): DeckQuote[];
+  /** Opens a pair on the terminal's chart. */
+  openSymbol?(symbol: string): void;
   /** The research journal (only the 24/7 bot has one). */
   research(): Promise<ResearchDump | null>;
   view: WorldView;
@@ -114,14 +128,26 @@ export function initDeck(src: DeckSources): Deck {
   const nav = $('views');
   const ov = $('ov');
   const labv = $('labv');
-  const world: World | null = initWorld($<HTMLCanvasElement>('world'), $('world-labels'));
+  // The card that opens when something in the world is clicked.
+  const card = document.createElement('aside');
+  card.className = 'hud inspect';
+  card.hidden = true;
+  card.setAttribute('aria-live', 'polite');
+  app.appendChild(card);
+  let picked: WorldPick | null = null;
+  const world: World | null = initWorld($<HTMLCanvasElement>('world'), $('world-labels'), (p) => {
+    picked = p;
+    renderCard();
+  });
   document.documentElement.classList.toggle('no-webgl', !world);
   let view: WorldView = src.view;
+  let fx = src.fx;
   let status: BotStatus | null = null;
   let research: ResearchDump | null = null;
   let researchTried = false;
 
   function setView(v: WorldView, user = false): void {
+    if (v !== view) closeCard();
     view = v;
     for (const k of ['overview', 'terminal', 'lab'] as const) app.classList.toggle(`v-${k}`, k === v);
     ov.hidden = v !== 'overview';
@@ -143,6 +169,147 @@ export function initDeck(src: DeckSources): Deck {
       const b = (e.target as HTMLElement).closest<HTMLElement>('[data-go]');
       if (b) setView(b.dataset.go as WorldView, true);
     });
+  }
+  card.addEventListener('click', (e) => {
+    const b = (e.target as HTMLElement).closest<HTMLElement>('[data-act]');
+    if (!b) return;
+    if (b.dataset.act === 'close') closeCard();
+    if (b.dataset.act === 'open' && b.dataset.sym) {
+      src.openSymbol?.(b.dataset.sym);
+      setView('terminal', true);
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && picked) closeCard();
+  });
+
+  // ---- cards lean towards the pointer, with a glint where the light would catch them
+  const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let tilted: HTMLElement | null = null;
+  let tilt: { root: HTMLElement; index: number; vars: [string, string][] } | null = null;
+  function untilt(): void {
+    tilted?.classList.remove('tilt');
+    tilted = null;
+    tilt = null;
+  }
+  for (const root of [ov, labv, card]) {
+    root.addEventListener('pointermove', (e) => {
+      if (!fx || calm || e.pointerType === 'touch') return;
+      const el = (e.target as HTMLElement).closest<HTMLElement>('.hud');
+      if (el !== tilted) {
+        untilt();
+        tilted = el;
+        el?.classList.add('tilt');
+      }
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      const nx = (e.clientX - r.left) / r.width - 0.5;
+      const ny = (e.clientY - r.top) / r.height - 0.5;
+      const vars: [string, string][] = [
+        ['--rx', `${(-ny * 7).toFixed(2)}deg`],
+        ['--ry', `${(nx * 9).toFixed(2)}deg`],
+        ['--gx', `${((nx + 0.5) * 100).toFixed(1)}%`],
+        ['--gy', `${((ny + 0.5) * 100).toFixed(1)}%`],
+      ];
+      for (const [k, v] of vars) el.style.setProperty(k, v);
+      tilt = { root, index: [...root.querySelectorAll('.hud')].indexOf(el), vars };
+    });
+    root.addEventListener('pointerout', (e) => {
+      if (tilted && !tilted.contains(e.relatedTarget as Node | null)) untilt();
+    });
+  }
+  /** The cards are drawn anew every few seconds: the one under the pointer keeps leaning. */
+  function retilt(): void {
+    if (!tilt) return;
+    const el = tilt.root === card ? card : tilt.root.querySelectorAll<HTMLElement>('.hud')[tilt.index];
+    if (!el) return;
+    for (const [k, v] of tilt.vars) el.style.setProperty(k, v);
+    el.classList.add('tilt');
+    tilted = el;
+  }
+
+  // ---- the card of what was clicked in the world
+  const CCYS: Record<string, string> = { SYD: 'AUD · NZD', TYO: 'JPY', LON: 'GBP · EUR · CHF', NYC: 'USD · CAD' };
+  const SES: Record<string, string> = { SYD: 'SYDNEY', TYO: 'TOKYO', LON: 'LONDON', NYC: 'NEW YORK' };
+  function closeCard(): void {
+    if (!picked) return;
+    picked = null;
+    world?.release();
+    renderCard();
+  }
+  function kv(items: [string, string, string?][]): string {
+    return `<div class="kv">${items.map(([k, v, cls]) => `<div><small>${k}</small><b class="${cls ?? ''}">${v}</b></div>`).join('')}</div>`;
+  }
+  function renderCard(): void {
+    const p = picked;
+    card.hidden = !p || view === 'terminal';
+    if (!p || card.hidden) return;
+    const close = `<button type="button" class="x" data-act="close" aria-label="${L('Close', 'Sluiten')}">×</button>`;
+    let html = '';
+    if (p.kind === 'pair') {
+      const q = src.quotes?.().find((x) => x.symbol === p.id);
+      const mine = status?.positions.filter((x) => x.symbol === p.id) ?? [];
+      const pl = mine.reduce((a, x) => a + x.pl, 0);
+      html = `<small>${L('Currency pair', 'Valutapaar')}</small><h3>${displaySymbol(p.id)}</h3>
+        ${kv([
+          [L('Price', 'Koers'), q ? q.bid.toFixed(q.digits) : '—'],
+          [L('Today', 'Vandaag'), q ? `${q.change >= 0 ? '+' : ''}${q.change.toFixed(2)}%` : '—', q ? signCls(q.change) : ''],
+          [L('Spread', 'Spread'), q ? `${q.spread.toFixed(1)} pip` : '—'],
+        ])}
+        <p class="hud-say">${
+          mine.length
+            ? L(`The bot has ${mine.length} position${mine.length > 1 ? 's' : ''} open here: ${moneySigned(pl)}.`, `De bot heeft hier ${mine.length} positie${mine.length > 1 ? 's' : ''} open: ${moneySigned(pl)}.`)
+            : L('The bigger and brighter a planet, the more its pair moved today.', 'Hoe groter en feller een planeet, hoe meer het paar vandaag bewoog.')
+        }</p>
+        <button type="button" class="hud-go" data-act="open" data-sym="${escapeHtml(p.id)}">${L('Open in the terminal', 'Open in de terminal')} →</button>`;
+    } else if (p.kind === 'city') {
+      const ses = SESSIONS.find((x) => x.name === SES[p.id]);
+      const now = Date.now();
+      if (ses) {
+        const open = isSessionOpen(ses, now);
+        const z = zonedParts(now, ses.tz);
+        const city = getLang() === 'nl' ? ses.city.replace('Tokyo', 'Tokio').replace('London', 'Londen') : ses.city;
+        html = `<small>${L('Trading session', 'Handelssessie')}</small><h3>${city}</h3>
+          ${kv([
+            [L('Now', 'Nu'), open ? L('open', 'open') : L('closed', 'dicht'), open ? 'pos' : ''],
+            [open ? L('Closes in', 'Sluit over') : L('Opens in', 'Opent over'), duration(nextSessionChange(ses, now) - now)],
+            [L('Local time', 'Lokale tijd'), `${String(z.hour).padStart(2, '0')}:${String(z.minute).padStart(2, '0')}`],
+          ])}
+          <p class="hud-say">${L(`Most traded here: ${CCYS[p.id]}. When two sessions overlap, the market is at its busiest and spreads are at their narrowest.`, `Hier wordt vooral ${CCYS[p.id]} verhandeld. Als twee sessies tegelijk open zijn, is de markt het drukst en zijn de spreads het kleinst.`)}</p>`;
+      }
+    } else if (p.kind === 'position') {
+      const x = status?.positions[p.index];
+      if (x && x.symbol === p.id) {
+        html = `<small>${L('Open position', 'Open positie')}${x.autopilot ? L(' · the bot', ' · de bot') : ''}</small><h3>${displaySymbol(x.symbol)} <span class="dir ${x.side}">${x.side === 'buy' ? L('BUY', 'KOOP') : L('SELL', 'VERKOOP')}</span></h3>
+          ${kv([
+            [L('Result', 'Resultaat'), moneySigned(x.pl), signCls(x.pl)],
+            [L('Size', 'Grootte'), `${x.lots.toFixed(2)} lot`],
+            [L('In at', 'Ingestapt'), String(x.entry)],
+          ])}
+          <p class="hud-say">${L('The arc runs from the currency that was sold to the one that was bought.', 'De boog loopt van de munt die verkocht is naar de munt die gekocht is.')} ${
+            x.sl !== null || x.tp !== null ? `${L('Stop', 'Stop')} ${x.sl ?? '—'} · ${L('target', 'doel')} ${x.tp ?? '—'}.` : ''
+          }</p>
+          <button type="button" class="hud-go" data-act="open" data-sym="${escapeHtml(x.symbol)}">${L('Open in the terminal', 'Open in de terminal')} →</button>`;
+      }
+    } else if (p.kind === 'strategy') {
+      const d = status?.autopilot.deployments[p.index];
+      if (d) {
+        const st = d.status === 'probation' ? L('on trial', 'op proef') : d.status === 'active' ? L('active', 'actief') : d.status === 'benched' ? L('benched', 'op de bank') : escapeHtml(d.status);
+        html = `<small>${L('Strategy', 'Strategie')} · ${st}</small><h3>${escapeHtml(shortStrategy(d.strategy))}</h3>
+          ${kv([
+            ['Trades', integer(d.liveTrades)],
+            [L('Per trade', 'Per trade'), d.liveTrades ? R(d.avgR) : '—', signCls(d.avgR)],
+            [L('Result', 'Resultaat'), d.liveTrades ? moneySigned(d.net) : '—', signCls(d.net)],
+          ])}
+          <p class="hud-say">${escapeHtml(d.note || L('Trades with a small stake until real trades show whether it works.', 'Handelt met een kleine inzet tot echte trades laten zien of hij werkt.'))}</p>`;
+      }
+    }
+    if (!html) {
+      card.hidden = true;
+      return;
+    }
+    card.innerHTML = close + html;
+    retilt();
   }
   document.addEventListener('keydown', (e) => {
     const el = e.target as HTMLElement | null;
@@ -251,7 +418,7 @@ export function initDeck(src: DeckSources): Deck {
           <ul class="hud-list">${pos}</ul>
         </article>
       </div>
-      <div class="ov-center"><span class="ov-hint">${L('drag to turn the globe', 'sleep om de wereldbol te draaien')}</span></div>
+      <div class="ov-center"><span class="ov-hint">${L('drag to turn · scroll to zoom · click the planets, cities and arcs', 'sleep om te draaien · scroll om te zoomen · klik op planeten, steden en bogen')}</span></div>
       <div class="ov-col ov-right">
         <article class="hud">
           <header class="hud-h">${L('Markets right now', 'Markten nu')}<span class="hud-note">${s.marketOpen ? L('forex is open', 'forex is open') : L('forex is closed', 'forex is dicht')}</span></header>
@@ -508,6 +675,7 @@ export function initDeck(src: DeckSources): Deck {
       positions: s?.positions.map((p) => ({ symbol: p.symbol, side: p.side, pl: p.pl })) ?? [],
       lab: { running: s?.lab.running ?? false, perMinute: s?.lab.perMinute ?? 0, best: s?.lab.best.map((b) => ({ robust: b.robust, score: b.score })) ?? [] },
       strategies: s?.autopilot.deployments.map((d) => ({ label: shortStrategy(d.strategy), avgR: d.avgR, trades: d.liveTrades, benched: d.status === 'benched' })) ?? [],
+      quotes: (src.quotes?.() ?? []).map((q) => ({ symbol: q.symbol, change: q.change })),
     });
   }
 
@@ -521,6 +689,8 @@ export function initDeck(src: DeckSources): Deck {
       const j = labv.querySelector('.journal');
       if (j) j.scrollTop = keep;
     }
+    if (tilt && tilt.root !== card) retilt();
+    if (picked) renderCard();
     feedWorld(status);
   }
 
@@ -549,7 +719,11 @@ export function initDeck(src: DeckSources): Deck {
 
   return {
     setView: (v) => setView(v),
-    setFx: (on) => world?.setEnabled(on),
+    setFx: (on) => {
+      fx = on;
+      if (!on) untilt();
+      world?.setEnabled(on);
+    },
     render,
   };
 }
