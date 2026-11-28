@@ -46,9 +46,6 @@ const NL: Record<string, string> = {
   Sessions: 'Sessies',
   'Currency strength': 'Valutasterkte',
   // chart toolbar
-  '3D': '3D',
-  'Show the chart in 3D. Drag to turn it': 'Toon de grafiek in 3D. Sleep om hem te draaien',
-  'Only on the flat chart. Click 3D to go back to it': 'Alleen op de platte grafiek. Klik op 3D om daarnaar terug te gaan',
   Candles: 'Candles',
   Line: 'Lijn',
   'No pane': 'Geen paneel',
