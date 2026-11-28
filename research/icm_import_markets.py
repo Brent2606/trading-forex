@@ -4,6 +4,8 @@ broker's own history), checks it, and writes it in the format the research scrip
 
     python icm_import_markets.py <export folder> <out folder>
 
+SKIP=DE40,... leaves the named markets out (for one whose spread could not be measured).
+
 Writes <out>/hourly/<NAME>_H1_real.csv (UTC), <out>/daily/<NAME>_D1.csv, <out>/m15/<NAME>_M15.csv
 and <out>/spreads.json. Per market that file holds, in the unit named there as "pip" (an index
 point, 10 cents of gold, a cent of silver or oil):
@@ -151,7 +153,11 @@ def main(src, dst):
 
     problems = 0
     profile = {}
+    skip = {x.strip() for x in os.environ.get('SKIP', '').split(',') if x.strip()}
     for name in GROUP:
+        if name in skip:
+            print(f'{name}: left out on request (SKIP)')
+            continue
         if name not in meta.index:
             print(f'{name}: not in the export (the broker does not offer it under a known name)')
             continue
