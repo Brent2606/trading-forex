@@ -408,6 +408,54 @@ before anything is proposed for the bot. A t-value between 2 and 3 is a lead, no
   help text says commission is for currencies and metals only). The rule stands for the
   verdict as written; the cost table shows oil both ways.
 
+### Step 1, measured: what a round trip costs against the hourly move (`mkt_costs.log`)
+
+Entry hours 03:00-20:00 on the broker's clock, the last twelve months, today's costs; the last
+two columns hold today's costs against the hourly moves of earlier years.
+
+| Market | Share of the hourly move | In its best hour | 2019-22 | 2023-26 |
+| --- | --- | --- | --- | --- |
+| Gold (XAUUSD) | 1.0% | 0.6% | 4.2% | 1.8% |
+| Silver (XAGUSD) | 3.2% | 1.8% | 18.3% | 6.8% |
+| US Tech 100 (USTEC) | 1.8% | 0.7% | 3.3% | 2.2% |
+| Wall Street 30 (US30) | 1.7% | 0.5% | 1.9% | 1.8% |
+| Germany 40 (DE40) | 1.6% | 0.9% | 3.4% | 2.9% |
+| Japan 225 (JP225) | 1.8% | 0.6% | 6.2% | 2.9% |
+| US 500 | 5.0% | 1.5% | 6.2% | 5.3% |
+| US 2000 | 7.9% | 2.1% | 7.2% | 7.2% |
+| UK 100, France 40, EU 50 | 6.2-6.8% | 3.6-4.7% | 7-10% | 7-11% |
+| Hong Kong 50 | 9.8% | 3.5% | 7.3% | 8.6% |
+| Oil (WTI, Brent), with 7 dollars a lot | 11.5%, 9.8% | 8.6%, 7.7% | 17-20% | 16-19% |
+| Oil without commission | 3.6%, 1.8% | | | |
+| Sixteen currency pairs (median) | 9.5% (7.4-19.4%) | | | |
+
+The expectation holds for part of the list: gold and four of the indices cost about 2% of an
+hourly move, a fifth of what currencies cost. The last year flatters the metals (they moved
+far more than usual); the 2023-26 column is the fairer figure. Index spreads are nearly fixed
+steps (DE40: 2.0 points at night, 0.5 by day, 0.8 in the evening).
+
+### Step 2, the chart-pattern rules (`mkt_patterns.log`): none reaches the bar
+
+Fourteen markets, 2015/16 to 2026, 107,242 trades, each risking 1R for 2R.
+
+| Pattern | Trades | Before costs | After costs | Per-day t |
+| --- | --- | --- | --- | --- |
+| 1. False breakout of yesterday's high / low | 10,945 | +0.007R | −0.131R | −9.5 |
+| 2. False breakout of the night range | 15,397 | −0.012R | −0.166R | −12.7 |
+| 3. Bounce at yesterday's high / low | 1,175 | −0.021R | −0.118R | −3.2 |
+| 4. Bounce at a round number | 14,279 | −0.018R | −0.115R | −10.5 |
+| 5. Breakout of the night range | 16,918 | 0.000R | −0.115R | −7.6 |
+| 6. Breakout of yesterday's high / low | 19,263 | +0.007R | −0.071R | −5.3 |
+| 7. Trend with a pullback (held overnight, swaps included) | 13,682 | −0.051R | −0.149R | −9.8 |
+| 8. False breakout of the range before the home session | 6,787 | −0.028R | −0.088R | −5.4 |
+| 9. Breakout of the range before the home session | 8,796 | +0.009R | −0.030R | −2.2 |
+
+No rule is positive in any period, and none has an edge before costs: taken on every
+occurrence these set-ups are a coin flip here too. On the cheapest markets (DE40, gold, JP225,
+US30, USTEC) the rules end close to zero after costs, as a coin flip with small costs would; on
+oil, silver and the European indices at night the costs do the rest. (Costs per trade look
+large in R because the stop of a pattern trade is often well under one hourly ATR.)
+
 ## Four traps this folder already fell into
 
 1. **Asking the data source for "all" daily history returns monthly bars.** The first trend
