@@ -630,6 +630,88 @@ indices alone: Sharpe −0.52.
 In 2012-2026 the four days were no better than any other day; the effect from the older
 literature is not in this data, before costs or after.
 
+## The standing search, and refining what shows promise (plan written down 28 November 2026, before any run on real prices)
+
+The owner asked for research that never stops, and for anything with a small edge or some
+promise to be looked into further and refined, while the main search keeps running. The queue
+above runs out of work; this does not. Two lanes run side by side on the server, next to the bot,
+each on part of one processor (`runner.py`, `search.py`):
+
+**Lane 1, the main search (always running).** Simple trading rules, tried one after another
+from a fixed list, in a fixed shuffled order:
+
+- Level A, one signal (207): the price against N hours ago; a fast average against a slow one;
+  a breakout of the last N hours (held to the opposite break, or to the middle of the band);
+  far from the N-hour average (while far, or held back to the average); RSI extremes; the
+  direction of the last days; the opening gap; the first hours of the day or of the home
+  session; what US500, gold, EUR/USD, USD/JPY, DE40 or oil did in the last hours; a fixed hour
+  of the day; a fixed day of the week.
+- Level B, two signals of different kinds that have to agree (some 5,000); level C, three (far
+  more: months of work).
+- Every signal is tried followed and reversed; with the 480-hour trend, against it, or either;
+  buys, sells or both; in Asian, European or US hours, the market's home session, outside it,
+  or always; after restless days, calm days, or any; on one weekday or all. On each of the 26
+  markets with at least six years of hourly bars (12 currency pairs, 10 stock indices, gold,
+  silver, two oils) and on four groups (currencies, indices, metals and oil, everything).
+- Each market is sized to the same daily swing (1%, from the 60 days before). A position is
+  decided on the close of an hour and taken at the next open. Bars are bid prices: every unit
+  bought pays the spread measured for that hour of the broker's clock, a sale pays none;
+  commission and slippage on both ends; financing every night (central-bank rates and the
+  broker's mark-up for currencies, the broker's own swap and dividends for the rest). No dealing
+  in the rollover hours (23:00-02:00) on currencies, nor where the spread at the top of the
+  hour was never measured, on the first bar after a break or on the day's last bar.
+- A result counts twice: the money, and the money beyond what the market's drift explains (a
+  buy-only rule in a rising market is no skill). The weaker of the two is the one judged.
+
+Three sieves on three separate stretches of history: the **search stretch** (to 2019), the
+**check stretch** (2020-2022) and the **final stretch** (2023 to now). Each rule needs 100 round
+trips per market on the search stretch and 30 on each of the others.
+
+| Level | Search (t) | Check (t) | Final (t) | Then |
+| --- | --- | --- | --- | --- |
+| A | 3.0 | 2.5 | 2.5 | positive with spreads and slippage doubled |
+| B | 3.5 | 3.0 | 2.5 | the same |
+| C | 4.0 | 3.0 | 3.0 | the same |
+
+The final stretch is looked at only for rules that cleared the first two. With independent
+rules and no edge anywhere, about 0.7 rules per level would still clear all three by luck; the
+runs count how many rules each sieve saw so that this can be read against the result, and the
+same search on placebo prices (below) shows the real rate.
+
+**Lane 2, refining what shows promise.** A rule has promise when it cleared the first sieve and
+reached t = 1.5 on the check stretch (including everything that cleared the second sieve: the
+small edges). Rules of the same kinds of signal, market and direction count as one. Best first,
+each is refined:
+
+- one step at a time: one setting of a signal a step up or down (a look-back about 1.5 times
+  shorter or longer, a threshold 5 points), or one filter changed; the step that improves the
+  result on the search and check stretches together the most (by at least 0.1 in t) is taken;
+  at most eight steps;
+- the rule it ends on must reach t = 2.5 on those two stretches, and must sit on a plateau: the
+  median of its neighbours (its settings a step up or down) at least half its result. A lone
+  peak is luck;
+- only then is it looked at, once, on the final stretch, which refining never sees. **The bar:**
+  t of at least 3.0 and a Sharpe ratio of at least 0.5 there (the weaker of money and beyond
+  drift), and positive with spreads and slippage doubled. That makes it a candidate, no more.
+- The self-test already shows why the final look is the one that counts: on made-up random
+  prices refining took a rule from t = −0.4 to t = 2.7 on the stretches it was tuned on, and it
+  fell away on the final stretch.
+
+Expected by luck: each final look passes with chance 0.13%, so one false candidate in about 750
+refinements. **A candidate trades nothing.** It is written down with the date it was found and
+then has to hold on prices that did not exist yet (the nightly archive of the bot's own feed,
+for currencies; a new MetaTrader export for the rest) before the owner is asked whether the bot
+may trade it on its demo account.
+
+**Placebo.** When lane 2 has nothing waiting, it runs the same search and refining on placebo
+prices: the real bars with the direction of each one flipped at random (the size of every move
+and the clock stay, anything about direction is gone). Whatever clears a sieve there cleared it
+by luck; those counts are the yardstick for the real ones.
+
+What is shown in the terminal's Lab view: what each lane is doing, how many rules went through
+each sieve next to what luck alone would give, the refinements (before → after, and what the
+final stretch said) and every candidate.
+
 ## Four traps this folder already fell into
 
 1. **Asking the data source for "all" daily history returns monthly bars.** The first trend

@@ -26,10 +26,43 @@ export interface ResearchEntry {
   title: Text2;
   headline: Text2;
 }
+type LevelRow = { tested: number; s1: number; s2: number; s3: number; size?: number; luck1: number; luck2: number; luck3: number };
+export interface SearchSummary {
+  level: string;
+  pos: number;
+  size?: number;
+  now?: Text2 | null;
+  promising: number;
+  levels: Record<string, LevelRow>;
+  done: boolean;
+}
+type Refined = {
+  date: string;
+  from: Text2;
+  to: Text2;
+  tStart: number;
+  tTrain: number;
+  tF?: number | null;
+  verdict: 'candidate' | 'held' | 'faded' | 'peak' | 'weak';
+};
+export interface DeepSummary {
+  now?: Text2 | null;
+  counts?: Record<string, number>;
+  looked?: number;
+  luck?: number;
+  waiting?: number;
+  results?: Refined[];
+  candidates?: Refined[];
+}
 export interface ResearchDump {
   updated: number;
   runner?: { since: number; job: { id: string; title: Text2; started: number; line: string } | null; waiting: number };
   archive?: { feed: string; pairs: number; bars: number; from: number; to: number; at: number } | null;
+  /** What the two lanes of the research lab run right now: the main search, and refining / single tests / the placebo yardstick. */
+  lanes?: { search: { kind: string; since: number } | null; deep: { kind: 'job' | 'refine' | 'placebo'; since: number } | null };
+  search?: SearchSummary | null;
+  deep?: DeepSummary | null;
+  placebo?: { search: SearchSummary | null; refine: DeepSummary | null };
   entries: ResearchEntry[];
 }
 
@@ -294,8 +327,92 @@ export function initDeck(src: DeckSources): Deck {
     const runner = !research
       ? ''
       : job
-        ? `<i class="led on"></i>${L('running', 'bezig met')}: ${t2(job.title)}`
-        : `<i class="led idle"></i>${L('queue is empty: waiting for the next test', 'wachtrij is leeg: wacht op de volgende test')}`;
+        ? `<i class="led on"></i>${L('single test', 'losse test')}: ${t2(job.title)}`
+        : L('single tests: none waiting', 'losse tests: geen in de wachtrij');
+
+    // ---- the two lanes of the research lab
+    const sr = research?.search ?? null;
+    const dp = research?.deep ?? null;
+    const lanes = research?.lanes;
+    const total = (k: keyof LevelRow) => Object.values(sr?.levels ?? {}).reduce((a, r) => a + (Number(r[k]) || 0), 0);
+    const approx = (v: number) => (v < 0.05 ? '0' : v < 10 ? v.toFixed(1).replace('.', getLang() === 'nl' ? ',' : '.') : integer(Math.round(v)));
+    const luckEm = (v: number) => `<em>${L('luck alone', 'toeval alleen')} ≈ ${approx(v)}</em>`;
+    const VER: Record<Refined['verdict'], [string, string]> = {
+      candidate: ['Candidate', 'Kandidaat'],
+      held: ['Partly held', 'Hield deels stand'],
+      faded: ['Fell away', 'Viel weg'],
+      peak: ['Lone peak', 'Toevalspiek'],
+      weak: ['Too weak', 'Te zwak'],
+    };
+    const tnum = (v: number | null | undefined) => (v === null || v === undefined ? '—' : v.toFixed(1).replace('.', getLang() === 'nl' ? ',' : '.'));
+    const searchCard = research
+      ? `<article class="hud">
+          <header class="hud-h"><i class="led ${lanes?.search ? 'on' : 'idle'}"></i>${L('Main search', 'Hoofdonderzoek')}<span class="hud-note">${
+            sr ? `${L('level', 'niveau')} ${escapeHtml(sr.level)} · ${integer(sr.pos)} / ${integer(sr.size ?? 0)} ${L('signals', 'signalen')}` : L('starting', 'start op')
+          }</span></header>
+          <div class="hud-row">
+            <div><small>${L('Rules tested', 'Regels getest')}</small><b>${integer(total('tested'))}</b></div>
+            <div><small>${L('Through sieve 1', 'Door zeef 1')}</small><b>${integer(total('s1'))}${luckEm(total('luck1'))}</b></div>
+            <div><small>${L('Through all three', 'Door alle drie')}</small><b class="${total('s3') ? 'pos' : ''}">${integer(total('s3'))}${luckEm(total('luck3'))}</b></div>
+          </div>
+          <p class="hud-say">${
+            lanes?.search && sr?.now
+              ? `${L('Now', 'Nu')}: ${t2(sr.now)}`
+              : L('Tries simple trading rules one after another, on 26 markets, and never stops.', 'Probeert eenvoudige handelsregels een voor een uit, op 26 markten, en stopt nooit.')
+          }</p>
+        </article>`
+      : '';
+    const deepKind = lanes?.deep?.kind;
+    const counts = dp?.counts ?? {};
+    const refinedN = Object.values(counts).reduce((a, b) => a + b, 0);
+    const recent = (dp?.results ?? [])
+      .slice(0, 4)
+      .map(
+        (r) =>
+          `<li class="v-${r.verdict}"><span class="j-chip">${L(...VER[r.verdict])}</span>${t2(r.to)}<br><span class="dim">t ${tnum(r.tStart)} → ${tnum(r.tTrain)} ${L('on the years it was tuned on', 'op de jaren waarop bijgesteld')}${
+            r.tF !== undefined && r.tF !== null ? ` · ${L('2023 to now', '2023 tot nu')}: t ${tnum(r.tF)}` : ''
+          }</span></li>`,
+      )
+      .join('');
+    const pl = research?.placebo?.search ?? null;
+    const plTested = Object.values(pl?.levels ?? {}).reduce((a, r) => a + r.tested, 0);
+    const plPassed = Object.values(pl?.levels ?? {}).reduce((a, r) => a + r.s1, 0);
+    const plLuck = Object.values(pl?.levels ?? {}).reduce((a, r) => a + r.luck1, 0);
+    const deepCard = research
+      ? `<article class="hud">
+          <header class="hud-h"><i class="led ${lanes?.deep ? 'on' : 'idle'}"></i>${L('Refining', 'Verdieping')}<span class="hud-note">${
+            deepKind === 'refine'
+              ? L('refining', 'verfijnt')
+              : deepKind === 'placebo'
+                ? L('measuring luck on placebo prices', 'meet toeval op nepkoersen')
+                : deepKind === 'job'
+                  ? L('single test', 'losse test')
+                  : L('waiting for promising rules', 'wacht op beloftevolle regels')
+          } · ${integer(dp?.waiting ?? 0)} ${L('waiting', 'wachten')}</span></header>
+          <div class="hud-row">
+            <div><small>${L('Promising found', 'Beloftevol gevonden')}</small><b>${integer(sr?.promising ?? 0)}</b></div>
+            <div><small>${L('Refined', 'Verfijnd')}</small><b>${integer(refinedN)}</b></div>
+            <div><small>${L('Candidates', 'Kandidaten')}</small><b class="${counts.candidate ? 'pos' : ''}">${integer(counts.candidate ?? 0)}${luckEm(dp?.luck ?? 0)}</b></div>
+          </div>
+          <p class="hud-say">${
+            deepKind === 'refine' && dp?.now
+              ? `${L('Now', 'Nu')}: ${t2(dp.now)}`
+              : L(
+                  'Rules that show some promise are adjusted step by step on the older years, then tested once on 2023 to now. What clears the bar there is a candidate: it does not trade until it has held on new prices.',
+                  'Regels die wat belofte tonen worden stap voor stap bijgesteld op de oudere jaren en daarna één keer getoetst op 2023 tot nu. Wat daar de lat haalt is een kandidaat: die handelt pas als hij ook op nieuwe koersen standhoudt.',
+                )
+          }</p>
+          ${recent ? `<ul class="refines">${recent}</ul>` : ''}
+          ${
+            plTested
+              ? `<p class="hud-say foot">${L(
+                  `Yardstick on placebo prices (direction scrambled): ${integer(plPassed)} of ${integer(plTested)} rules through sieve 1, luck alone says about ${approx(plLuck)}.`,
+                  `IJking op nepkoersen (richting door elkaar gegooid): ${integer(plPassed)} van ${integer(plTested)} regels door zeef 1, toeval alleen zegt ongeveer ${approx(plLuck)}.`,
+                )}</p>`
+              : ''
+          }
+        </article>`
+      : '';
     const journal = entries.length
       ? entries
           .map((e) => {
@@ -344,6 +461,8 @@ export function initDeck(src: DeckSources): Deck {
           <p>${sub}</p>
           <div class="lchips">${chips}</div>
         </article>
+        ${searchCard}
+        ${deepCard}
         <article class="hud grow">
           <header class="hud-h">${L('Research journal', 'Onderzoekslogboek')}<span class="hud-note">${runner}</span></header>
           <ul class="journal">${journal}</ul>
