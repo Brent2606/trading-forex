@@ -556,6 +556,58 @@ and −0.03R with doubled costs), it trades once a week, and it is one bucket ou
 printed: the same shape as the stacking candidate that turned out to be luck. It is written
 down here, not followed.
 
+## The research queue (set up 28 November 2026)
+
+From here on experiments run from a queue on the server, around the clock, one at a time
+(`runner.py`, a systemd service). A job is a small file in `queue/` naming a script whose plan
+and bar are already in this README; the runner starts it next to the bot, keeps the log, and
+writes the outcome to the journal the terminal shows (`journal.json` plus what finished since).
+Every night it also files the newest hourly bars of the bot's own broker feed in `live/`, so
+that later tests can be judged on prices no model here has seen.
+
+Two tests were queued first. Both are well-documented effects rather than searches, and both
+have their rules, costs and bar fixed here, before any run.
+
+### Trend following across all markets (`trend_all.py`; plan written down before the run)
+
+Trend following lost on currencies alone (above). Its published strength is in spreading over
+unrelated markets, so: the 16 currency pairs, gold, silver and the ten stock indices with at
+least six years of daily bars, on the broker's daily closes. Oil is left out: its financing
+follows the futures curve, and today's swap cannot stand for the past.
+
+- Signal, as before: the average of the signs of the past 21, 63 and 252 trading days; each
+  market sized to the same risk (60-day volatility); decided on yesterday's close; rebalanced
+  once a week.
+- Trading costs: half the measured round trip (spread, commission, slippage) per unit traded.
+- Financing every calendar night. Currency pairs: the interest difference from central-bank
+  rates, minus the broker's mark-up of 1.1% a year. Gold, silver and indices: a buyer pays
+  the central-bank rate of the market's currency plus the broker's mark-up, a seller receives
+  that rate minus the mark-up; the mark-up is read from the broker's own swap today (half the
+  gap between what a buyer and a seller pay: under 1% for metals, about 5.5% for indices).
+- Period: from the first day with ten markets; also shown from 2013, when every group is there.
+
+**The bar.** After all costs: a Sharpe ratio of at least 0.5 with a t-value of at least 2.5
+over the whole period, positive in both halves, and at least 0.3 from 2013. Only this one
+configuration counts; single look-backs are printed for information.
+
+### The turn of the month on stock indices (`turn_of_month.py`; plan written down before the run)
+
+A long-documented calendar effect: stock indices have earned much of their rise on the last
+trading day of the month and the first three of the next. Rule: hold each of the ten indices
+for exactly those four days (in at the close before the last trading day, out at the close of
+the third day of the new month), and nothing else.
+
+- Prices: the broker's daily closes. Cost: one round trip a month at the spread measured at
+  22:00 on the broker's clock, plus slippage.
+- Financing: a buyer pays the central-bank rate plus the broker's index mark-up for every
+  calendar night held. Dividends are not credited (against the trade; DE40 pays none out).
+- One result a month: the equal-weighted basket of the indices.
+
+**The bar.** After costs and financing the basket's monthly result must be positive with a
+t-value of at least 2.5 and positive in both halves; and the four days must beat the other
+days of the month (difference in mean daily return, t at least 2), or it is only the market
+going up. One cell; other windows and single indices are printed for information.
+
 ## Four traps this folder already fell into
 
 1. **Asking the data source for "all" daily history returns monthly bars.** The first trend
