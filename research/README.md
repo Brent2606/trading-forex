@@ -490,6 +490,45 @@ commission. At the moments it picks, a trade costs as much as on currencies. Res
 the cheap markets and hours would be a choice made after seeing this, so it is not done here;
 it would need its own test, written down first, on years this one did not use.
 
+### Step 4: only the cheap markets, in their own hours (plan written down 28 November 2026, before any run)
+
+**Why.** Step 3 showed the model reads direction a little (+0.05R a trade) but trades where a
+trade is dear. This test asks one question: does the model earn its costs when it may only
+trade where trading is cheap? The idea came from looking at step 3, so it must be judged on
+data that step 3 never judged.
+
+**Which data judges it.** Every year from 2020 on was judged in step 3. The years before
+(April 2016 to December 2019) were only ever training data: no prediction on them was looked at.
+So the test runs backwards: the model is trained on 2020-2026 (minus a purge gap) and judged on
+2016-2019. Its features only use the past of each bar, as always; what it learns comes from
+later years. That is not how a bot would trade, so passing here is a gate, not a result: a
+cell that clears the bar goes on to a paper test forward in time (new data the user exports
+every month), and only after that could anything be proposed for the bot.
+
+**Fixed here.**
+- Markets: XAUUSD, USTEC, US30, DE40, JP225 (the five whose round trip cost about 2% of an
+  hourly move over the last year, step 1). No oil, silver or other indices.
+- Entries only on bars that open in the market's home session as already fixed in `common.py`
+  (HOME): gold 15-20, USTEC and US30 16-22, DE40 10-18, JP225 3-8 on the broker's clock. The
+  model only learns from and is only judged on those bars.
+- Everything else exactly as step 3: settings M1 (stop and target 1.5 ATR, flat at 23:00) and
+  M2 (in for four hours), clock and day-trader features, seeds 7, 11 and 23, costs as measured,
+  a stress run with doubled spreads and slippage, the same yardsticks.
+- Only four cells count: the most confident 10% and 5% of M1 and M2 (the largest samples; the
+  2% and 1% buckets are printed for information only).
+
+**The bar.** With four cells, a per-day t-value of 2.5 turns up by luck about once in twenty
+test rounds. A cell clears the bar only if
+1. its per-day t-value on the average of the three seeds is at least 2.5;
+2. it is positive in 2016-2017 and in 2018-2019;
+3. every seed is positive in both blocks;
+4. sells do not lose, and it beats the same sides entered at random times;
+5. it is not negative with doubled spreads and slippage.
+
+**Expectation, written down first.** Low. Three and a half years at a few trades a day give
+a per-day t of about 1 for an edge of 0.03R; only an edge of 0.08R or more can reach 2.5 here.
+If no cell clears the bar, this line of research is closed.
+
 ## Four traps this folder already fell into
 
 1. **Asking the data source for "all" daily history returns monthly bars.** The first trend
