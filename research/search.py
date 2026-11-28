@@ -309,8 +309,126 @@ def _next(per_bar_value):
     return out
 
 
+# ---------------------------------------------------------------- candlestick patterns (candles.py; plan in README)
+CDL_NAMES = ('pin', 'hang', 'engulf', 'pierce', 'star', 'three', 'harami', 'doji', 'marubozu', 'tweezer')
+CDL_TF = ('H1', 'H4', 'D1')
+CDL_NL = {'pin': 'hamer / vallende ster', 'hang': 'omgekeerde hamer / hangende man', 'engulf': 'engulfing', 'pierce': 'piercing line / dark cloud cover',
+          'star': 'morning / evening star', 'three': 'drie witte soldaten / drie zwarte kraaien', 'harami': 'harami', 'doji': 'doji na een trend',
+          'marubozu': 'marubozu', 'tweezer': 'tweezer bodem / top'}
+CDL_EN = {'pin': 'hammer / shooting star', 'hang': 'inverted hammer / hanging man', 'engulf': 'engulfing', 'pierce': 'piercing line / dark cloud cover',
+          'star': 'morning / evening star', 'three': 'three white soldiers / black crows', 'harami': 'harami', 'doji': 'doji after a trend',
+          'marubozu': 'marubozu', 'tweezer': 'tweezer bottom / top'}
+
+
+def candles_of(M, tf):
+    """The market's candles on a timeframe, built from its hourly bars on the broker's clock (4-hour
+    candles start at 00, 04, ... of the broker's day; a day candle is the broker's trading day), and
+    for each the index of the hourly bar it ends with."""
+    key = ('agg', tf)
+    if key not in M.cache:
+        if tf == 'H1':
+            ends = np.arange(M.n)
+            M.cache[key] = (M.o, M.h, M.l, M.c, ends)
+        else:
+            k = M.day_id.astype(np.int64) * 6 + (M.srv.astype(np.int64) // 4 if tf == 'H4' else 0)
+            starts = np.flatnonzero(np.r_[True, k[1:] != k[:-1]])
+            ends = np.r_[starts[1:] - 1, M.n - 1]
+            M.cache[key] = (M.o[starts], np.maximum.reduceat(M.h, starts), np.minimum.reduceat(M.l, starts), M.c[ends], ends)
+    return M.cache[key]
+
+
+def candle_atr(h, l, c, n=14):
+    pc = np.r_[np.nan, c[:-1]]
+    tr = np.fmax(h - l, np.fmax(np.abs(h - pc), np.abs(l - pc)))
+    return pd.Series(tr).ewm(alpha=1 / n, adjust=False, min_periods=n).mean().to_numpy()
+
+
+def patterns(o, h, l, c, which):
+    """Per candle: +1 where the bullish form of the pattern closes, -1 where the bearish form does.
+    Textbook shapes; 'a fall before' means the previous close was below its 10-candle average."""
+    n = len(o)
+    a = candle_atr(h, l, c)
+    b = c - o
+    ab = np.abs(b)
+    r = h - l
+    uw = h - np.maximum(o, c)
+    lw = np.minimum(o, c) - l
+    sma = pd.Series(c).rolling(10).mean().to_numpy()
+
+    def sh(x, k):
+        return np.r_[np.full(k, np.nan), x[:-k]]
+
+    down = sh(c, 1) < sh(sma, 1)
+    up = sh(c, 1) > sh(sma, 1)
+    ok = r >= 0.5 * a
+    o1, c1, b1, a1, h1, l1 = sh(o, 1), sh(c, 1), sh(b, 1), sh(a, 1), sh(h, 1), sh(l, 1)
+    out = np.zeros(n, np.int8)
+    bull = bear = np.zeros(n, bool)
+    with np.errstate(invalid='ignore'):
+        if which == 'pin':            # hammer after a fall, shooting star after a rise
+            bull = ok & down & (lw >= 2 * ab) & (uw <= 0.15 * r)
+            bear = ok & up & (uw >= 2 * ab) & (lw <= 0.15 * r)
+        elif which == 'hang':         # inverted hammer after a fall, hanging man after a rise
+            bull = ok & down & (uw >= 2 * ab) & (lw <= 0.15 * r)
+            bear = ok & up & (lw >= 2 * ab) & (uw <= 0.15 * r)
+        elif which == 'engulf':
+            bull = ok & down & (b1 < 0) & (b > 0) & (o <= c1) & (c >= o1) & (ab > np.abs(b1))
+            bear = ok & up & (b1 > 0) & (b < 0) & (o >= c1) & (c <= o1) & (ab > np.abs(b1))
+        elif which == 'pierce':       # piercing line / dark cloud cover
+            long1 = np.abs(b1) >= 0.6 * a1
+            mid1 = (o1 + c1) / 2
+            bull = down & long1 & (b1 < 0) & (b > 0) & (o <= c1) & (c > mid1) & (c < o1)
+            bear = up & long1 & (b1 > 0) & (b < 0) & (o >= c1) & (c < mid1) & (c > o1)
+        elif which == 'star':         # morning / evening star
+            o2, c2, b2, a2 = sh(o, 2), sh(c, 2), sh(b, 2), sh(a, 2)
+            small = np.abs(b1) <= 0.25 * a1
+            fell, rose = sh(c, 3) < sh(sma, 3), sh(c, 3) > sh(sma, 3)
+            bull = fell & (b2 < 0) & (np.abs(b2) >= 0.6 * a2) & small & (b > 0) & (c > (o2 + c2) / 2)
+            bear = rose & (b2 > 0) & (np.abs(b2) >= 0.6 * a2) & small & (b < 0) & (c < (o2 + c2) / 2)
+        elif which == 'three':        # three white soldiers / three black crows
+            strong = ab >= 0.4 * a
+            all_up = (b > 0) & (sh(b, 1) > 0) & (sh(b, 2) > 0) & strong & sh(strong, 1).astype(bool) & sh(strong, 2).astype(bool)
+            all_dn = (b < 0) & (sh(b, 1) < 0) & (sh(b, 2) < 0) & strong & sh(strong, 1).astype(bool) & sh(strong, 2).astype(bool)
+            bull = all_up & (c > c1) & (c1 > sh(c, 2)) & (uw <= 0.3 * ab)
+            bear = all_dn & (c < c1) & (c1 < sh(c, 2)) & (lw <= 0.3 * ab)
+        elif which == 'harami':
+            long1 = np.abs(b1) >= 0.6 * a1
+            inside = (np.maximum(o, c) <= np.maximum(o1, c1)) & (np.minimum(o, c) >= np.minimum(o1, c1)) & (ab <= 0.5 * np.abs(b1))
+            bull = down & long1 & (b1 < 0) & (b > 0) & inside
+            bear = up & long1 & (b1 > 0) & (b < 0) & inside
+        elif which == 'doji':         # indecision after a move: expect it to turn
+            d = ok & (ab <= 0.1 * r)
+            bull, bear = d & down, d & up
+        elif which == 'marubozu':     # a candle of body only: expect more of the same
+            m = (ab >= 0.9 * r) & (r >= a)
+            bull, bear = m & (b > 0), m & (b < 0)
+        elif which == 'tweezer':
+            bull = ok & down & (b1 < 0) & (b > 0) & (np.abs(l - l1) <= 0.05 * a)
+            bear = ok & up & (b1 > 0) & (b < 0) & (np.abs(h - h1) <= 0.05 * a)
+    out[bull] = 1
+    out[bear] = -1
+    return out
+
+
+def candle_signal(M, pat, tf, hold):
+    """In the direction of the pattern from the close of its candle, for the next `hold` candles of
+    that timeframe; a newer pattern takes over."""
+    key = ('cdl', pat, tf)
+    if key not in M.cache:
+        o, h, l, c, ends = candles_of(M, CDL_TF[tf])
+        M.cache[key] = (patterns(o, h, l, c, CDL_NAMES[pat]), ends)
+    d, ends = M.cache[key]
+    s = np.zeros(M.n, np.int8)
+    for j in np.flatnonzero(d):
+        stop = ends[j + hold] if j + hold < len(ends) else M.n
+        s[ends[j]:stop] = d[j]
+    return s
+
+
 def signal(M, core, markets):
     fam, p = core[0], core[1:]
+    if fam == 'cdl':
+        return candle_signal(M, *p)
     c, n = M.c, M.n
     if fam == 'mom':                                    # the price against p hours ago
         x = np.zeros(n, np.int8)
@@ -640,6 +758,10 @@ def core_text(core, lang):
             parts.append(f'{LEADERS[p[0]]} in de laatste {p[1]} uur' if nl else f'{LEADERS[p[0]]} over the last {p[1]} hours')
         elif fam == 'clock':
             parts.append(f'elke dag van {p[0]:02d}:00 tot {(p[0] + p[1]) % 24:02d}:00' if nl else f'every day from {p[0]:02d}:00 to {(p[0] + p[1]) % 24:02d}:00')
+        elif fam == 'cdl':
+            names = CDL_NL if nl else CDL_EN
+            tf = {'H1': ('uur', 'hourly'), 'H4': ('4-uurs', '4-hour'), 'D1': ('dag', 'daily')}[CDL_TF[p[1]]]
+            parts.append(f'{names[CDL_NAMES[p[0]]]} op {tf[0]}kaarsen, {p[2]} kaars(en) vast' if nl else f'{names[CDL_NAMES[p[0]]]} on {tf[1]} candles, held {p[2]}')
         elif fam == 'day':
             names = ['maandag', 'dinsdag', 'woensdag', 'donderdag', 'vrijdag'] if nl else ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']
             parts.append(f'elke {names[p[0]]}' if nl else f'every {names[p[0]]}')
@@ -702,7 +824,7 @@ def neighbours_core(core):
     for i, s in enumerate(core):
         fam, p = s[0], list(s[1:])
         for j, v in enumerate(p):
-            if fam in ('lead', 'day') and j == 0:
+            if (fam in ('lead', 'day') and j == 0) or (fam == 'cdl' and j < 2):
                 continue
             if fam == 'clock' and j == 0:
                 vals = [(v - 1) % 24, (v + 1) % 24]
@@ -717,7 +839,7 @@ def neighbours_core(core):
                     continue
                 if (fam in ('z', 'zh') and j == 1 and not 5 <= nv <= 40) or (fam == 'rsi' and j == 1 and not 5 <= nv <= 45):
                     continue
-                if (fam == 'clock' and j == 1 and nv > 23) or (fam in ('open', 'home') and nv > 8) or (fam == 'prev' and nv > 20):
+                if (fam == 'clock' and j == 1 and nv > 23) or (fam in ('open', 'home') and nv > 8) or (fam == 'prev' and nv > 20) or (fam == 'cdl' and nv > 48):
                     continue
                 q = p.copy()
                 q[j] = nv
@@ -1061,7 +1183,8 @@ def selftest():
     # 2. no signal may change when the future is cut off
     cuts = (3000, 5200, 8111)
     checked = 0
-    for core in [(s,) for s in singles()] + level_cores('B')[:40] + level_cores('C')[:20]:
+    cdl_cores = [(('cdl', pt, tf, k),) for pt in range(len(CDL_NAMES)) for tf in range(3) for k in (1, 6)]
+    for core in [(s,) for s in singles()] + cdl_cores + level_cores('B')[:40] + level_cores('C')[:20]:
         for sym, M in markets.items():
             full = core_signal(M, core, markets)
             for cut in cuts:
@@ -1076,6 +1199,24 @@ def selftest():
                 assert np.array_equal(part[:m], full[:m]), (core, sym, cut, int(np.flatnonzero(part[:m] != full[:m])[0]))
                 checked += 1
     print(f'{checked} signals worked out again on a history cut short: none of them changed')
+
+    # 2b. hand-made candles are recognised as the pattern they were drawn to be
+    def made(rows):
+        o, h, l, c = (np.array(x, float) for x in zip(*rows))
+        return o, h, l, c
+    fall = [(110 - 1.2 * k, 110.4 - 1.2 * k, 108.6 - 1.2 * k, 109 - 1.2 * k) for k in range(20)]   # twenty falling candles
+    hammer = made(fall + [(85.0, 85.2, 82.0, 85.1)])
+    assert patterns(*hammer, 'pin')[-1] == 1 and patterns(*hammer, 'hang')[-1] == 0
+    engulf = made(fall + [(85.0, 85.3, 83.6, 83.8), (83.6, 85.6, 83.4, 85.5)])
+    assert patterns(*engulf, 'engulf')[-1] == 1
+    doji = made(fall + [(85.0, 86.0, 84.0, 85.02)])
+    assert patterns(*doji, 'doji')[-1] == 1
+    rise = [(90 + 1.2 * k, 91.4 + 1.2 * k, 89.6 + 1.2 * k, 91 + 1.2 * k) for k in range(20)]
+    star = made(rise + [(114.5, 117.0, 114.4, 115.0)])
+    assert patterns(*star, 'pin')[-1] == -1
+    h4 = candles_of(markets['EURUSD'], 'H4')
+    assert np.all(np.diff(h4[4]) > 0) and h4[4][-1] == markets['EURUSD'].n - 1
+    print('candlestick shapes: hammer, engulfing, doji and shooting star recognised; 4-hour candles built')
 
     # 3. sizes and filters are known before the bar opens
     for sym, (k, df) in frames.items():

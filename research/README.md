@@ -712,6 +712,53 @@ What is shown in the terminal's Lab view: what each lane is doing, how many rule
 each sieve next to what luck alone would give, the refinements (before → after, and what the
 final stretch said) and every candidate.
 
+## Candlestick patterns (`candles.py`; plan written down 28 November 2026, before any run on real prices)
+
+The owner asked whether the bot could learn to trade candlestick patterns. Chart patterns as fixed
+rules lost after costs (above), and earlier studies mostly found no edge in candlesticks after
+costs either; they have not been tested here on their own, so they are now, in three parts, on the
+same 26 markets, costs, financing and stretches as the standing search (`search.py`).
+
+Ten patterns, each with its bullish and its bearish form, as the textbooks draw them; "after a
+fall" means the previous close was below its 10-candle average, "after a rise" above it; a candle
+must span at least half its ATR unless the pattern says otherwise:
+
+1. hammer after a fall / shooting star after a rise (a lower or upper wick of at least twice the body);
+2. inverted hammer after a fall / hanging man after a rise (the same shapes, read the other way);
+3. engulfing (the body swallows the previous, opposite body);
+4. piercing line / dark cloud cover (into the previous long body, past its middle);
+5. morning / evening star (long body, small body, a close past the middle of the first);
+6. three white soldiers / three black crows (three strong bodies the same way, small wicks against);
+7. harami (a small opposite body inside a long one);
+8. doji after a move (body at most a tenth of the range; expect a turn);
+9. marubozu (all body, at least one ATR; expect more of the same);
+10. tweezer bottom / top (two candles with the same low or high, the second turning).
+
+On hourly, 4-hour (from 00:00 on the broker's clock) and daily (the broker's trading day) candles,
+built from the hourly bars. A position is taken at the open after the pattern's candle and held
+for a number of candles of that timeframe; a newer pattern takes over.
+
+**Part 1, the textbook rules.** Every pattern on every timeframe, held three candles, no filters,
+on all markets together: 30 rules. Each is shown before and after costs over the whole period.
+**The bar:** after all costs t of at least 2.5 on the check stretch and on the final stretch, a
+Sharpe ratio of at least 0.5 on the final stretch (the weaker of money and beyond drift each
+time), and positive with spreads and slippage doubled. By luck about 0.001 of the 30 would pass.
+
+**Part 2, the sieves.** The same patterns, held 1, 3, 6 or 12 candles (120 signals), through the
+three sieves of the standing search at level A, with all its filters. Promising rules go to the
+refining lane like those of the main search, under the same rules and the same final bar.
+
+**Part 3, a model that learns candle shapes.** No pattern names: the shape of the last three
+candles (body, wicks and range in ATRs, where the close sits in the range), the gap, and the price
+against its 10- and 50-candle averages. A LightGBM model per group (currencies, indices, metals and
+oil) and timeframe (hourly, 4-hour) learns from the search stretch only (to 2019) whether the
+price is higher three candles later. It trades when its prediction is in the top or bottom tenth
+of what it predicted on that stretch, for three candles. Three seeds (7, 11, 23). **The bar:** as
+in part 1, in all three seeds. Six cells; by luck well under one in a hundred runs.
+
+A pass anywhere makes a candidate, no more: as everywhere in this folder, it trades nothing until
+it has held on prices that did not exist when it was found, and then only if the owner says so.
+
 ## Four traps this folder already fell into
 
 1. **Asking the data source for "all" daily history returns monthly bars.** The first trend
