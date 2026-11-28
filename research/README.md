@@ -608,6 +608,28 @@ t-value of at least 2.5 and positive in both halves; and the four days must beat
 days of the month (difference in mean daily return, t at least 2), or it is only the market
 going up. One cell; other windows and single indices are printed for information.
 
+**Results (28 November 2026, run by the queue): neither reaches its bar.**
+
+| Trend following, 24 markets, 2000-2026 | Per year | Sharpe |
+| --- | --- | --- |
+| Before costs | +0.6% | +0.15 |
+| After spread, commission and slippage | +0.5% | +0.12 |
+| After financing as well | −0.7% | −0.16 (t = −0.9) |
+| The same from 2013, every group present | −1.8% | −0.44 |
+
+Spreading over more markets does not rescue it: there is hardly a trend premium here before
+costs, and the broker's financing (5.5% a year on indices) turns it negative. Metals and
+indices alone: Sharpe −0.52.
+
+| Turn of the month, basket of ten indices, 171 months | Per month |
+| --- | --- |
+| The four days, before costs | +0.061% (t = +0.4) |
+| After the round trip and financing | −0.075% (t = −0.5) |
+| Mean daily move on the four days / on other days | +0.024% / +0.047% (t = −0.6) |
+
+In 2012-2026 the four days were no better than any other day; the effect from the older
+literature is not in this data, before costs or after.
+
 ## Four traps this folder already fell into
 
 1. **Asking the data source for "all" daily history returns monthly bars.** The first trend

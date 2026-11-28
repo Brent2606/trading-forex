@@ -1,0 +1,197 @@
+[
+ {
+  "id": "lab-rules",
+  "date": "2026-11-26",
+  "verdict": "none",
+  "title": {
+   "nl": "Strategieën die het lab kiest",
+   "en": "Strategies the lab picks"
+  },
+  "headline": {
+   "nl": "Op data die het lab niet had gezien verloren zijn beste strategieën ongeveer 0,07R per trade.",
+   "en": "On data the lab had not seen, its best strategies lost about 0.07R a trade."
+  }
+ },
+ {
+  "id": "trend-fx",
+  "date": "2026-11-27",
+  "verdict": "none",
+  "title": {
+   "nl": "Trend volgen op 16 valutaparen",
+   "en": "Trend following on 16 currency pairs"
+  },
+  "headline": {
+   "nl": "30 jaar dagkoersen: Sharpe +0,15 vóór kosten, −0,07 erna.",
+   "en": "30 years of daily closes: Sharpe +0.15 before costs, −0.07 after."
+  }
+ },
+ {
+  "id": "ml-slow",
+  "date": "2026-11-27",
+  "verdict": "none",
+  "title": {
+   "nl": "Leermodel op dag- en 4-uurskoersen",
+   "en": "Learning model on daily and 4-hour bars"
+  },
+  "headline": {
+   "nl": "Geen voordeel, ook niet met doelen van 1:2 of met de langere trend erbij.",
+   "en": "No edge, also not with 1:2 targets or the longer-term picture added."
+  }
+ },
+ {
+  "id": "carry",
+  "date": "2026-11-27",
+  "verdict": "small",
+  "title": {
+   "nl": "Carry: rente verdienen op valuta",
+   "en": "Carry: earning interest on currencies"
+  },
+  "headline": {
+   "nl": "+2,3 tot +3,1% per jaar na kosten, maar met een daling van 45% in 2008. Echt, maar te mager.",
+   "en": "+2.3 to +3.1% a year after costs, with a 45% drop in 2008. Real, but too thin."
+  }
+ },
+ {
+  "id": "carry-filter",
+  "date": "2026-11-27",
+  "verdict": "small",
+  "title": {
+   "nl": "Carry met een crashfilter",
+   "en": "Carry with a crash filter"
+  },
+  "headline": {
+   "nl": "Kleiner inzetten bij onrust halveert de ergste daling (naar ongeveer −24%) voor 0,5% minder rendement.",
+   "en": "Betting less when markets get rough halves the worst drop (to about −24%) for 0.5% less return."
+  }
+ },
+ {
+  "id": "styles",
+  "date": "2026-11-27",
+  "verdict": "none",
+  "title": {
+   "nl": "Value en dollar-carry erbij",
+   "en": "Adding value and dollar carry"
+  },
+  "headline": {
+   "nl": "Sharpe 0,14 tot 0,42, onder de lat van 0,5. Niet ingebouwd.",
+   "en": "Sharpe 0.14 to 0.42, below the bar of 0.5. Not built in."
+  }
+ },
+ {
+  "id": "clock",
+  "date": "2026-11-27",
+  "verdict": "none",
+  "title": {
+   "nl": "Effecten van het tijdstip en de drievoudige rente",
+   "en": "Time-of-day effects and the triple swap"
+  },
+  "headline": {
+   "nl": "De effecten bestaan echt (Sharpe +0,98 vóór kosten), maar zijn kleiner dan wat een trade kost (−0,79 erna).",
+   "en": "The effects are real (Sharpe +0.98 before costs) but smaller than the cost of a trade (−0.79 after)."
+  }
+ },
+ {
+  "id": "patterns-fx",
+  "date": "2026-11-27",
+  "verdict": "none",
+  "title": {
+   "nl": "Jouw vier patronen als vaste regels (forex)",
+   "en": "Your four patterns as fixed rules (currencies)"
+  },
+  "headline": {
+   "nl": "130.000 trades, zeven regels: −0,05 tot −0,17R na kosten. Vóór kosten een muntworp.",
+   "en": "130,000 trades, seven rules: −0.05 to −0.17R after costs. A coin flip before costs."
+  }
+ },
+ {
+  "id": "stacking",
+  "date": "2026-11-27",
+  "verdict": "rejected",
+  "title": {
+   "nl": "Leermodel met tijdstip-kennis (8 uur vasthouden)",
+   "en": "Learning model with clock features (8-hour hold)"
+  },
+  "headline": {
+   "nl": "Eén kandidaat leek +0,09R te maken; met een andere startwaarde verdween het. Het was toeval.",
+   "en": "One candidate seemed to make +0.09R; with another random seed it vanished. It was luck."
+  }
+ },
+ {
+  "id": "ml-h1",
+  "date": "2026-11-28",
+  "verdict": "none",
+  "title": {
+   "nl": "Leermodel op uurkoersen (forex)",
+   "en": "Learning model on hourly bars (currencies)"
+  },
+  "headline": {
+   "nl": "Het model voorspelt de richting een beetje (+0,055R per trade), maar een trade kost 0,073R. Sinds 2024 is het voordeel bijna weg (+0,017R).",
+   "en": "The model reads direction a little (+0.055R a trade), but a trade costs 0.073R. Since 2024 the skill is nearly gone (+0.017R)."
+  }
+ },
+ {
+  "id": "whatif",
+  "date": "2026-11-28",
+  "verdict": "none",
+  "title": {
+   "nl": "Dezelfde trades bij lagere kosten",
+   "en": "The same trades at lower costs"
+  },
+  "headline": {
+   "nl": "Zelfs zonder commissie komt het forex-model na 2021 op nul uit. Een goedkopere broker lost het niet op.",
+   "en": "Even without any commission the currency model ends at zero after 2021. A cheaper broker does not fix it."
+  }
+ },
+ {
+  "id": "costs-markets",
+  "date": "2026-11-28",
+  "verdict": "info",
+  "title": {
+   "nl": "Wat kost een trade op goud en indexen?",
+   "en": "What does a trade cost on gold and indices?"
+  },
+  "headline": {
+   "nl": "Goud, Nasdaq, Dow Jones, DAX en Nikkei: ongeveer 2% van de uurbeweging, tegen 10% bij forex.",
+   "en": "Gold, Nasdaq, Dow Jones, DAX and Nikkei: about 2% of an hourly move, against 10% on currencies."
+  }
+ },
+ {
+  "id": "patterns-markets",
+  "date": "2026-11-28",
+  "verdict": "none",
+  "title": {
+   "nl": "Patronen op goud, olie en indexen",
+   "en": "Patterns on gold, oil and indices"
+  },
+  "headline": {
+   "nl": "107.000 trades, negen regels: vóór kosten een muntworp, erna −0,03 tot −0,17R.",
+   "en": "107,000 trades, nine rules: a coin flip before costs, −0.03 to −0.17R after."
+  }
+ },
+ {
+  "id": "ml-markets",
+  "date": "2026-11-28",
+  "verdict": "none",
+  "title": {
+   "nl": "Leermodel op goud, olie en indexen",
+   "en": "Learning model on gold, oil and indices"
+  },
+  "headline": {
+   "nl": "−0,03 tot +0,03R per trade. Het model handelt vooral 's nachts, waar een trade net zo duur is als bij forex.",
+   "en": "−0.03 to +0.03R a trade. The model trades mostly at night, where a trade costs as much as on currencies."
+  }
+ },
+ {
+  "id": "cheap-hours",
+  "date": "2026-11-28",
+  "verdict": "none",
+  "title": {
+   "nl": "Alleen goedkope markten in hun eigen uren",
+   "en": "Only the cheap markets in their own hours"
+  },
+  "headline": {
+   "nl": "Beoordeeld op 2016-2019: −0,04 tot +0,03R, lat niet gehaald. Deze lijn is gesloten.",
+   "en": "Judged on 2016-2019: −0.04 to +0.03R, bar not reached. This line is closed."
+  }
+ }
+]

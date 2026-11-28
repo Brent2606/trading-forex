@@ -1,0 +1,13 @@
+[Unit]
+Description=NEONFX research queue (runs experiments around the clock, next to the bot)
+After=docker.service
+Wants=docker.service
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/neonfx-research/runner.py
+Restart=always
+RestartSec=15
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
