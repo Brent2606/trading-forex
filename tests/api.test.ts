@@ -135,6 +135,8 @@ describe('bot API for the terminal', () => {
   it('routes market, live and engine calls behind the token', async () => {
     const { handleRequest: hr } = await import('../bot/api');
     const ops: unknown[] = [];
+    // The research journal is a file that may not exist yet: null then, and the terminal gets an empty journal.
+    let journal: unknown = null;
     const srv = createServer((rq, rs) =>
       hr(rq, rs, {
         token: TOKEN,
@@ -148,6 +150,7 @@ describe('bot API for the terminal', () => {
           ops.push(op);
           return op.op === 'close' ? { ok: false, error: 'Position #9 not found' } : { ok: true };
         },
+        research: () => journal,
       }),
     );
     await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
@@ -165,6 +168,10 @@ describe('bot API for the terminal', () => {
       expect(no).toEqual({ ok: false, error: 'Position #9 not found' });
       expect((await fetch(`${b}/api/engine`, { method: 'POST', headers: h, body: '{"op":"reset"}' })).status).toBe(400);
       expect(ops).toEqual([{ op: 'breakEven', id: 3 }, { op: 'close', id: 9 }]);
+      expect((await fetch(`${b}/api/research`)).status).toBe(401);
+      expect(await (await fetch(`${b}/api/research`, { headers: h })).json()).toEqual({ updated: 0, entries: [] });
+      journal = { updated: 5, entries: [{ id: 'trend-all', verdict: 'none' }] };
+      expect(((await (await fetch(`${b}/api/research`, { headers: h })).json()) as { entries: { id: string }[] }).entries[0].id).toBe('trend-all');
     } finally {
       srv.close();
     }

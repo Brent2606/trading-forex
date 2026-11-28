@@ -41,6 +41,8 @@ export interface UiPrefs {
   deskMax: boolean;
   /** The Trades tab has been shown once (it opens first for a new visitor). */
   tradesTab: boolean;
+  /** Which of the three views is open: the 3D overview, the terminal or the lab. */
+  view: 'overview' | 'terminal' | 'lab';
 }
 
 export const DEFAULT_PREFS: UiPrefs = {
@@ -56,6 +58,7 @@ export const DEFAULT_PREFS: UiPrefs = {
   weekendPractice: false,
   deskMax: false,
   tradesTab: false,
+  view: 'overview',
 };
 
 export function loadPrefs(): UiPrefs {
@@ -70,6 +73,7 @@ export function loadPrefs(): UiPrefs {
   if (!TIMEFRAMES.includes(p.tf)) p.tf = DEFAULT_PREFS.tf;
   if (!['candles', 'heikin', 'line'].includes(p.chartType)) p.chartType = 'candles';
   if (!['rsi', 'macd', 'stoch', 'none'].includes(p.lower)) p.lower = 'rsi';
+  if (!['overview', 'terminal', 'lab'].includes(p.view)) p.view = 'overview';
   const t = p.ticket;
   if (!['market', 'limit', 'stop'].includes(t.type)) t.type = 'market';
   if (t.mode !== 'risk' && t.mode !== 'lots') t.mode = 'risk';

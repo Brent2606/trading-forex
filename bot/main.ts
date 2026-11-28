@@ -53,6 +53,8 @@ const HISTORY = join(DATA, 'history');
 const STATE_FILE = join(DATA, 'neonfx-state.json');
 const LOG_FILE = join(DATA, 'neonfx.log');
 const MARKET_FILE = join(DATA, 'neonfx-market.json.gz');
+/** Written by the research queue on the same machine (research/runner.py); the terminal shows it in the Lab view. */
+const RESEARCH_FILE = join(DATA, 'research.json');
 const PORT = Number(env.NEONFX_PORT ?? 8787);
 const HOST = env.NEONFX_HOST ?? '127.0.0.1';
 const DUTY = Math.min(1, Math.max(0.1, Number(env.NEONFX_LAB_DUTY ?? 1) || 1));
@@ -572,7 +574,7 @@ async function main(): Promise<void> {
         generation: labStats?.generation ?? 0,
         tested: labStats?.tested ?? 0,
         perMinute: labRate,
-        best: hof.slice(0, 5).map((e) => ({
+        best: hof.slice(0, 12).map((e) => ({
           strategy: e.desc,
           score: Math.round(e.score * 100) / 100,
           trainR: Math.round(e.train.meanR * 1000) / 1000,
@@ -708,6 +710,17 @@ ${s.marketOpen ? '' : '<div style="color:#ffc23d">FX market closed for the weeke
     notes: autopilot.state.notes,
     status: Object.fromEntries([...apState.retired.map((d) => [d.id, 'retired']), ...apState.deployments.map((d) => [d.id, d.status])]),
   });
+  // The research journal is a file another process rewrites: read it again only when it changed.
+  let researchCache: { mtime: number; data: unknown } | null = null;
+  const researchDump = (): unknown => {
+    try {
+      const mtime = statSync(RESEARCH_FILE).mtimeMs;
+      if (!researchCache || researchCache.mtime !== mtime) researchCache = { mtime, data: JSON.parse(readFileSync(RESEARCH_FILE, 'utf8')) };
+      return researchCache.data;
+    } catch {
+      return null;
+    }
+  };
   const res = (r: { ok: boolean; error?: string }): EngineOpResult => (r.ok ? { ok: true } : { ok: false, error: r.error ?? 'Rejected' });
   const engineOp = (op: EngineOp): EngineOpResult => {
     let out: EngineOpResult;
@@ -749,7 +762,7 @@ ${s.marketOpen ? '' : '<div style="color:#ffc23d">FX market closed for the weeke
     return out;
   };
   createServer((rq, rs) =>
-    handleRequest(rq, rs, { token: access.token, status, page, control, terminal, market: marketDump, live, notes: notesDump, engine: engineOp }),
+    handleRequest(rq, rs, { token: access.token, status, page, control, terminal, market: marketDump, live, notes: notesDump, engine: engineOp, research: researchDump }),
   )
     .on('error', (e) => log(`Status server: ${e.message}`, 'err'))
     .listen(PORT, HOST, () =>

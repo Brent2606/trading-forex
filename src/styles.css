@@ -2159,3 +2159,711 @@ input[type='checkbox'] {
   justify-content: flex-end;
   margin-top: 16px;
 }
+
+/* ============================== the 3D world and the three views ============================== */
+/* One WebGL canvas behind everything (src/ui/world.ts): a real-time globe with the lab as a ring
+   around it. The overview and the lab float glass panels over it; the terminal dims it. */
+.world {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: -1;
+  display: block;
+  touch-action: none;
+  cursor: grab;
+  transition: opacity 0.6s ease;
+}
+.world:active {
+  cursor: grabbing;
+}
+.world.dim {
+  opacity: 0.22;
+  cursor: default;
+}
+html:not(.no-webgl):not(.fx-off) .floor {
+  display: none;
+}
+.world-labels {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+}
+.wl {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: -5px 0 0 -5px;
+  font: 600 10px/1 var(--font-display);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--dim);
+  white-space: nowrap;
+  transition: opacity 0.35s ease;
+  will-change: transform;
+}
+.wl i {
+  width: 9px;
+  height: 9px;
+  border: 1.5px solid var(--faint);
+  border-radius: 50%;
+  flex: none;
+}
+.wl b {
+  font-weight: 600;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgb(7 6 13 / 0.6);
+}
+.wl.city.open {
+  color: var(--text);
+}
+.wl.city.open i {
+  border-color: var(--up);
+  background: var(--up);
+  box-shadow: 0 0 0 4px rgb(0 240 181 / 0.18), var(--glow-up);
+  animation: pulse-dot 2.2s ease-in-out infinite;
+}
+.wl.sat {
+  letter-spacing: 0.06em;
+  text-transform: none;
+  font: 500 10.5px/1 var(--font-data);
+}
+.wl.sat i {
+  width: 7px;
+  height: 7px;
+  border-color: var(--accent);
+  background: var(--accent);
+  box-shadow: var(--glow-accent);
+}
+.wl.sat.pos i {
+  border-color: var(--up);
+  background: var(--up);
+  box-shadow: var(--glow-up);
+}
+.wl.sat.neg i {
+  border-color: var(--down);
+  background: var(--down);
+  box-shadow: var(--glow-down);
+}
+.wl.sat.off {
+  opacity: 0.45;
+}
+
+/* ---------- the view switch in the top bar ---------- */
+.views {
+  display: inline-flex;
+  padding: 3px;
+  gap: 2px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  background: rgb(13 11 25 / 0.7);
+}
+.views button {
+  appearance: none;
+  border: 0;
+  border-radius: 999px;
+  padding: 7px 16px;
+  background: none;
+  color: var(--dim);
+  font: 600 11.5px/1 var(--font-display);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition:
+    color 0.2s,
+    background 0.2s,
+    box-shadow 0.2s;
+}
+.views button:hover {
+  color: var(--text);
+}
+.views button[aria-selected='true'] {
+  color: #fff;
+  background: linear-gradient(135deg, rgb(138 107 255 / 0.55), rgb(45 226 255 / 0.28));
+  box-shadow:
+    0 0 0 1px rgb(138 107 255 / 0.6),
+    0 0 18px rgb(138 107 255 / 0.45);
+}
+.views button:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+
+/* ---------- which parts show in which view ---------- */
+.ov,
+.labv {
+  grid-area: stage;
+  min-width: 0;
+  min-height: 0;
+}
+.app.v-overview,
+.app.v-lab {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: 'top' 'tape' 'stage';
+  pointer-events: none; /* the empty middle belongs to the globe: drag it */
+}
+.app.v-overview > *,
+.app.v-lab > * {
+  pointer-events: auto;
+}
+.app.v-overview > .ov,
+.app.v-lab > .labv {
+  pointer-events: none;
+}
+.ov .hud,
+.labv .hud {
+  pointer-events: auto;
+}
+.app.v-overview > :is(.watch, .chartp, .rail, .side, .dock, .cmd),
+.app.v-lab > :is(.watch, .chartp, .rail, .side, .dock, .cmd) {
+  display: none;
+}
+.app.v-overview::after,
+.app.v-lab::after {
+  /* lighter scanlines over the 3D views */
+  background:
+    repeating-linear-gradient(to bottom, transparent 0 2px, rgb(0 0 0 / 0.07) 2px 3px),
+    radial-gradient(120% 90% at 50% 50%, transparent 62%, rgb(0 0 0 / 0.4) 100%);
+}
+@media (min-width: 1280px) and (min-height: 720px) {
+  .app.v-overview,
+  .app.v-lab {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto minmax(0, 1fr);
+    grid-template-areas: 'top' 'tape' 'stage';
+  }
+}
+
+/* ---------- glass panels that float over the world ---------- */
+.hud {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px 15px;
+  min-width: 0;
+  border: 1px solid rgb(138 107 255 / 0.26);
+  border-radius: 16px;
+  background: linear-gradient(160deg, rgb(30 26 62 / 0.74), rgb(11 9 24 / 0.82));
+  box-shadow:
+    0 22px 60px rgb(0 0 0 / 0.55),
+    inset 0 1px 0 rgb(255 255 255 / 0.07);
+  backdrop-filter: blur(12px) saturate(1.25);
+  -webkit-backdrop-filter: blur(12px) saturate(1.25);
+}
+.hud::before {
+  /* a lit edge along the top, like glass catching the light */
+  content: '';
+  position: absolute;
+  inset: -1px 18% auto 18%;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgb(45 226 255 / 0.7), rgb(138 107 255 / 0.7), transparent);
+  pointer-events: none;
+}
+.hud.grow {
+  flex: 1;
+  min-height: 0;
+}
+.hud-h {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: 600 11px/1.2 var(--font-display);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+.hud-note {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: 500 10.5px/1.2 var(--font-data);
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--faint);
+  text-align: right;
+}
+.led {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--faint);
+  flex: none;
+}
+.led.on {
+  background: var(--up);
+  box-shadow: var(--glow-up);
+  animation: pulse-dot 2s ease-in-out infinite;
+}
+.led.idle {
+  background: var(--warn);
+  box-shadow: 0 0 10px rgb(255 194 61 / 0.5);
+}
+.hud small {
+  display: block;
+  font: 600 9.5px/1 var(--font-display);
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.hud-eq strong {
+  display: block;
+  margin: 6px 0 4px;
+  font: 600 38px/1 var(--font-display);
+  letter-spacing: 0.01em;
+  color: #fff;
+  text-shadow: 0 0 22px rgb(138 107 255 / 0.55);
+  font-variant-numeric: tabular-nums;
+}
+.delta {
+  font: 500 11.5px/1.3 var(--font-data);
+  color: var(--dim);
+}
+.hud .pos {
+  color: var(--up);
+}
+.hud .neg {
+  color: var(--down);
+}
+.spark {
+  display: block;
+  width: 100%;
+  height: 58px;
+  overflow: visible;
+}
+.spark polyline {
+  fill: none;
+  stroke: var(--up);
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+  filter: drop-shadow(0 0 5px rgb(0 240 181 / 0.6));
+}
+.spark.neg polyline {
+  stroke: var(--down);
+  filter: drop-shadow(0 0 5px rgb(255 47 125 / 0.6));
+}
+.spark .base {
+  stroke: var(--line-2);
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+  vector-effect: non-scaling-stroke;
+}
+.hud-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.hud-row b {
+  display: block;
+  margin-top: 6px;
+  font: 600 16px/1.15 var(--font-data);
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.hud-row b em {
+  display: block;
+  margin-top: 3px;
+  font: 400 10px/1.2 var(--font-data);
+  color: var(--faint);
+}
+.hud-say {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+.hud-say.foot {
+  font-size: 11px;
+  color: var(--faint);
+}
+.hud-empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--faint);
+}
+.hud-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+.hud-list li {
+  display: grid;
+  grid-template-columns: minmax(64px, auto) auto 1fr auto;
+  align-items: baseline;
+  gap: 10px;
+  padding: 7px 0;
+  border-top: 1px solid rgb(58 50 112 / 0.45);
+  font: 500 12px/1.2 var(--font-data);
+}
+.hud-list li:first-child {
+  border-top: 0;
+}
+.hud-list li.hud-empty {
+  display: block;
+}
+.hud-list .pair {
+  font: 600 12.5px/1.2 var(--font-display);
+  letter-spacing: 0.04em;
+  color: var(--text);
+}
+.hud-list .dir {
+  font-size: 10px;
+  letter-spacing: 0.1em;
+}
+.hud-list .dir.buy {
+  color: var(--up);
+}
+.hud-list .dir.sell {
+  color: var(--down);
+}
+.hud-list .lots {
+  color: var(--faint);
+  font-size: 11px;
+}
+.hud-list b {
+  font-weight: 600;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.hud-list.sessions li {
+  grid-template-columns: 9px minmax(70px, auto) auto 1fr;
+}
+.hud-list.sessions i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--faint);
+  align-self: center;
+}
+.hud-list.sessions li.open i {
+  background: var(--up);
+  box-shadow: var(--glow-up);
+}
+.hud-list.sessions li.open .lots {
+  color: var(--up);
+}
+.hud-list.sessions b {
+  font-weight: 400;
+  color: var(--faint);
+  font-size: 11px;
+}
+.hud-go {
+  align-self: flex-start;
+  appearance: none;
+  border: 1px solid rgb(138 107 255 / 0.5);
+  border-radius: 999px;
+  padding: 7px 14px;
+  background: rgb(138 107 255 / 0.12);
+  color: var(--text);
+  font: 600 11px/1 var(--font-display);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition:
+    background 0.2s,
+    box-shadow 0.2s;
+}
+.hud-go:hover {
+  background: rgb(138 107 255 / 0.28);
+  box-shadow: var(--glow-accent);
+}
+.hud-go:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+
+/* ---------- overview: the globe in the middle, the bot on the left, the world on the right ---------- */
+.ov {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  padding: 6px 4px 12px;
+  align-content: start;
+}
+.ov-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.ov-center {
+  min-height: 46vh;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.ov-hint {
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgb(7 6 13 / 0.5);
+  font: 500 10.5px/1 var(--font-data);
+  color: var(--faint);
+}
+.ov-wait {
+  padding: 40px;
+  color: var(--dim);
+}
+@media (min-width: 1100px) {
+  .ov {
+    grid-template-columns: minmax(300px, 350px) minmax(0, 1fr) minmax(300px, 350px);
+    height: 100%;
+    align-content: stretch;
+  }
+  .ov-center {
+    min-height: 0;
+  }
+  .ov-col {
+    min-height: 0;
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  /* The two columns lean towards you, like the wings of a cockpit. */
+  html:not(.fx-off) .ov-left {
+    transform: perspective(1500px) rotateY(4deg);
+    transform-origin: 0 50%;
+  }
+  html:not(.fx-off) .ov-right {
+    transform: perspective(1500px) rotateY(-4deg);
+    transform-origin: 100% 50%;
+  }
+}
+
+/* ---------- lab: the research on the left, the bot's own lab on the right, the ring between ---------- */
+.labv {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  padding: 6px 4px 12px;
+  align-content: start;
+}
+.lab-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  min-height: 0;
+}
+.lab-center {
+  min-height: 38vh;
+}
+.lab-head small {
+  margin-bottom: 2px;
+}
+.lab-head strong {
+  font: 600 27px/1.12 var(--font-display);
+  color: #fff;
+  text-shadow: 0 0 22px rgb(138 107 255 / 0.5);
+}
+.lab-head strong.pos {
+  color: var(--up);
+  text-shadow: var(--glow-up);
+}
+.lab-head p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+.lchips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.lchip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  font: 500 10.5px/1 var(--font-data);
+  color: var(--dim);
+}
+.lchip b {
+  font: 600 13px/1 var(--font-data);
+  color: var(--text);
+}
+.lchip.pos b {
+  color: var(--up);
+}
+.lchip.warn b {
+  color: var(--warn);
+}
+.lchip.neg b {
+  color: var(--down);
+}
+.lchip.cyan b {
+  color: var(--cyan);
+}
+.journal {
+  list-style: none;
+  margin: 0 -6px 0 0;
+  padding: 0 6px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1;
+  max-height: 62vh;
+}
+.journal li {
+  padding: 9px 11px 10px;
+  border: 1px solid rgb(58 50 112 / 0.5);
+  border-left: 3px solid var(--faint);
+  border-radius: 10px;
+  background: rgb(13 11 25 / 0.5);
+}
+.journal .j-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.journal strong {
+  font: 600 13px/1.25 var(--font-display);
+  color: var(--text);
+}
+.journal time {
+  margin-left: auto;
+  font: 400 10px/1 var(--font-data);
+  color: var(--faint);
+}
+.journal p {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--dim);
+}
+.j-chip {
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: rgb(93 87 136 / 0.25);
+  font: 600 9.5px/1 var(--font-display);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--dim);
+  white-space: nowrap;
+}
+.journal .j-pass {
+  border-left-color: var(--up);
+}
+.journal .j-pass .j-chip {
+  background: var(--up-a);
+  color: var(--up);
+}
+.journal .j-small {
+  border-left-color: var(--warn);
+}
+.journal .j-small .j-chip {
+  background: var(--warn-a);
+  color: var(--warn);
+}
+.journal .j-rejected {
+  border-left-color: var(--down);
+}
+.journal .j-rejected .j-chip {
+  background: var(--down-a);
+  color: var(--down);
+}
+.journal .j-info,
+.journal .j-running,
+.journal .j-queued {
+  border-left-color: var(--cyan);
+}
+.journal .j-info .j-chip,
+.journal .j-running .j-chip,
+.journal .j-queued .j-chip {
+  background: rgb(45 226 255 / 0.14);
+  color: var(--cyan);
+}
+.journal .j-running {
+  box-shadow: 0 0 0 1px rgb(45 226 255 / 0.35);
+}
+.hud-scroll {
+  overflow: auto;
+  min-height: 0;
+  flex: 1;
+  margin: 0 -4px;
+}
+.hud-tbl {
+  width: 100%;
+  border-collapse: collapse;
+  font: 500 11.5px/1.25 var(--font-data);
+}
+.hud-tbl th {
+  position: sticky;
+  top: 0;
+  padding: 0 4px 6px;
+  background: rgb(17 14 36);
+  font: 600 9.5px/1 var(--font-display);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--faint);
+  text-align: left;
+}
+.hud-tbl td {
+  padding: 6px 4px;
+  border-top: 1px solid rgb(58 50 112 / 0.4);
+  color: var(--text);
+  white-space: nowrap;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hud-tbl .r {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.hud-tbl td.hud-empty {
+  white-space: normal;
+  max-width: none;
+  border: 0;
+}
+.tagr {
+  color: var(--up);
+}
+@media (min-width: 1100px) {
+  .labv {
+    grid-template-columns: minmax(360px, 1.15fr) minmax(180px, 0.95fr) minmax(360px, 1.05fr);
+    height: 100%;
+    align-content: stretch;
+  }
+  .lab-center {
+    min-height: 0;
+  }
+  .journal {
+    max-height: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .led.on,
+  .wl.city.open i {
+    animation: none;
+  }
+}
+
+/* ---------- the terminal's own panels in the same glass ---------- */
+.panel {
+  clip-path: none;
+  border-radius: 12px;
+  border-color: rgb(138 107 255 / 0.22);
+  background: linear-gradient(180deg, rgb(24 21 48 / 0.93), rgb(12 10 24 / 0.95));
+  box-shadow:
+    0 14px 38px rgb(0 0 0 / 0.5),
+    inset 0 1px 0 rgb(255 255 255 / 0.05);
+  overflow: hidden;
+}
+.panel::after {
+  display: none;
+}

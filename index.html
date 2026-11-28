@@ -15,6 +15,8 @@
   </head>
   <body>
     <div class="floor" aria-hidden="true"></div>
+    <canvas id="world" class="world" aria-hidden="true"></canvas>
+    <div class="world-labels no-tr" id="world-labels" aria-hidden="true"></div>
     <div class="boot" id="boot" role="status" aria-live="polite">
       <div class="boot-inner">
         <div class="logo boot-logo" data-text="NEONFX">NEONFX</div>
@@ -30,6 +32,7 @@
           <span class="logo" data-text="NEONFX">NEONFX</span>
           <span class="brand-sub">FX PAPER-TRADING TERMINAL</span>
         </div>
+        <nav class="views no-tr" id="views" role="tablist"></nav>
         <div class="acct" id="acct">
           <div class="stat"><span class="k">Balance</span><span class="v" id="m-balance">—</span></div>
           <div class="stat"><span class="k">Equity</span><span class="v big" id="m-equity">—</span></div>
@@ -53,6 +56,10 @@
 
       <!-- ============================== TICKER TAPE ============================== -->
       <div class="tape" aria-hidden="true"><div class="tape-track" id="tape-track"></div></div>
+
+      <!-- ============================== OVERVIEW AND LAB (drawn by src/ui/deck.ts) ============================== -->
+      <section class="ov no-tr" id="ov" hidden></section>
+      <section class="labv no-tr" id="labv" hidden></section>
 
       <!-- ============================== MARKET WATCH ============================== -->
       <section class="panel watch" aria-label="Market watch">

@@ -17,7 +17,10 @@ import { LabClient } from './labClient';
 import { initBacktest, tfForBarMs } from './backtestPanel';
 import { CandleChart, type PriceLine } from './chart';
 import { loadPrefs, type App, type OrderIntent, type SoundKind, type ToastKind, type UiMarket } from './context';
-import type { LiveDump, MarketDump, NotesDump } from '../core/botTypes';
+import type { BotStatus, LiveDump, MarketDump, NotesDump } from '../core/botTypes';
+import { liveMean } from '../core/autopilot';
+import { isFxOpen } from '../core/time';
+import { initDeck, type Deck, type ResearchDump } from './deck';
 import { botGet, readBotLink, RemoteEngine, RemoteMarket, type BotLink } from './remote';
 import { initDesk } from './desk';
 import { $, pressSeg, priceHtml, setSigned, setText } from './dom';
@@ -382,6 +385,9 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
       (market.seed.source === 'ecb' ? 'European Central Bank reference rates.' : market.seed.source === 'resumed' ? 'your last session.' : 'built-in reference rates.') +
       ' It is not a live market feed.';
 
+  // The views and the 3D world are set up further down; the toggles above them only use it once it exists.
+  let deck: Deck | null = null;
+
   // ---- language
   const langBtn = $('lang-toggle');
   const syncLangBtn = () => {
@@ -401,6 +407,7 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
     botPanel.render();
     trades.render();
     help.render();
+    deck?.render();
     renderTape();
     if (prefs.tab === 'performance') desk.renderPerformance();
     log(getLang() === 'nl' ? 'Taal: Nederlands' : 'Language: English', 'info');
@@ -416,6 +423,7 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
     sndBtn.setAttribute('aria-pressed', String(prefs.sound));
     chart.glow = prefs.fx;
     chart.request();
+    deck?.setFx(prefs.fx);
   }
   fxBtn.addEventListener('click', () => {
     prefs.fx = !prefs.fx;
@@ -933,6 +941,95 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
   const trades = initTrades(app, noteSource);
   const help = initHelp(!!bot);
   let deskDirty = false;
+
+  // ---- the three views (overview, terminal, lab) and the 3D world behind them
+  /** Without a bot: the browser's own account, autopilot and lab in the shape the bot reports them. */
+  const localStatus = (): BotStatus => {
+    const m = engine.metrics();
+    const now = Date.now();
+    const hist = engine.state.history;
+    const hof = apPanel.currentHof();
+    return {
+      time: new Date(now).toISOString(),
+      uptimeSec: 0,
+      feed: market.seed.label,
+      marketOpen: market.isOpen(),
+      equityHistory: [],
+      account: { ...m, marginLevel: Number.isFinite(m.marginLevel) ? m.marginLevel : null, trades: hist.length },
+      positions: engine.state.positions.map((p) => ({
+        id: p.id,
+        symbol: p.symbol,
+        side: p.side,
+        lots: unitsToLots(p.units),
+        entry: p.entry,
+        sl: p.sl,
+        tp: p.tp,
+        pl: Math.round(engine.floating(p) * 100) / 100,
+        autopilot: !!autopilot?.state.owned[String(p.id)],
+      })),
+      recentTrades: hist
+        .slice(-20)
+        .reverse()
+        .map((t) => ({ closeTime: t.closeTime, symbol: t.symbol, side: t.side, lots: unitsToLots(t.units), net: t.net, r: t.r, reason: t.reason })),
+      autopilot: {
+        enabled: autopilot?.state.config.enabled ?? false,
+        mode: autopilot?.state.config.mode ?? 'explore',
+        timeframe: autopilot?.state.config.tf ?? 'H1',
+        deployments: (autopilot?.state.deployments ?? []).map((d) => ({
+          strategy: d.desc,
+          status: d.status,
+          note: d.note,
+          liveTrades: d.live.n,
+          avgR: Math.round(liveMean(d.live) * 100) / 100,
+          net: Math.round(d.live.net * 100) / 100,
+          riskPct: 0,
+        })),
+        lessons: [],
+        counters: {},
+      },
+      lab: {
+        running: autopilot?.state.config.lab ?? false,
+        data: lab?.stats?.dataLabel ?? '',
+        generation: lab?.stats?.generation ?? 0,
+        tested: lab?.stats?.tested ?? 0,
+        perMinute: 0,
+        best: hof.slice(0, 12).map((e) => ({
+          strategy: e.desc,
+          score: Math.round(e.score * 100) / 100,
+          trainR: Math.round(e.train.meanR * 1000) / 1000,
+          validR: Math.round(e.val.meanR * 1000) / 1000,
+          holdoutR: Math.round(e.hold.meanR * 1000) / 1000,
+          pairsPositive: '-',
+          robust: e.robust,
+        })),
+      },
+      broker: null,
+      log: [],
+      summary: {
+        startBalance: engine.state.settings.startBalance,
+        totalNet: Math.round(hist.reduce((a, t) => a + t.net, 0) * 100) / 100,
+        wins: hist.filter((t) => t.net > 0).length,
+        losses: hist.filter((t) => t.net <= 0).length,
+        autoLocked: false,
+        dayLocked: engine.state.guard.enabled && engine.state.day.locked,
+        dayLockReason: engine.state.day.lockReason,
+        nextDecision: 0,
+        marketOpensAt: isFxOpen(now) ? null : nextFxChange(now),
+        realPrices: false,
+        labData: lab?.stats?.dataLabel ?? '',
+      },
+    };
+  };
+  deck = initDeck({
+    status: bot ? () => botGet<BotStatus>(bot.link, '/api/status', 8000) : async () => localStatus(),
+    research: bot ? () => botGet<ResearchDump>(bot.link, '/api/research', 8000).catch(() => null) : async () => null,
+    view: prefs.view,
+    fx: prefs.fx,
+    onView: (v) => {
+      prefs.view = v;
+      app.savePrefs();
+    },
+  });
 
   loadChart(true);
   setTab(prefs.tab);
