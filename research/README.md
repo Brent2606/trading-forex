@@ -285,6 +285,40 @@ dear), and what it earns over random entries is direction. This is the clearest 
 for what the model knows: choosing the side is worth about 0.055R a trade, measured far beyond
 chance, and acting on it costs 0.073R. The gap is a quarter of the costs.
 
+### The same trades at other costs, and year by year (`fx_books.sh`, `whatif_costs.py`, 28 November 2026)
+
+The first run was repeated with three random seeds and every trade written down, so the same
+trades could be priced again (the model learns "target before stop", so its trades do not
+depend on commission or slippage). Most confident 10%, about 24,600 trades a seed, 7.8 a day:
+
+| Per trade after costs, average of three seeds | All unseen years | Up to 2021 | After 2021 |
+| --- | --- | --- | --- |
+| As tested (7 dollars a lot, 0.3 pip slippage) | −0.020R (t = −3.0) | 0.000R | −0.048R |
+| Slippage 0.1 pip | −0.011R | +0.010R | −0.038R |
+| and commission 4.50 dollars a lot | +0.003R (t = +0.4) | +0.024R | −0.024R |
+| and no commission at all | +0.027R (t = +4.0) | +0.047R | 0.000R |
+
+The seeds agree (−0.018R, −0.018R, −0.025R as tested). Cheaper trading does not rescue it,
+because the skill itself has faded:
+
+| What choosing the side was worth | Per trade | Per-day t | What a trade cost |
+| --- | --- | --- | --- |
+| Unseen years up to 2021 | +0.072R | +7.8 | 0.072R |
+| After 2021 | +0.026R | +2.6 | 0.074R |
+| 2024 and later | +0.017R | +1.3 | 0.082R |
+
+Year by year: +0.19R (2014), +0.09R, +0.13R, +0.07R, +0.07R, +0.05R, +0.07R (2020), +0.02R,
++0.04R, +0.03R, +0.01R (2024), −0.01R, +0.05R (2026). Buys and sells carry it alike (+0.057R
+and +0.048R), also in the three hours after the rollover (+0.081R and +0.065R), so it is not
+the bid-price trap, which would show in buys only. It sits mostly in the quiet hours: +0.07 to
++0.08R for entries at 02:00-04:00 on the broker's clock, +0.03R on average later in the day.
+Restricting to the cheaper half of the pairs (chosen on cost alone) lifts the most confident
+1% to +0.022R as tested (t = +0.9; −0.004R after 2021): nothing to build on.
+
+**Reading it.** Up to 2021 the model read direction about as well as a trade costs. Since
+then that has shrunk to a third, and since 2024 it cannot be told from zero. On currencies the
+problem today is no longer only the costs.
+
 ## Other markets: gold, oil and stock indices (plan written down 27 November 2026, before the data existed)
 
 **Why.** On currencies every real effect found so far is worth about what a trade costs: a
@@ -427,6 +461,8 @@ docker run --rm -v /opt/neonfx-research:/work -w /work neonfx-research python fx
 docker run --rm -e SPREADS=/work/icm/spreads.json -v /opt/neonfx-research:/work -w /work neonfx-research python clock_effects.py icm/hourly rates icm_raw/meta.csv
 ./stack_icm.sh                            # the learning model with clock features, intraday with a fixed holding time
 ./fx_matched.sh                           # direction or cheap moments? the same runs with two more yardsticks
+./fx_books.sh                             # three seeds with every trade written down, then:
+docker run --rm -v /opt/neonfx-research:/work -w /work neonfx-research python whatif_costs.py fxbooks icm/spreads.json
 
 # gold, oil and stock indices: run mt5/NeonfxExportMarkets.mq5 in MetaTrader 5, copy MQL5/Files/neonfx_markets/* to mkt_raw/
 # (mt5/NeonfxSpreads.mq5 measures the spread of named markets again when their ticks came too late)
