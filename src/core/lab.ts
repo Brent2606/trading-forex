@@ -354,9 +354,12 @@ export class Lab {
   private queue: Genome[] = [];
   /** The leaderboard: only rules scored on the data in use. */
   private hofList: Evaluation[] = [];
-  /** Leaderboard rules with a void score (other data, or from before a restart): they wait here for a new one. */
+  /**
+   * Leaderboard rules with a void score (other data, or from before a restart): they wait here
+   * for a new one. Never a rule that was only found on stand-in prices.
+   */
   private stale: Evaluation[] = [];
-  /** Population rules waiting for a new score. */
+  /** Population rules, and finds on stand-in prices, waiting for a new score. */
   private stalePop: Genome[] = [];
   /** The leaderboard from before stand-in data, set aside until the real data is there. */
   private kept: Evaluation[] = [];
@@ -379,7 +382,9 @@ export class Lab {
     const usable = datasets.filter((d) => d.candles.length >= 300);
     const identity = dataIdentity(source, usable);
     const changed = identity.id !== this.stats.dataId;
-    if (provisional && !this.stats.provisional) this.kept = this.hof();
+    /** The scores of this moment were made on stand-in prices. */
+    const standIn = this.stats.provisional;
+    if (provisional && !standIn) this.kept = this.hof();
     this.stats.provisional = provisional;
     this.stats.dataKind = kind;
     this.stats.dataLabel = label;
@@ -389,10 +394,10 @@ export class Lab {
       this.stats.lastBar = identity.lastBar;
       this.stats.dataId = identity.id;
       this.stats.dataVersion++;
-      this.voidScores();
+      this.voidScores(standIn);
     }
     if (!provisional && this.kept.length) {
-      // The real data is there: the saved rules first, then what the search found meanwhile.
+      // The real data is there: the rules from before the stand-in prices wait for their re-test.
       const scored = new Set(this.hofList.map((e) => e.id));
       this.stale = voided([...this.kept.filter((e) => !scored.has(e.id)), ...this.stale]);
       this.kept = [];
@@ -401,11 +406,18 @@ export class Lab {
     return changed;
   }
 
-  /** Scores on other prices don't compare: nothing may be ranked, chosen or bred by them. */
-  private voidScores(): void {
-    this.stale = voided([...this.stale, ...this.hofList]);
+  /**
+   * Scores on other prices don't compare: nothing may be ranked, chosen or bred by them.
+   *
+   * With `standIn` the scores were made on stand-in prices. A rule found there is only a
+   * candidate: it waits with the population for a score on the next prices and is never listed
+   * among the leaderboard rules, which are what gets saved.
+   */
+  private voidScores(standIn: boolean): void {
+    const found = standIn ? this.hofList.map((e) => e.genome) : [];
+    if (!standIn) this.stale = voided([...this.stale, ...this.hofList]);
     this.hofList = [];
-    const waiting = new Map([...this.stalePop, ...this.pop.map((e) => e.genome)].map((g) => [genomeId(g), g]));
+    const waiting = new Map([...this.stalePop, ...this.pop.map((e) => e.genome), ...found].map((g) => [genomeId(g), g]));
     this.stalePop = [...waiting.values()];
     this.pop = [];
     // These were bred from parents chosen by their old scores: breed again after the re-test.
@@ -447,7 +459,11 @@ export class Lab {
     return [...this.hofList, ...this.stale];
   }
 
-  /** The rules to store: on stand-in data the leaderboard from before it, so a restart loses nothing. */
+  /**
+   * The rules to store: on stand-in data the leaderboard from before it, so a restart loses
+   * nothing. Otherwise the leaderboard and the rules that wait for their re-test. Either way
+   * never a rule that has only been scored on stand-in prices.
+   */
   saved(): Evaluation[] {
     return this.stats.provisional ? this.kept : this.hof();
   }

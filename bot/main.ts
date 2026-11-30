@@ -27,8 +27,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { freshState, parseState, TradingEngine, type EngineEvent } from '../src/core/account';
 import { Autopilot, DEFAULT_AUTOPILOT, freshAutopilotState, liveMean, parseAutopilotState, type ApLogKind, type Lesson } from '../src/core/autopilot';
-import { parseCsv } from '../src/core/csv';
-import { csvDataset } from '../src/core/datasets';
+import { parseCsv, type CsvImport } from '../src/core/csv';
+import { csvDataset, ratesFromData } from '../src/core/datasets';
 import { escapeHtml, money, moneySigned } from '../src/core/format';
 import type { Genome } from '../src/core/genome';
 import { displaySymbol, FALLBACK_RATES, INSTRUMENTS, unitsToLots } from '../src/core/instruments';
@@ -122,16 +122,29 @@ async function chooseSeed(saved: Partial<Saved>): Promise<MarketSeed> {
 }
 
 function realDatasets(mid: MarketSim['mid']): { datasets: Dataset[]; names: string[] } {
-  const datasets: Dataset[] = [];
-  const names: string[] = [];
+  const skip = (f: string, e: unknown) => log(`Skipping ${f}: ${e instanceof Error ? e.message : String(e)}`, 'warn');
+  const files: { f: string; csv: CsvImport }[] = [];
   for (const f of readdirSync(HISTORY)) {
     if (!/\.(csv|txt)$/i.test(f)) continue;
     try {
-      const csv = parseCsv(readFileSync(join(HISTORY, f), 'utf8'), f);
-      datasets.push(csvDataset(csv, mid));
+      files.push({ f, csv: parseCsv(readFileSync(join(HISTORY, f), 'utf8'), f) });
+    } catch (e) {
+      skip(f, e);
+    }
+  }
+  // Conversion rates from the files themselves, so the same files always give the same scores.
+  const rate = ratesFromData(
+    files.map(({ csv }) => [csv.symbol, csv.candles] as const),
+    mid,
+  );
+  const datasets: Dataset[] = [];
+  const names: string[] = [];
+  for (const { f, csv } of files) {
+    try {
+      datasets.push(csvDataset(csv, rate));
       names.push(`${f} (${csv.candles.length} bars)`);
     } catch (e) {
-      log(`Skipping ${f}: ${e instanceof Error ? e.message : String(e)}`, 'warn');
+      skip(f, e);
     }
   }
   return { datasets, names };
@@ -567,8 +580,9 @@ async function main(): Promise<void> {
         lastBar: labStats?.lastBar,
         provisional: labStats?.provisional,
         retest: labStats?.retest,
-        // Rules with a void score wait for their re-test and are not shown until then.
-        best: hof.filter((e) => e.dataVersion === labStats?.dataVersion).slice(0, 12).map((e) => ({
+        // Only what may decide something is shown as a result: no score that waits for a re-test
+        // and nothing scored on stand-in prices.
+        best: usableBoard(hof, labStats).slice(0, 12).map((e) => ({
           strategy: e.desc,
           score: Math.round(e.score * 100) / 100,
           trainR: Math.round(e.train.meanR * 1000) / 1000,

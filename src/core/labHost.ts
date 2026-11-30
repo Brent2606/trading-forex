@@ -14,12 +14,17 @@ export type LabOut =
   | { type: 'progress'; stats: LabStats; hof: Evaluation[]; saved: Evaluation[]; running: boolean; rate: number }
   | { type: 'validated'; req: number; ok: boolean; detail: string };
 
+/** What a lesson check is told when the real prices did not come in time. */
+export const NO_REAL_HISTORY = 'No real price history to check against yet: not confirmed for now';
+
 /**
  * Runs the lab in time slices: work for `slice` ms, then rest so the host stays responsive.
  * `duty` (0.1–1) is the share of time spent searching.
  *
- * A lesson check that comes in on stand-in prices waits for the real ones, at most `lessonWait`
- * ms: a verdict on stand-in prices would stay in force long after they are gone.
+ * A lesson is never judged on stand-in prices: the verdict would stay in force long after they
+ * are gone. A check that comes in on stand-in prices waits for the real ones. If they are not
+ * there after `lessonWait` ms it is answered "not confirmed", so the autopilot is not kept
+ * waiting and can look at the pattern again later.
  */
 export function createLabHost(post: (m: LabOut) => void, slice = 250, lessonWait = 10 * 60_000): (m: LabIn) => void {
   let lab = new Lab(1);
@@ -30,17 +35,21 @@ export function createLabHost(post: (m: LabOut) => void, slice = 250, lessonWait
   let lastPost = 0;
   const recent: number[] = [];
   type Check = Extract<LabIn, { type: 'validate' }>;
+  /** Lesson checks that came in on stand-in prices. */
   const waiting = new Set<Check>();
   const validate = (m: Check) => {
-    if (!waiting.delete(m) && lab.stats.provisional) {
-      // Stand-in prices: wait for the real ones, but never keep the autopilot waiting for good.
-      waiting.add(m);
-      const t = setTimeout(() => waiting.has(m) && validate(m), lessonWait);
-      (t as { unref?: () => void }).unref?.();
-      return;
-    }
     const r = validateLessonOnHistory(m.genomes, lab.data(), commission, (ctx) => lessonMatches(m.lesson.key, ctx));
-    post({ type: 'validated', req: m.req, ok: r.ok, detail: lab.stats.provisional ? `${r.detail} (checked on temporary prices)` : r.detail });
+    post({ type: 'validated', req: m.req, ...r });
+  };
+  const check = (m: Check) => {
+    if (!lab.stats.provisional) return validate(m);
+    waiting.add(m);
+    const t = setTimeout(() => {
+      if (!waiting.delete(m)) return;
+      if (lab.stats.provisional) post({ type: 'validated', req: m.req, ok: false, detail: NO_REAL_HISTORY });
+      else validate(m);
+    }, lessonWait);
+    (t as { unref?: () => void }).unref?.();
   };
 
   const progress = () => {
@@ -76,7 +85,11 @@ export function createLabHost(post: (m: LabOut) => void, slice = 250, lessonWait
       case 'data':
         lab.setData(m.datasets, m.kind, m.label, m.source, m.provisional);
         progress();
-        if (!lab.stats.provisional) [...waiting].forEach(validate);
+        if (!lab.stats.provisional) {
+          const ready = [...waiting];
+          waiting.clear();
+          ready.forEach(validate);
+        }
         break;
       case 'run':
         running = m.on;
@@ -89,7 +102,7 @@ export function createLabHost(post: (m: LabOut) => void, slice = 250, lessonWait
         progress();
         break;
       case 'validate':
-        validate(m);
+        check(m);
         break;
     }
   };

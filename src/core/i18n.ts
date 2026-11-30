@@ -683,6 +683,7 @@ const RULES: Rule[] = [
   [/^History agrees: those (\d+) trades lost (.+) in total$/, (n, r) => `Historie bevestigt: die ${n} trades verloren in totaal ${r}`],
   [/^History disagrees: those (\d+) trades made (.+) in total$/, (n, r) => `Historie spreekt het tegen: die ${n} trades leverden in totaal ${r} op`],
   [/^History has only (\d+) such trades: not enough to confirm$/, (n) => `De historie heeft maar ${n} van zulke trades: te weinig om te bevestigen`],
+  [/^No real price history to check against yet: not confirmed for now$/, () => 'Er is nog geen echte koershistorie om dit op te controleren: voorlopig niet bevestigd'],
   [/^Promoted: \+(.+) average over (\d+) live trades$/, (a, n) => `Gepromoveerd: +${a} gemiddeld over ${n} live trades`],
   [/^Demoted: live (.+) is well below its historical (.+)\. Back to small risk$/, (a, b) => `Gedegradeerd: live ${a} ligt ruim onder de historische ${b}. Terug naar klein risico`],
   [/^Benched: (.+)$/, (r) => `Gebankt: ${tr(r)}`],

@@ -1,15 +1,20 @@
+import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CTraderMarket, PT } from '../bot/ctrader';
 import { chooseLabData, type LabSources } from '../bot/labData';
-import type { Lesson } from '../src/core/autopilot';
-import type { Candle } from '../src/core/candles';
-import { dataIdentity } from '../src/core/dataId';
-import { genomeId } from '../src/core/genome';
+import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, TradingEngine } from '../src/core/account';
+import { Autopilot, freshAutopilotState, type Lesson } from '../src/core/autopilot';
+import { applyTick, type Candle } from '../src/core/candles';
+import type { CsvImport } from '../src/core/csv';
+import { DATA_LAYOUT, dataIdentity } from '../src/core/dataId';
+import { csvDataset, marketDatasets, ratesFromData } from '../src/core/datasets';
+import { ALL_SESSIONS, genomeId, normalize, type Genome } from '../src/core/genome';
 import { getInstrument, INSTRUMENTS } from '../src/core/instruments';
 import { DEFAULT_LAB, evaluateGenome, Lab, usableBoard, type Dataset, type Evaluation, type LabStats } from '../src/core/lab';
-import { createLabHost, type LabIn, type LabOut } from '../src/core/labHost';
+import { createLabHost, NO_REAL_HISTORY, type LabIn, type LabOut } from '../src/core/labHost';
 import { Rng } from '../src/core/rng';
 import { FakeCtrader } from './fakeCtrader';
+import { FakeMarket } from './helpers';
 
 /**
  * The lab and its prices: new prices always reach it (C1), and a score counts only for the
@@ -45,6 +50,7 @@ function prices(seed: number, trends: boolean): Record<string, Candle[]> {
 }
 const brokerSim = prices(77, true);
 const filesSim = prices(5, false);
+const otherSim = prices(9, true);
 
 /** `count` bars of a pair that end `back` bars before the newest one: a moving window, so the count never changes. */
 function bars(all: Record<string, Candle[]>, symbol: string, back: number, count = BARS): Candle[] {
@@ -58,6 +64,8 @@ const dataset = (symbol: string, candles: Candle[]): Dataset => {
 };
 const broker = (back = 24) => PAIRS.map((s) => dataset(s, bars(brokerSim, s, back)));
 const files = () => PAIRS.map((s) => dataset(s, bars(filesSim, s, 0)));
+/** Stand-in prices with a pattern of their own: the lab finds rules on these too. */
+const standIn = (back = 0) => PAIRS.map((s) => dataset(s, bars(otherSim, s, back)));
 
 const BROKER = 'history H1 · demo broker';
 const useBroker = (lab: Lab, back = 24) => lab.setData(broker(back), 'real', 'broker', BROKER);
@@ -106,38 +114,174 @@ describe('data identity (C1)', () => {
     const d = dataIdentity(BROKER, broker());
     const last = Math.max(...broker().map((x) => x.candles[x.candles.length - 1].t));
     expect(d).toMatchObject({ source: BROKER, pairs: 4, bars: 4 * BARS, lastBar: last });
-    expect(d.hash).toMatch(/^[0-9a-f]{16}$/);
+    expect(d.hash).toMatch(/^[0-9a-f]{64}$/);
     expect(d.id).toBe(`${BROKER} | 4 | ${4 * BARS} | ${new Date(last).toISOString()} | ${d.hash}`);
     expect(dataIdentity('files', broker()).id).not.toBe(d.id);
   });
 
-  it('sees one corrected price anywhere, with the same count and the same newest bar', () => {
+  it('sees one corrected number anywhere, with the same count and the same newest bar', () => {
     const base = dataIdentity(BROKER, broker());
-    for (const field of ['t', 'o', 'h', 'l', 'c'] as const) {
+    const seen = new Set([base.hash]);
+    for (const field of ['t', 'o', 'h', 'l', 'c', 'v'] as const) {
       const ds = broker();
-      ds[2].candles[700][field] += field === 't' ? 60_000 : 0.00001;
+      ds[2].candles[700][field] += field === 't' ? 60_000 : field === 'v' ? 1 : 0.00001;
       const changed = dataIdentity(BROKER, ds);
       expect(changed).toMatchObject({ bars: base.bars, lastBar: base.lastBar });
-      expect(changed.hash).not.toBe(base.hash);
+      seen.add(changed.hash);
     }
+    // The smallest possible change of one price: its last bit.
+    const ds = broker();
+    const bits = new Float64Array([ds[0].candles[0].o]);
+    new Uint8Array(bits.buffer)[0] ^= 1;
+    ds[0].candles[0].o = bits[0];
+    seen.add(dataIdentity(BROKER, ds).hash);
+    expect(seen.size).toBe(8);
   });
 
-  it('sees other costs or other pairs, but not the volume or the rate to dollars', () => {
+  it('sees everything else a score is made of: costs, the rate to dollars, which pair has which bars', () => {
     const base = dataIdentity(BROKER, broker());
-    const spread = broker();
-    spread[0].spreadPips += 0.1;
-    expect(dataIdentity(BROKER, spread).hash).not.toBe(base.hash);
-    const swapped = broker();
-    [swapped[0].candles, swapped[1].candles] = [swapped[1].candles, swapped[0].candles];
-    expect(dataIdentity(BROKER, swapped).hash).not.toBe(base.hash);
-    const rate = broker();
-    rate[0].conv = { kind: 'const', k: 1.2345 };
-    for (const c of rate[0].candles) c.v += 7;
-    expect(dataIdentity(BROKER, rate).id).toBe(base.id);
+    const other = (change: (ds: Dataset[]) => void) => {
+      const ds = broker();
+      change(ds);
+      return dataIdentity(BROKER, ds).hash;
+    };
+    const hashes = [
+      other((ds) => void (ds[0].spreadPips += 0.1)),
+      other((ds) => void (ds[0].pip *= 10)),
+      other((ds) => void (ds[0].conv = { kind: 'const', k: 1.2345 })),
+      other((ds) => void (ds[0].conv = { kind: 'const', k: 1.2346 })),
+      other((ds) => void (ds[0].conv = { kind: 'inverse' })),
+      other((ds) => void ([ds[0].candles, ds[1].candles] = [ds[1].candles, ds[0].candles])),
+      other((ds) => void ds.reverse()),
+      other((ds) => void (ds[0].symbol = 'EURUSX')),
+      other((ds) => void ds.pop()),
+      other((ds) => void ds[3].candles.pop()),
+      // The last bar of one pair moved to the front of the next: the same numbers in the same order.
+      other((ds) => void ds[1].candles.unshift(ds[0].candles.pop()!)),
+    ];
+    expect(new Set([base.hash, ...hashes]).size).toBe(hashes.length + 1);
+  });
+
+  it('is SHA-256 over a fixed layout, so any other program can compute the same id', () => {
+    // The layout, written out a second time with Node's own tools.
+    const parts: Buffer[] = [];
+    const number = (x: number) => {
+      const b = Buffer.alloc(8);
+      b.writeDoubleLE(x);
+      parts.push(b);
+    };
+    const text = (s: string) => {
+      number(Buffer.byteLength(s, 'utf8'));
+      parts.push(Buffer.from(s, 'utf8'));
+    };
+    const ds = broker();
+    ds[1].conv = { kind: 'const', k: 0.0066 };
+    text(DATA_LAYOUT);
+    number(ds.length);
+    for (const d of ds) {
+      text(d.symbol);
+      number(d.pip);
+      number(d.spreadPips);
+      number(d.conv.kind === 'one' ? 0 : d.conv.kind === 'inverse' ? 1 : 2);
+      number(d.conv.kind === 'const' ? d.conv.k : 0);
+      number(d.candles.length);
+      for (const c of d.candles) for (const x of [c.t, c.o, c.h, c.l, c.c, c.v]) number(x);
+    }
+    expect(dataIdentity(BROKER, ds).hash).toBe(createHash('sha256').update(Buffer.concat(parts)).digest('hex'));
+    expect(DATA_LAYOUT).toBe('neonfx-data-1');
   });
 
   it('copes with no data at all', () => {
     expect(dataIdentity('x', [])).toMatchObject({ pairs: 0, bars: 0, lastBar: 0 });
+    expect(dataIdentity('x', []).hash).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+describe('the rate that converts a result to dollars', () => {
+  // Yen crosses: their results are converted with one fixed rate, taken from USDJPY.
+  const CROSS = ['EURJPY', 'GBPJPY', 'USDJPY'];
+  const start: Record<string, number> = { EURJPY: 163, GBPJPY: 192, USDJPY: 151 };
+  const series = (seed: number): Record<string, Candle[]> =>
+    Object.fromEntries(
+      CROSS.map((symbol, k) => {
+        const rng = new Rng(seed * 100 + k);
+        let p = start[symbol];
+        const out: Candle[] = [];
+        for (let i = 0; i < 1300; i++) {
+          const o = p;
+          p = o * Math.exp((i % 200 < 100 ? 0.0005 : -0.0005) + (rng.next() - 0.5) * 0.004);
+          out.push({ t: Date.UTC(2026, 0, 5) + i * H, o, h: Math.max(o, p) * 1.0002, l: Math.min(o, p) * 0.9998, c: p, v: 1 });
+        }
+        return [symbol, out];
+      }),
+    );
+  const data = series(4);
+  const closed = (symbol: string) => data[symbol].slice(0, -1);
+  const fixed = (ds: Dataset[], symbol: string) => (ds.find((d) => d.symbol === symbol)!.conv as { kind: 'const'; k: number }).k;
+  const rule = normalize({ strategy: 'donchian', params: { period: 20 }, slAtr: 1, tpAtr: 2, trend: 0, exitOnOpposite: false, sessions: ALL_SESSIONS, vol: 0 });
+
+  it('is part of a score: one percent more or less changes the result of the same rule', () => {
+    const at = (k: number): Dataset[] => ['EURJPY', 'GBPJPY'].map((s) => ({ symbol: s, candles: closed(s), pip: 0.01, spreadPips: 1.5, conv: { kind: 'const', k } }));
+    const a = evaluateGenome(rule, at(1 / 151), DEFAULT_LAB);
+    const b = evaluateGenome(rule, at(1.01 / 151), DEFAULT_LAB);
+    expect(a.train.n).toBeGreaterThan(20);
+    expect(b.train.n).toBe(a.train.n);
+    expect(b.train.meanR).not.toBe(a.train.meanR);
+    expect(dataIdentity('x', at(1.01 / 151)).id).not.toBe(dataIdentity('x', at(1 / 151)).id);
+  });
+
+  it('comes from the bars themselves, so the same bars give the same rate whatever today\'s price is', () => {
+    const today = (usdjpy: number) => marketDatasets((s) => data[s], 'H1', CROSS, (s) => (s === 'USDJPY' ? usdjpy : undefined));
+    const a = today(140);
+    const b = today(160);
+    const close = closed('USDJPY')[closed('USDJPY').length - 1].c;
+    expect(fixed(a, 'EURJPY')).toBe(1 / close);
+    expect(fixed(a, 'GBPJPY')).toBe(1 / close);
+    expect(a.find((d) => d.symbol === 'USDJPY')!.conv).toEqual({ kind: 'inverse' });
+    expect(b.map((d) => d.conv)).toEqual(a.map((d) => d.conv));
+    expect(dataIdentity('x', b).id).toBe(dataIdentity('x', a).id);
+    // So the lab keeps its scores when the same bars are offered at another price of the day.
+    const lab = new Lab(1, CFG);
+    expect(lab.setData(a, 'real', 'x', 'x')).toBe(true);
+    expect(lab.setData(b, 'real', 'x', 'x')).toBe(false);
+  });
+
+  it('follows today\'s price only for a pair the data does not hold, and then counts as other data', () => {
+    const without = (usdjpy: number) => marketDatasets((s) => data[s], 'H1', ['EURJPY', 'GBPJPY'], (s) => (s === 'USDJPY' ? usdjpy : undefined));
+    const a = without(150);
+    const b = without(151.5);
+    expect(fixed(a, 'EURJPY')).toBe(1 / 150);
+    expect(fixed(b, 'EURJPY')).toBe(1 / 151.5);
+    expect(dataIdentity('x', b).id).not.toBe(dataIdentity('x', a).id);
+    // The lab does not keep scores that were made with the other rate.
+    const lab = new Lab(2, CFG);
+    lab.setData(a, 'real', 'x', 'x');
+    steps(lab, 30);
+    expect(lab.parents().length).toBeGreaterThan(0);
+    expect(lab.setData(b, 'real', 'x', 'x')).toBe(true);
+    expect(lab.parents()).toEqual([]);
+    expect(lab.data().map((d) => d.conv)).toEqual(b.map((d) => d.conv));
+    retestAll(lab);
+    for (const e of lab.parents()) {
+      const fresh = evaluateGenome(e.genome, b, CFG);
+      expect([e.fitness, e.score]).toEqual([fresh.fitness, fresh.score]);
+    }
+  });
+
+  it('comes from the price files too when they hold the pair for it', () => {
+    const csv = (symbol: string | null, candles: Candle[]): CsvImport => ({ candles, skipped: 0, symbol, pip: 0.01, digits: 3, barMs: H });
+    const files = [csv('EURJPY', closed('EURJPY')), csv('USDJPY', closed('USDJPY')), csv(null, closed('GBPJPY'))];
+    const today = (s: string) => (s === 'GBPUSD' ? 1.27 : s === 'USDJPY' ? 140 : undefined);
+    const rate = ratesFromData(
+      files.map((f) => [f.symbol, f.candles] as const),
+      today,
+    );
+    const close = closed('USDJPY')[closed('USDJPY').length - 1].c;
+    expect(rate('USDJPY')).toBe(close); // from the file, not today's 140
+    expect(rate('GBPUSD')).toBe(1.27); // not in the files: today's price
+    expect(rate('JPYUSD')).toBeUndefined();
+    expect(csvDataset(files[0], rate).conv).toEqual({ kind: 'const', k: 1 / close });
+    expect(csvDataset(files[2], rate).conv).toEqual({ kind: 'one' }); // unknown pair: as before
   });
 });
 
@@ -179,6 +323,51 @@ describe('choosing the data for the lab', () => {
     expect(chooseLabData(sources(none))).toMatchObject({ kind: 'real', provisional: false, label: 'cTrader demo · X H1, 4 pairs (real prices)' });
     const simulated = sources({ ...none, market: { label: 'SIM', real: false, series: (s) => bars(brokerSim, s, 0, 400) } });
     expect(chooseLabData(simulated)).toMatchObject({ kind: 'sim', provisional: false, label: 'simulated H1, 4 pairs' });
+  });
+
+  it('picks the same source as before this change, in every combination of what is available', () => {
+    /** The order of the code before (bot/main.ts at cc7d6ed), written out again. */
+    const before = (ctrader: string, hasFiles: boolean, real: boolean) => (ctrader === 'ready' ? 'history' : hasFiles ? 'files' : real ? 'live' : 'simulated');
+    for (const ctrader of ['ready', 'loading', 'none'])
+      for (const hasFiles of [true, false])
+        for (const real of [true, false]) {
+          const d = chooseLabData(
+            sources({
+              ctrader: ctrader === 'none' ? null : { label: 'cTrader demo · X', researchReady: ctrader === 'ready', research: ctrader === 'ready' ? research(24) : {} },
+              files: () => (hasFiles ? { datasets: files(), names: ['a.csv'] } : { datasets: [], names: [] }),
+              market: { label: real ? 'cTrader demo · X' : 'SIM', real, series: (s) => bars(brokerSim, s, 0, 400) },
+            }),
+          );
+          const was = before(ctrader, hasFiles, real);
+          const where = `cTrader ${ctrader}, files ${hasFiles}, real feed ${real}`;
+          expect(d.source.split(' ')[0], where).toBe(was);
+          expect(d.kind, where).toBe(was === 'simulated' ? 'sim' : 'real');
+          expect(d.labData, where).toBe(was === 'files' ? 'csv' : 'sim');
+          // New: whatever is used while the cTrader history loads only stands in.
+          expect(d.provisional, where).toBe(ctrader === 'loading');
+          expect(d.datasets.length, where).toBe(4);
+        }
+  });
+
+  it('gives the lab bars that later prices cannot change', () => {
+    // A live series as a price feed keeps it: the last bar is still forming.
+    const live = Object.fromEntries(PAIRS.map((s) => [s, bars(brokerSim, s, 0, 600)]));
+    const take = () => marketDatasets((s) => live[s], 'H1', PAIRS, () => undefined);
+    const lab = new Lab(1, CFG);
+    lab.setData(take(), 'real', 'live', 'live');
+    const { dataId } = lab.stats;
+    for (const s of PAIRS) {
+      const last = live[s][live[s].length - 1];
+      applyTick(live[s], last.t + 60_000, last.c * 1.01, 'H1'); // moves the forming bar
+      applyTick(live[s], last.t - 5 * H, last.c * 2, 'H1'); // a late price for an old bar: ignored by the feed
+      applyTick(live[s], last.t + H + 1, last.c * 0.99, 'H1'); // starts the next bar
+      live[s].shift(); // the feed drops its oldest bar
+    }
+    // What the lab holds is still exactly what it identified.
+    expect(dataIdentity('live', lab.data()).id).toBe(dataId);
+    // And the bar that closed meanwhile arrives with the next look.
+    expect(lab.setData(take(), 'real', 'live', 'live')).toBe(true);
+    expect(lab.stats.lastBar).toBe(live.EURUSD[live.EURUSD.length - 2].t);
   });
 
   // Requirement 1: new candles while the number of candles stays the same.
@@ -356,6 +545,39 @@ describe('a restart on stand-in prices (C4)', () => {
     expect(ids(usableBoard(lab.hof(), lab.stats)).sort()).toEqual(ids(found).sort());
   });
 
+  it('never lists a find on stand-in prices among the rules to save, not even just after the real prices arrive', () => {
+    const first = searched();
+    const real = ids(first.saved());
+    const lab = new Lab(8, CFG);
+    lab.restore(copy(first.saved()), copy(first.stats));
+    lab.setData(standIn(), 'real', 'files', 'files', true);
+    steps(lab, 200);
+    const found = lab.hof().filter((e) => e.dataVersion === lab.stats.dataVersion && !real.includes(e.id));
+    expect(found.length).toBeGreaterThan(0); // the lab did find other rules on the stand-in prices
+    expect(ids(lab.saved())).toEqual(real);
+    // Other stand-in prices in between: still nothing of it is listed.
+    lab.setData(standIn(12), 'real', 'files', 'files', true);
+    steps(lab, 10);
+    expect(ids(lab.saved())).toEqual(real);
+
+    // The real prices are in and the re-test has not run yet: the moment a save or a stop can fall in.
+    useBroker(lab);
+    expect(ids(lab.saved())).toEqual(real);
+    expect(ids(lab.hof())).toEqual(real);
+    // A restart at this very moment brings back the saved rules and nothing else.
+    const again = new Lab(9, CFG);
+    again.restore(copy(lab.saved()), copy(lab.stats));
+    expect(ids(again.hof())).toEqual(real);
+
+    // The finds are not thrown away: they are scored on the real prices like the population.
+    const done = retestAll(lab);
+    for (const e of found) expect(ids(done)).toContain(e.id);
+    expect(lab.stats.retest).toBe(0);
+    // What is saved from here on was scored on the real prices in use.
+    expect(lab.saved().length).toBeGreaterThan(0);
+    for (const e of lab.saved()) expect(e.dataId).toBe(lab.stats.dataId);
+  });
+
   it('keeps saved rules that do badly on the stand-in prices', () => {
     const first = searched();
     const saved = { hof: first.saved(), stats: first.stats };
@@ -471,20 +693,226 @@ describe('the lab host (restart from start to finish)', () => {
     for (const a of answers) expect(a.detail).not.toMatch(/temporary/);
   }, 20_000);
 
-  it('does not keep a lesson check waiting for good when the real prices stay away', async () => {
+  it('never judges a lesson on stand-in prices: without real prices it stays unconfirmed', async () => {
+    const first = searched();
+    const genomes = first.hof().map((e) => e.genome);
     const answers: Answer[] = [];
     const send = createLabHost((m) => void (m.type === 'validated' && answers.push(m)), 20, 30);
     send({ type: 'init', seed: 4, commission: 3.5, hof: [], stats: {}, blacklist: [] });
-    send({ type: 'data', datasets: files(), kind: 'real', label: 'files', source: 'files', provisional: true });
-    send({ type: 'validate', req: 7, lesson, genomes: [] });
+    // Stand-in prices on which a check would give a real verdict (they hold plenty of trades).
+    send({ type: 'data', datasets: broker(), kind: 'real', label: 'files', source: 'files', provisional: true });
+    send({ type: 'validate', req: 7, lesson, genomes });
+    send({ type: 'validate', req: 8, lesson, genomes });
     expect(answers).toEqual([]);
-    await vi.waitFor(() => expect(answers).toHaveLength(1), { timeout: 5000, interval: 10 });
-    expect(answers[0]).toMatchObject({ req: 7, ok: false });
-    expect(answers[0].detail).toMatch(/\(checked on temporary prices\)$/);
-    // Answered once: the real prices coming in later does not answer it again.
+    await vi.waitFor(() => expect(answers).toHaveLength(2), { timeout: 5000, interval: 10 });
+    // Not kept waiting for good, and not a verdict either way from the stand-in prices.
+    expect(answers).toEqual([
+      { type: 'validated', req: 7, ok: false, detail: NO_REAL_HISTORY },
+      { type: 'validated', req: 8, ok: false, detail: NO_REAL_HISTORY },
+    ]);
+    // Answered once: the real prices coming in later do not answer them again.
+    send({ type: 'data', datasets: broker(), kind: 'real', label: 'broker', source: BROKER, provisional: false });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(answers).toHaveLength(2);
+    // On the real prices the same check gets a verdict from history at once.
+    send({ type: 'validate', req: 9, lesson, genomes });
+    expect(answers).toHaveLength(3);
+    expect(answers[2].req).toBe(9);
+    expect(answers[2].detail).not.toBe(NO_REAL_HISTORY);
+    expect(answers[2].detail).toMatch(/^History /);
+  });
+});
+
+describe('a lesson check that waits for the real prices', () => {
+  type Answer = Extract<LabOut, { type: 'validated' }>;
+  const lesson = { id: 'l', key: { f: 'side', v: 'buy' }, label: 'x', n: 10, meanR: -1, restMeanR: 0, t: -2, status: 'pending', createdAt: 0, detail: '' } as unknown as Lesson;
+
+  it('is answered once, on the real prices, when they arrive in time', async () => {
+    const genomes = searched().hof().map((e) => e.genome);
+    const answers: Answer[] = [];
+    const send = createLabHost((m) => void (m.type === 'validated' && answers.push(m)), 20, 40);
+    send({ type: 'init', seed: 4, commission: 3.5, hof: [], stats: {}, blacklist: [] });
+    send({ type: 'data', datasets: files(), kind: 'real', label: 'files', source: 'files', provisional: true });
+    send({ type: 'validate', req: 1, lesson, genomes });
+    expect(answers).toEqual([]);
     send({ type: 'data', datasets: broker(), kind: 'real', label: 'broker', source: BROKER, provisional: false });
     expect(answers).toHaveLength(1);
+    expect(answers[0].req).toBe(1);
+    expect(answers[0].detail).toMatch(/^History /);
+    // The wait runs out afterwards: no second answer.
+    await new Promise((r) => setTimeout(r, 120));
+    expect(answers).toHaveLength(1);
   });
+});
+
+describe('the autopilot and the lab together', () => {
+  function autopilot(): Autopilot {
+    const m = new FakeMarket();
+    const engine = new TradingEngine(freshState({ ...DEFAULT_SETTINGS, commissionPerLot: 0 }, DEFAULT_GUARD), m);
+    return new Autopilot(freshAutopilotState({ enabled: true, universe: PAIRS, tf: 'H1' }), {
+      engine,
+      series: () => [],
+      quote: m.quote,
+      mid: m.mid,
+      now: m.now,
+      validate: async () => ({ ok: true, detail: 'ok' }),
+      log: () => {},
+    });
+  }
+  /** What the bot does every five seconds (bot/main.ts): only the usable board reaches the autopilot. */
+  const sync = (ap: Autopilot, lab: Lab) => ap.sync(usableBoard(lab.hof(), { ...lab.stats }));
+
+  it('picks nothing while rules wait for their re-test, and afterwards only on scores of the prices in use', () => {
+    const lab = searched();
+    const ap = autopilot();
+    const old = new Map(lab.hof().map((e) => [e.id, e.score]));
+    useBroker(lab, 0); // new prices: every score is void
+    // Without the guard the waiting rules would be picked: they still carry their old "passed" marks.
+    const careless = autopilot();
+    careless.sync(lab.hof());
+    expect(careless.state.deployments.length).toBeGreaterThan(0);
+    while (lab.stats.retest > 0) {
+      sync(ap, lab);
+      expect(ap.state.deployments).toEqual([]);
+      lab.step();
+    }
+    sync(ap, lab);
+    const board = new Map(usableBoard(lab.hof(), lab.stats).map((e) => [e.id, e]));
+    expect(ap.state.deployments.length).toBeGreaterThan(0);
+    for (const d of ap.state.deployments) {
+      const e = board.get(d.id)!;
+      expect(e.dataId).toBe(lab.stats.dataId);
+      expect(d.expected).toEqual({ valMeanR: e.val.meanR, holdMeanR: e.hold.meanR, score: e.score, robust: e.robust });
+    }
+    // The scores did change with the prices, so the old ones would have been wrong.
+    expect([...board.values()].some((e) => old.has(e.id) && old.get(e.id) !== e.score)).toBe(true);
+  });
+
+  it('picks nothing on stand-in prices, however good the rules look there', () => {
+    const lab = new Lab(3, CFG);
+    lab.setData(broker(), 'real', 'files', 'files', true);
+    const ap = autopilot();
+    for (let k = 0; k < 150; k++) {
+      lab.step();
+      sync(ap, lab);
+    }
+    expect(lab.hof().some((e) => e.validated && e.dataVersion === lab.stats.dataVersion)).toBe(true);
+    expect(ap.state.deployments).toEqual([]);
+    useBroker(lab);
+    while (lab.stats.retest > 0) {
+      sync(ap, lab);
+      expect(ap.state.deployments).toEqual([]);
+      lab.step();
+    }
+    sync(ap, lab);
+    expect(ap.state.deployments.length).toBeGreaterThan(0);
+    for (const d of ap.state.deployments) expect(usableBoard(lab.hof(), lab.stats).find((e) => e.id === d.id)?.dataId).toBe(lab.stats.dataId);
+  });
+});
+
+describe('any order of new prices, stand-in prices, restarts and bans', () => {
+  type Inner = { hofList: Evaluation[]; pop: Evaluation[]; stale: Evaluation[]; stalePop: Genome[]; queue: Genome[] };
+  const inner = (lab: Lab) => lab as unknown as Inner;
+  /** The prices a bot can get: two days of the broker's history, and two stand-ins while that loads. */
+  const sets = [
+    { data: () => broker(24), source: BROKER, standIn: false },
+    { data: () => broker(0), source: BROKER, standIn: false },
+    { data: () => files(), source: 'files', standIn: true },
+    { data: () => standIn(), source: 'live H1 · demo broker', standIn: true },
+  ];
+
+  /** What must hold after every single step, whatever happened before. */
+  function expectSound(lab: Lab, onlyStandIn: ReadonlySet<string>, keptAtEntry: readonly string[] | null): void {
+    const { hofList, pop, stale, stalePop, queue } = inner(lab);
+    const { dataId, dataVersion, provisional, retest } = lab.stats;
+    // Every score that can rank, pick or breed was made on the prices in use.
+    for (const e of [...hofList, ...pop, ...lab.parents()]) {
+      expect(e.dataVersion).toBe(dataVersion);
+      expect(e.dataId).toBe(dataId);
+    }
+    // What waits has no score that counts, is counted exactly, and nothing is bred meanwhile.
+    for (const e of stale) expect(e.dataVersion).toBe(-1);
+    expect(retest).toBe(new Set([...ids(stale), ...stalePop.map(genomeId)]).size);
+    if (retest > 0) expect(queue).toEqual([]);
+    expect(new Set(ids(lab.hof())).size).toBe(lab.hof().length);
+    // The autopilot gets nothing while rules wait or on stand-in prices, otherwise the whole board.
+    const usable = usableBoard(lab.hof(), lab.stats);
+    if (provisional || retest > 0) expect(usable).toEqual([]);
+    else expect(ids(usable)).toEqual(ids(hofList));
+    // Nothing that was only ever scored on stand-in prices is among the rules to save.
+    expect(ids(lab.saved()).filter((id) => onlyStandIn.has(id))).toEqual([]);
+    // On stand-in prices the rules to save are those from before, minus banned ones.
+    if (keptAtEntry) expect(ids(lab.saved())).toEqual(keptAtEntry.filter((id) => !lab.blacklist.has(id)));
+  }
+
+  it('never leaves an old score in use and never saves a find on stand-in prices', () => {
+    const start = { hof: copy(searched().saved()), stats: {} };
+    let evaluations = 0;
+    let changes = 0;
+    for (let scenario = 1; scenario <= 6; scenario++) {
+      const rng = new Rng(1000 + scenario);
+      const pick = (n: number) => Math.floor(rng.next() * n);
+      let lab = new Lab(scenario, CFG);
+      lab.restore(copy(start.hof), start.stats);
+      const real = new Set(ids(start.hof));
+      const onlyStandIn = new Set<string>();
+      let kept: string[] | null = null;
+      const offer = () => {
+        const s = sets[pick(sets.length)];
+        const before = lab.stats.provisional;
+        const savedBefore = ids(lab.saved());
+        const changed = lab.setData(s.data(), 'real', s.source, s.source, s.standIn);
+        if (changed) {
+          changes++;
+          expect(inner(lab).queue).toEqual([]);
+          expect(lab.parents()).toEqual([]);
+        }
+        if (s.standIn && !before) kept = savedBefore;
+        if (!s.standIn) kept = null;
+      };
+      offer();
+      for (let op = 0; op < 45; op++) {
+        const roll = rng.next();
+        if (roll < 0.55) {
+          for (let k = 1 + pick(20); k > 0; k--) {
+            const e = lab.step()!;
+            evaluations++;
+            if (lab.stats.provisional) {
+              if (!real.has(e.id)) onlyStandIn.add(e.id);
+            } else {
+              real.add(e.id);
+              onlyStandIn.delete(e.id);
+            }
+            expectSound(lab, onlyStandIn, kept);
+          }
+        } else if (roll < 0.8) offer();
+        else if (roll < 0.9) {
+          const list = lab.hof();
+          if (list.length) lab.ban(list[pick(list.length)].id);
+        } else {
+          // A restart: only what was saved comes back, and the first prices follow at once.
+          const next = new Lab(scenario * 100 + op, CFG);
+          const saved = copy(lab.saved());
+          for (const id of lab.blacklist) next.ban(id);
+          next.restore(saved, copy(lab.stats));
+          lab = next;
+          kept = null;
+          offer();
+        }
+        expectSound(lab, onlyStandIn, kept);
+        // A score in use is exactly what a fresh test on the prices in use gives.
+        const scored = [...inner(lab).hofList, ...inner(lab).pop];
+        if (scored.length) {
+          const e = scored[pick(scored.length)];
+          const fresh = evaluateGenome(e.genome, lab.data(), CFG);
+          expect([e.fitness, e.score]).toEqual([fresh.fitness, fresh.score]);
+        }
+      }
+    }
+    // The test did go through all of it.
+    expect(evaluations).toBeGreaterThan(1000);
+    expect(changes).toBeGreaterThan(30);
+  }, 120_000);
 });
 
 describe('the daily refresh of the broker history, from cTrader to the lab (C1)', () => {
@@ -546,6 +974,85 @@ describe('the daily refresh of the broker history, from cTrader to the lab (C1)'
     };
     await expect(m.loadResearch(4000)).rejects.toMatchObject({ code: 'SHORT_HISTORY' });
     expect(refresh().stats).toEqual(tuesday.stats);
+  }, 30_000);
+
+  /** A connected market whose history was loaded once, and a way to step in at the ninth pair of the next load. */
+  async function loadedOnce() {
+    const fake = new FakeCtrader();
+    const m = await CTraderMarket.create({ clientId: 'id', clientSecret: 'secret', tokens: { accessToken: 'access-1', refreshToken: 'refresh-1', expiresAt: 0 }, url: 'ws://127.0.0.1:1', wsFactory: fake.factory, h1Bars: 400, m1Bars: 200, historyGapMs: 0 });
+    market = m;
+    await m.loadResearch(4000);
+    const before = { ...m.research };
+    const same = () => INSTRUMENTS.map((i) => m.research[i.symbol] === before[i.symbol]);
+    const atNinthPair = (act: (ws: Parameters<FakeCtrader['answer']>[0]) => boolean) => {
+      const answer = fake.answer.bind(fake);
+      let done = false;
+      fake.answer = (ws, raw) => {
+        const q = JSON.parse(raw) as { payloadType: number; payload: { symbolId: number } };
+        if (!done && q.payloadType === PT.TRENDBARS_REQ && q.payload.symbolId === 108) {
+          done = true;
+          if (!act(ws)) return; // the request stays unanswered
+        }
+        answer(ws, raw);
+      };
+    };
+    return { m, same, atNinthPair };
+  }
+
+  it('changes no pair until a load has all of them', async () => {
+    const { m, same, atNinthPair } = await loadedOnce();
+    let halfway: boolean[] = [];
+    atNinthPair(() => {
+      halfway = same(); // eight pairs are in by now
+      return true;
+    });
+    expect(await m.loadResearch(4000)).toBe(4000);
+    expect(halfway).toHaveLength(16);
+    expect(halfway.every(Boolean)).toBe(true);
+    expect(same().some(Boolean)).toBe(false); // and then all sixteen at once
+  }, 30_000);
+
+  it('changes no pair when the connection is lost during a load', async () => {
+    const { m, same, atNinthPair } = await loadedOnce();
+    atNinthPair((ws) => {
+      ws.close();
+      return false;
+    });
+    await expect(m.loadResearch(4000)).rejects.toMatchObject({ code: 'DISCONNECTED' });
+    expect(same().every(Boolean)).toBe(true);
+    expect(m.researchReady).toBe(true); // the history from before is still whole and in use
+  }, 30_000);
+
+  it('changes no pair when the bot stops during a load', async () => {
+    const { m, same, atNinthPair } = await loadedOnce();
+    atNinthPair(() => {
+      m.stop();
+      return false;
+    });
+    const outcome = await m.loadResearch(4000).then(
+      (n) => n,
+      () => 'failed',
+    );
+    expect([0, 'failed']).toContain(outcome);
+    expect(same().every(Boolean)).toBe(true);
+  }, 30_000);
+
+  it('offers nothing of the broker history before the first load is complete', async () => {
+    const fake = new FakeCtrader();
+    const m = await CTraderMarket.create({ clientId: 'id', clientSecret: 'secret', tokens: { accessToken: 'access-1', refreshToken: 'refresh-1', expiresAt: 0 }, url: 'ws://127.0.0.1:1', wsFactory: fake.factory, h1Bars: 400, m1Bars: 200, historyGapMs: 0 });
+    market = m;
+    const answer = fake.answer.bind(fake);
+    fake.answer = (ws, raw) => {
+      const q = JSON.parse(raw) as { clientMsgId: string; payloadType: number; payload: { symbolId: number } };
+      if (q.payloadType !== PT.TRENDBARS_REQ || q.payload.symbolId < 115) return answer(ws, raw);
+      queueMicrotask(() => ws.onmessage?.({ data: JSON.stringify({ clientMsgId: q.clientMsgId, payloadType: PT.TRENDBARS_RES, payload: { trendbar: [] } }) }));
+    };
+    // The very last pair fails: fifteen pairs were fetched, none of them may be used.
+    await expect(m.loadResearch(4000)).rejects.toMatchObject({ code: 'SHORT_HISTORY' });
+    expect(m.researchReady).toBe(false);
+    expect(Object.keys(m.research)).toEqual([]);
+    const d = chooseLabData({ tf: 'H1', universe: INSTRUMENTS.map((i) => i.symbol), mid: m.mid, market: m, ctrader: m, files: () => ({ datasets: [], names: [] }) });
+    expect(d).toMatchObject({ provisional: true, source: `live H1 · ${m.label}` });
   }, 30_000);
 });
 
