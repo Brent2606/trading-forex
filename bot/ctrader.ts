@@ -423,18 +423,21 @@ export class CTraderMarket {
   /**
    * Loads years of the broker's own hourly bars for the strategy lab (the live series keep
    * their shorter history, so start-up and the terminal stay fast). Safe to call again to
-   * refresh; on an error the previous research history stays in use.
+   * refresh: all pairs change at once when everything is in, and on an error the previous
+   * research history of every pair stays in use.
    */
   async loadResearch(h1Bars = 18_000): Promise<number> {
     let min = Infinity;
+    const next: Record<string, Candle[]> = {};
     for (const info of this.symbols.values()) {
       if (this.stopped) return 0;
       if (!this.client) throw new CTraderError('Not connected to cTrader', 'DISCONNECTED');
       const c = await this.bars(info, PERIOD.H1, h1Bars, 35 * DAY, Math.ceil(h1Bars / 500) + 8);
       if (c.length < 3000) throw new CTraderError(`cTrader returned only ${c.length} hourly bars of research history for ${info.symbol}`, 'SHORT_HISTORY');
-      this.research[info.symbol] = c;
+      next[info.symbol] = c;
       min = Math.min(min, c.length);
     }
+    Object.assign(this.research, next);
     this.researchReady = Object.keys(this.research).length === this.symbols.size;
     return this.researchReady ? min : 0;
   }

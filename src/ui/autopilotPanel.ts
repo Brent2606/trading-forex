@@ -3,7 +3,7 @@ import { bucketStart, TF_MS, type Timeframe } from '../core/candles';
 import { csvDataset, marketDatasets } from '../core/datasets';
 import { duration, escapeHtml, integer, moneySigned } from '../core/format';
 import { SESSION_NAMES } from '../core/genome';
-import type { Evaluation, SegmentStats } from '../core/lab';
+import { usableBoard, type Evaluation, type SegmentStats } from '../core/lab';
 import { getLang } from '../core/i18n';
 import { save } from '../core/storage';
 import { $, setText } from './dom';
@@ -147,8 +147,7 @@ export function initAutopilotPanel(app: App, ap: Autopilot, lab: LabClient): Aut
   });
 
   function currentHof(): Evaluation[] {
-    const v = lab.stats?.dataVersion;
-    return lab.hof.filter((e) => e.dataVersion === v);
+    return usableBoard(lab.hof, lab.stats);
   }
 
   // ------------------------------------------------------------ rendering

@@ -182,7 +182,14 @@ NEONFX_CTRADER_ACCOUNT=<rekeningnummer, optioneel: anders het eerste demo-accoun
 * Alleen demo-accounts en de demo-server: live-rekeningen worden geweigerd.
 * Het lab zoekt dan op de koersgeschiedenis van de broker zelf: de bot haalt op de achtergrond
   ongeveer drie jaar uurdata op (en ververst die elke dag). Tot dat klaar is, of als het mislukt,
-  gebruikt het lab de CSV's in `data/history/`.
+  zoekt het lab tijdelijk op de CSV's in `data/history/`. Op die tijdelijke koersen kiest de bot
+  geen nieuwe strategieën en bewaart hij geen ranglijst; mislukt het ophalen, dan probeert hij het
+  elk kwartier opnieuw.
+* Een score geldt alleen voor de koersen waarop hij is berekend. Het lab herkent zijn koersen aan
+  de bron, het aantal candles, de laatste afgesloten candle en een controlecode over alle
+  koersen. Zodra iets daarvan verandert (ook als het aantal candles gelijk blijft), vervallen
+  alle scores en test het lab eerst de ranglijst en de ouders opnieuw. Dat gebeurt ook na elke
+  herstart. Het logboek meldt dit met `LAB researching ...` en `LAB re-test done ...`.
 * Tokens verlopen na ongeveer 30 dagen; de bot ververst ze zelf en bewaart ze in
   `data/ctrader-tokens.json`. Valt de verbinding weg, dan verbindt hij opnieuw en pauzeert het
   handelen tot er weer koersen zijn.
@@ -270,6 +277,7 @@ src/core/       pure, tested logic
   backtest.ts     strategies and the event-driven backtester
   genome.ts       strategy genomes: mutation, crossover, market context
   lab.ts          genetic search with walk-forward validation
+  dataId.ts       identity of the lab's price data (source, bars, newest bar, hash)
   autopilot.ts    automated trading, probation/promotion/benching, lessons
   signals.ts      technical consensus
   analytics.ts    currency strength, correlation
@@ -279,6 +287,7 @@ src/core/       pure, tested logic
   time.ts         FX market hours, New York close, sessions
 src/ui/         DOM + canvas UI (chart, ticket, desk, analysis, backtest, autopilot)
 bot/            the headless 24/7 bot (Node): API, notifications, OANDA practice integration
+  labData.ts      which price data the lab gets (broker history, files, live series, simulator)
 tests/          vitest suites for everything in src/core
 ```
 
