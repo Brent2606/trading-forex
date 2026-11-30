@@ -1,5 +1,6 @@
 import { runBacktest } from './backtest';
 import type { Candle } from './candles';
+import { dataIdentity } from './dataId';
 import {
   computeFeatures,
   contextAt,
@@ -27,6 +28,10 @@ import { Rng } from './rng';
  * Results are measured in R (profit / money risked), pooled across all datasets, so a
  * rule must work on many pairs at once. Testing thousands of variants always produces
  * lucky winners; that is why the autopilot still demands live proof before full risk.
+ *
+ * A score counts only for the prices it was made on. When the prices change (see dataIdentity),
+ * and after every restart, all scores are void: the leaderboard and the population are scored
+ * again before anything is ranked, chosen or bred from them.
  */
 
 export type QuoteConv = { kind: 'one' } | { kind: 'inverse' } | { kind: 'const'; k: number };
@@ -68,7 +73,10 @@ export interface Evaluation {
   validated: boolean;
   robust: boolean;
   at: number;
+  /** The data version this was scored on, or -1 when the score is from other data and void. */
   dataVersion: number;
+  /** The prices this was scored on (see dataIdentity). */
+  dataId?: string;
 }
 
 export interface LabStats {
@@ -80,6 +88,24 @@ export interface LabStats {
   dataLabel: string;
   bars: number;
   dataVersion: number;
+  /** Identity of the prices in use (see dataIdentity). */
+  dataId: string;
+  /** Start of the newest closed bar in use (UTC ms), 0 without data. */
+  lastBar: number;
+  /** The data only stands in until the broker's long history is loaded. */
+  provisional: boolean;
+  /** Rules still waiting for a new score after a change of data. */
+  retest: number;
+}
+
+/**
+ * The leaderboard rules that may decide anything: scored on the data in use, with nothing left
+ * to re-test, and not on stand-in data. Empty otherwise, so an old or temporary score never
+ * picks a strategy.
+ */
+export function usableBoard(hof: readonly Evaluation[], stats: LabStats | null): Evaluation[] {
+  if (!stats || stats.provisional || stats.retest > 0) return [];
+  return hof.filter((e) => e.dataVersion === stats.dataVersion);
 }
 
 export interface LabConfig {
@@ -299,6 +325,12 @@ export function leaderboardOrder(a: Evaluation, b: Evaluation): number {
   return tier(b) - tier(a) || b.score - a.score;
 }
 
+/** Rules whose scores are void, each once (the first stays). */
+const voided = (list: readonly Evaluation[]): Evaluation[] => {
+  const ids = new Set<string>();
+  return list.filter((e) => !ids.has(e.id) && ids.add(e.id)).map((e) => ({ ...e, dataVersion: -1 }));
+};
+
 export class Lab {
   readonly cfg: LabConfig;
   stats: LabStats = {
@@ -310,29 +342,94 @@ export class Lab {
     dataLabel: '',
     bars: 0,
     dataVersion: 0,
+    dataId: '',
+    lastBar: 0,
+    provisional: false,
+    retest: 0,
   };
   readonly blacklist = new Set<string>();
   private readonly rng: Rng;
   private datasets: Dataset[] = [];
   private pop: Evaluation[] = [];
   private queue: Genome[] = [];
+  /** The leaderboard: only rules scored on the data in use. */
   private hofList: Evaluation[] = [];
+  /**
+   * Leaderboard rules with a void score (other data, or from before a restart): they wait here
+   * for a new one. Never a rule that was only found on stand-in prices.
+   */
+  private stale: Evaluation[] = [];
+  /** Population rules, and finds on stand-in prices, waiting for a new score. */
+  private stalePop: Genome[] = [];
+  /** The leaderboard from before stand-in data, set aside until the real data is there. */
+  private kept: Evaluation[] = [];
   private seen = new Set<string>();
-  private steps = 0;
 
   constructor(seed: number, cfg: LabConfig = DEFAULT_LAB) {
     this.rng = new Rng(seed);
     this.cfg = cfg;
   }
 
-  setData(datasets: Dataset[], kind: 'sim' | 'real', label: string): void {
-    this.datasets = datasets.filter((d) => d.candles.length >= 300);
+  /**
+   * Gives the lab its prices. Returns false when it already has exactly these, so its scores
+   * stay valid. Otherwise every score is void, and step() first scores all rules the search
+   * builds on (the leaderboard and the population) again.
+   *
+   * Provisional prices only stand in until the real ones are there. Rules found on them become
+   * candidates to test on the real data, but they never replace a saved rule.
+   */
+  setData(datasets: Dataset[], kind: 'sim' | 'real', label: string, source = `${kind}: ${label}`, provisional = false): boolean {
+    const usable = datasets.filter((d) => d.candles.length >= 300);
+    const identity = dataIdentity(source, usable);
+    const changed = identity.id !== this.stats.dataId;
+    /** The scores of this moment were made on stand-in prices. */
+    const standIn = this.stats.provisional;
+    if (provisional && !standIn) this.kept = this.hof();
+    this.stats.provisional = provisional;
     this.stats.dataKind = kind;
     this.stats.dataLabel = label;
-    this.stats.bars = this.datasets.reduce((a, d) => a + d.candles.length, 0);
-    this.stats.dataVersion++;
-    // Scores on other data don't compare: the best score restarts with the leaderboard re-check.
+    if (changed) {
+      this.datasets = usable;
+      this.stats.bars = identity.bars;
+      this.stats.lastBar = identity.lastBar;
+      this.stats.dataId = identity.id;
+      this.stats.dataVersion++;
+      this.voidScores(standIn);
+    }
+    if (!provisional && this.kept.length) {
+      // The real data is there: the rules from before the stand-in prices wait for their re-test.
+      const scored = new Set(this.hofList.map((e) => e.id));
+      this.stale = voided([...this.kept.filter((e) => !scored.has(e.id)), ...this.stale]);
+      this.kept = [];
+    }
+    this.countRetests();
+    return changed;
+  }
+
+  /**
+   * Scores on other prices don't compare: nothing may be ranked, chosen or bred by them.
+   *
+   * With `standIn` the scores were made on stand-in prices. A rule found there is only a
+   * candidate: it waits with the population for a score on the next prices and is never listed
+   * among the leaderboard rules, which are what gets saved.
+   */
+  private voidScores(standIn: boolean): void {
+    const found = standIn ? this.hofList.map((e) => e.genome) : [];
+    if (!standIn) this.stale = voided([...this.stale, ...this.hofList]);
+    this.hofList = [];
+    const waiting = new Map([...this.stalePop, ...this.pop.map((e) => e.genome), ...found].map((g) => [genomeId(g), g]));
+    this.stalePop = [...waiting.values()];
+    this.pop = [];
+    // These were bred from parents chosen by their old scores: breed again after the re-test.
+    for (const g of this.queue) this.seen.delete(genomeId(g));
+    this.queue = [];
     this.stats.bestScore = -Infinity;
+  }
+
+  private countRetests(): void {
+    // A rule on the leaderboard and in the population is scored once.
+    const board = new Set(this.stale.map((e) => e.id));
+    this.stats.retest = board.size + this.stalePop.filter((g) => !board.has(genomeId(g))).length;
   }
 
   hasData(): boolean {
@@ -344,43 +441,83 @@ export class Lab {
   }
 
   restore(hof: Evaluation[], stats?: Partial<LabStats>): void {
-    this.hofList = hof.filter((e) => e && e.genome && strategyById(e.genome.strategy)).map((e) => ({ ...e, dataVersion: -1 }));
+    // Saved scores are void, even with a known data id: every rule is tested again first.
+    this.hofList = [];
+    this.stale = voided(hof.filter((e) => e && e.genome && strategyById(e.genome.strategy)));
+    this.kept = this.stats.provisional ? this.stale : [];
     if (stats) {
       this.stats.generation = stats.generation ?? 0;
       this.stats.tested = stats.tested ?? 0;
       this.stats.lastImprovement = stats.lastImprovement ?? 0;
     }
-    for (const e of this.hofList) this.seen.add(e.id);
+    for (const e of this.stale) this.seen.add(e.id);
+    this.countRetests();
   }
 
+  /** The leaderboard, followed by the rules that still wait for a new score (dataVersion -1). */
   hof(): Evaluation[] {
-    return this.hofList;
+    return [...this.hofList, ...this.stale];
+  }
+
+  /**
+   * The rules to store: on stand-in data the leaderboard from before it, so a restart loses
+   * nothing. Otherwise the leaderboard and the rules that wait for their re-test. Either way
+   * never a rule that has only been scored on stand-in prices.
+   */
+  saved(): Evaluation[] {
+    return this.stats.provisional ? this.kept : this.hof();
+  }
+
+  /** The rules the next round may be bred from: all scored on the data in use. */
+  parents(): Evaluation[] {
+    return [...this.elite(), ...this.hofList];
+  }
+
+  private elite(): Evaluation[] {
+    return [...this.pop].sort((a, b) => b.fitness - a.fitness).slice(0, Math.ceil(this.cfg.popSize / 2));
   }
 
   ban(id: string): void {
     this.blacklist.add(id);
-    this.hofList = this.hofList.filter((e) => e.id !== id);
+    const keep = (e: Evaluation) => e.id !== id;
+    this.hofList = this.hofList.filter(keep);
+    this.stale = this.stale.filter(keep);
+    this.kept = this.kept.filter(keep);
+    this.countRetests();
   }
 
-  /** Evaluates one candidate (or re-checks a stale hall-of-fame entry). Returns null without data. */
+  /** Scores one rule: first those waiting for a new score, then new candidates. Returns null without data. */
   step(): Evaluation | null {
     if (!this.datasets.length) return null;
-    this.steps++;
-    if (this.steps % 10 === 0) {
-      const stale = this.hofList.find((e) => e.dataVersion !== this.stats.dataVersion);
-      if (stale) {
-        const e = evaluateGenome(stale.genome, this.datasets, this.cfg, this.stats.dataVersion);
-        this.hofList = this.hofList.filter((x) => x.id !== stale.id);
-        this.addToHof(e);
-        return e;
-      }
-    }
+    const again = this.retestNext();
+    if (again) return again;
     if (!this.queue.length) this.breed();
     const g = this.queue.shift()!;
-    const e = evaluateGenome(g, this.datasets, this.cfg, this.stats.dataVersion);
+    const e = this.score(g);
     this.stats.tested++;
     this.pop.push(e);
     this.addToHof(e);
+    return e;
+  }
+
+  private score(g: Genome): Evaluation {
+    return { ...evaluateGenome(g, this.datasets, this.cfg, this.stats.dataVersion), dataId: this.stats.dataId };
+  }
+
+  /** Scores one waiting rule on the data in use. A re-test is not a new attempt, so it isn't counted as one. */
+  private retestNext(): Evaluation | null {
+    const onBoard = this.stale.length > 0;
+    const g = onBoard ? this.stale[0].genome : this.stalePop[0];
+    if (!g) return null;
+    const e = this.score(g);
+    if (onBoard) this.stale = this.stale.slice(1);
+    const inPop = this.stalePop.filter((x) => genomeId(x) !== e.id);
+    if (inPop.length < this.stalePop.length) {
+      this.stalePop = inPop;
+      this.pop.push(e);
+    }
+    this.addToHof(e);
+    this.countRetests();
     return e;
   }
 
@@ -418,7 +555,9 @@ export class Lab {
 
   private breed(): void {
     const size = this.cfg.popSize;
-    if (this.pop.length < size) {
+    const elite = this.elite();
+    // Half a population is enough to breed from: that is what a re-test can leave.
+    if (elite.length < Math.ceil(size / 2)) {
       // First generation: random genomes plus mutations of the restored hall of fame.
       for (const e of this.hofList.slice(0, 4)) this.queue.push(this.fresh(mutate(e.genome, this.rng)));
       while (this.queue.length < size) this.queue.push(this.fresh(randomGenome(this.rng)));
@@ -426,8 +565,7 @@ export class Lab {
       return;
     }
     this.stats.generation++;
-    const ranked = [...this.pop].sort((a, b) => b.fitness - a.fitness);
-    const parents = [...ranked.slice(0, Math.ceil(size / 2)), ...this.hofList];
+    const parents = this.parents();
     const tournament = (): Genome => {
       let best: Evaluation | null = null;
       for (let k = 0; k < 3; k++) {
@@ -444,7 +582,7 @@ export class Lab {
       else child = mutate(tournament(), this.rng);
       this.queue.push(this.fresh(child));
     }
-    this.pop = ranked.slice(0, Math.ceil(size / 2));
+    this.pop = elite;
   }
 }
 

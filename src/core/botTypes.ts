@@ -87,6 +87,13 @@ export interface BotStatus {
     generation: number;
     tested: number;
     perMinute: number;
+    /** Identity of the prices the lab works on, and the start of their newest closed bar (UTC ms). */
+    dataId?: string;
+    lastBar?: number;
+    /** True while the prices only stand in for the broker's long history. */
+    provisional?: boolean;
+    /** Rules still waiting for a new score after a change of prices. */
+    retest?: number;
     best: { strategy: string; score: number; trainR: number; validR: number; holdoutR: number; pairsPositive: string; robust: boolean }[];
   };
   broker: { connected: boolean; label: string; mirror: boolean; nav: number | null; openTrades: number; error: string } | null;
