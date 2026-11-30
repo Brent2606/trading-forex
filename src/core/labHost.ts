@@ -8,10 +8,12 @@ export type LabIn =
   | { type: 'data'; datasets: Dataset[]; kind: 'sim' | 'real'; label: string; source?: string; provisional?: boolean }
   | { type: 'run'; on: boolean; duty?: number }
   | { type: 'ban'; ids: string[] }
+  /** The strategies that trade: the lab keeps a score of each on the data in use (Lab.watch). */
+  | { type: 'watch'; genomes: Genome[] }
   | { type: 'validate'; req: number; lesson: Lesson; genomes: Genome[] };
 
 export type LabOut =
-  | { type: 'progress'; stats: LabStats; hof: Evaluation[]; saved: Evaluation[]; running: boolean; rate: number }
+  | { type: 'progress'; stats: LabStats; hof: Evaluation[]; saved: Evaluation[]; watched: Evaluation[]; running: boolean; rate: number }
   | { type: 'validated'; req: number; ok: boolean; detail: string };
 
 /** What a lesson check is told when the real prices did not come in time. */
@@ -33,6 +35,8 @@ export function createLabHost(post: (m: LabOut) => void, slice = 250, lessonWait
   let duty = 0.6;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let lastPost = 0;
+  /** Kept here so a new lab (init) watches the same strategies. */
+  let watching: Genome[] = [];
   const recent: number[] = [];
   type Check = Extract<LabIn, { type: 'validate' }>;
   /** Lesson checks that came in on stand-in prices. */
@@ -55,7 +59,7 @@ export function createLabHost(post: (m: LabOut) => void, slice = 250, lessonWait
   const progress = () => {
     const now = Date.now();
     while (recent.length && now - recent[0] > 60_000) recent.shift();
-    post({ type: 'progress', stats: { ...lab.stats }, hof: lab.hof(), saved: lab.saved(), running, rate: recent.length });
+    post({ type: 'progress', stats: { ...lab.stats }, hof: lab.hof(), saved: lab.saved(), watched: lab.watched(), running, rate: recent.length });
     lastPost = now;
   };
 
@@ -80,6 +84,7 @@ export function createLabHost(post: (m: LabOut) => void, slice = 250, lessonWait
         commission = m.commission;
         lab.restore(m.hof ?? [], m.stats);
         for (const id of m.blacklist ?? []) lab.ban(id);
+        lab.watch(watching);
         progress();
         break;
       case 'data':
@@ -99,6 +104,11 @@ export function createLabHost(post: (m: LabOut) => void, slice = 250, lessonWait
         break;
       case 'ban':
         for (const id of m.ids) lab.ban(id);
+        progress();
+        break;
+      case 'watch':
+        watching = m.genomes;
+        lab.watch(watching);
         progress();
         break;
       case 'validate':
