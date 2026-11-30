@@ -154,6 +154,41 @@ const SLICE = 900;
 export const MIN_TESTED_BEFORE_DEPLOY = 150;
 const SWAP_EVERY = 10 * 60_000;
 
+/**
+ * How much better a candidate must score than the strategy it would replace, both on the same
+ * data: at least `least`, plus `share` of the size of that strategy's score.
+ */
+export const SWAP_MARGIN = { least: 0.1, share: 0.25 } as const;
+
+/**
+ * The lowest score with which a candidate may take the place of a strategy that scores `score`
+ * on the same data. It lies above that score by the margin, whatever the sign of the score:
+ *
+ *   positive   2.00 →  2.60   2.00 + 0.25 × 2.00 + 0.10, the same as before
+ *   zero       0.00 →  0.10   the same as before
+ *   negative  −1.00 → −0.65   −1.00 + 0.25 × 1.00 + 0.10
+ *
+ * Before, the share was taken of the score itself (score × 1.25 + 0.1). Below zero that lowered
+ * the bar instead of raising it: −1.00 gave −1.15, so a candidate at −1.10 got in.
+ */
+export function scoreToBeat(score: number): number {
+  return score + SWAP_MARGIN.share * Math.abs(score) + SWAP_MARGIN.least;
+}
+
+/**
+ * True when a candidate's score is clearly better than a strategy's score on the same data: at
+ * or above scoreToBeat(score). Never with a lower or an equal score.
+ *
+ * Scores that are not ordinary numbers: a strategy that gets no score at all (−Infinity) makes
+ * room for any candidate that has one; a candidate without a score replaces nothing; and what
+ * is not a number compares with nothing.
+ */
+export function clearlyBetter(candidate: number, score: number): boolean {
+  if (!Number.isFinite(candidate)) return false;
+  if (score === -Infinity) return true;
+  return Number.isFinite(score) && candidate >= scoreToBeat(score);
+}
+
 export function emptyLive(): LiveStats {
   return { n: 0, sumR: 0, sumR2: 0, wins: 0, net: 0, consecLoss: 0, cumR: 0, peakR: 0, maxDdR: 0 };
 }
@@ -378,8 +413,8 @@ export class Autopilot {
 
   /**
    * Swaps a strategy on probation that has hardly traded and has no open position for a clearly
-   * stronger candidate. Both are judged on the candidate's data. A strategy without a score on
-   * that data is left alone: no fair comparison, no swap.
+   * stronger candidate (see clearlyBetter). Both are judged on the candidate's data. A strategy
+   * without a score on that data is left alone: no fair comparison, no swap.
    */
   private maybeSwap(eligible: Evaluation[], scored: readonly Evaluation[]): void {
     const now = this.deps.now();
@@ -400,7 +435,7 @@ export class Autopilot {
       return;
     }
     const { d: replaceable, score } = comparable[0];
-    if (best.score < score * 1.25 + 0.1) return;
+    if (!clearlyBetter(best.score, score)) return;
     replaceable.status = 'benched';
     replaceable.note = Number.isFinite(score)
       ? `Replaced by a stronger candidate (score ${best.score.toFixed(2)} vs ${score.toFixed(2)})`
