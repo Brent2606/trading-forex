@@ -883,6 +883,29 @@ on real data is started: no report used too early, no signal that changes when t
 off, the result equal to a day-by-day calculation, and planted effects found with the right sign
 in every currency.
 
+**Results (30 November 2026, run by the queue after the self-test had passed in full): none of the
+three rules reaches its bar; each fails all seven conditions.** February 2004 to November 2026,
+1,188 decisions, the broker's closes unless noted:
+
+| Rule | A year before costs | A year after all costs | Sharpe after costs | Sharpe on Yahoo's closes | Median Sharpe of the neighbours |
+| --- | --- | --- | --- | --- | --- |
+| Follow the level | -0.1% | -0.2% | -0.08 (t = -0.4) | -0.15 | -0.10 |
+| Fade the extremes | -0.5% | -1.5% | -0.39 (t = -1.9) | -0.35 | -0.37 |
+| Follow the change | -1.2% | -2.1% | -0.76 (t = -3.7) | -0.60 | -0.55 |
+
+- Costs are not what sinks them: all three lose before costs, and at one decision a week the
+  spread, commission and slippage take 0.1% a year or less. All twelve neighbours are negative.
+- Following the level is partly carry in disguise (likeness +0.45). Plain carry on the same
+  currencies and decisions comes to a Sharpe ratio of +0.04 after costs.
+- Following the change loses even before costs (Sharpe -0.43, t = -2.1), and 99% of its 500
+  shifted versions do at least as well. Turning it round was ruled out beforehand, and it would not
+  help: some +1.2% a year before costs, less 0.1% for trading and about 0.8% for the broker's
+  mark-up on overnight interest, leaves about +0.3% a year (Sharpe about 0.1).
+
+This fits Klitgaard and Weir: positions move with the exchange rate; they do not predict it. It is
+the first test here on information other than prices, and it says that this report, used these
+three ways, does not help.
+
 ## The bot's own lab: do its best rules hold on older years? (`labcheck.ts`, `labcheck.py`; plan written down 30 November 2026, before any run)
 
 The owner saw that the six best rules of the bot's lab are positive in all three columns (practice,
@@ -934,6 +957,45 @@ least 200 trades do better than the six? That shows whether the lab's picks are 
 A pass makes a candidate, no more: it then has to hold on prices that do not exist yet. A fail
 ends the matter for that rule. It is not tuned on these years until it passes, because then the
 years would no longer be unseen. Nothing here changes the bot.
+
+**Results (30 November 2026): the six lose on the older years, together and one by one, and none of
+the 24 frozen rules reaches its bar.** Twelve pairs, September 2010 to September 2023.
+
+The checks first. On the lab's former files all 24 rules give the lab's own results trade for
+trade, so the engine is the lab's. Those files cover nearly the same years as the lab's present
+ones from another price source, and five of the six come out much as the lab reports them on
+practice and check; the RSI rule does not (+0.04R and +0.02R instead of +0.21R and +0.28R, on a
+similar number of trades). The unseen column is below zero there for three of the six: those plus
+signs depend even on whose prices are used.
+
+**The six together** (6,811 trades): -0.069R a trade with the lab's costs; wider spreads take
+0.009R more and interest 0.012R; **-0.090R after all costs, weekly t = -4.4**, both halves
+negative (-0.093R and -0.087R). Average R a trade:
+
+| Rule | The lab's "unseen" column | Trades on older years | Older years, the lab's costs | Older years, all costs | Pairs above zero |
+| --- | --- | --- | --- | --- | --- |
+| EMA 57/115 cross | +0.066 | 1,633 | -0.048 | -0.072 (t = -3.0) | 1 of 12 |
+| BB(14, 3.2) reversion | +0.030 | 1,096 | -0.092 | -0.110 (t = -2.6) | 2 of 12 |
+| EMA 50/133 cross | +0.013 | 1,268 | -0.047 | -0.074 (t = -2.8) | 3 of 12 |
+| BB(12, 3) reversion | +0.054 | 1,070 | -0.062 | -0.078 (t = -2.2) | 1 of 12 |
+| BB(17, 3.5) reversion | +0.034 | 980 | -0.103 | -0.125 (t = -2.3) | 2 of 12 |
+| RSI(29) 29/73 reversion | +0.061 | 764 | -0.083 | -0.096 (t = -2.5) | 3 of 12 |
+
+Both halves and the median of the neighbours are negative for all six.
+
+Of the other 18, two end above zero after all costs, BB(10, 2.7) reversion (+0.052R) and
+EMA 19/234 cross (+0.018R), each because of a single trade: a sale of EUR/CHF opened in the last
+days of December 2014 and held into the Swiss franc's shock of 15 January 2015 (+225R and +156R).
+Without that one trade they make -0.072R and -0.038R at the lab's costs, and only 2 and 3 of the
+12 pairs are above zero. No backtest can tell how such an order would have been filled that day.
+
+For information, at the lab's costs: 276 of the 300 random rules made 200 trades or more and
+average -0.117R, the best tenth -0.033R or better; the average of the six rules is -0.073R, and
+42% of those random rules do at least as well. The lab's pick of six is not clearly better than luck.
+
+So the plus signs in the unseen column came from the selection: among 4.6 million rules some are
+positive in any 20% of the data, and the list shows only those. Building on these six would be
+building on luck. The frozen rules are closed.
 
 ## Four traps this folder already fell into
 
@@ -995,4 +1057,13 @@ docker run --rm -v /opt/neonfx-research:/work -w /work neonfx-research python wh
 # (mt5/NeonfxSpreads.mq5 measures the spread of named markets again when their ticks came too late)
 docker run --rm -v /opt/neonfx-research:/work -w /work neonfx-research python icm_import_markets.py mkt_raw mkt
 ./markets_icm.sh                          # costs against the hourly move, the pattern rules, the learning model, the verdict
+
+# the COT report: cot/ holds one CSV per currency from the CFTC's public data service (legacy report, futures only)
+docker run --rm -v /opt/neonfx-research:/work -w /work neonfx-research python cot.py --selftest
+docker run --rm -v /opt/neonfx-research:/work -w /work neonfx-research python cot.py cot icm/daily icm/spreads.json icm_raw/meta.csv daily rates
+
+# the lab's best rules on older years: bundle labcheck.ts in the repository (vite, ssr build, noExternal: true), then
+node labcheck.mjs check labcheck_rules.json <the lab's former price files>
+node labcheck.mjs run labcheck_rules.json icm/hourly labcheck_out
+docker run --rm -v /opt/neonfx-research:/work -w /work neonfx-research python labcheck.py labcheck_rules.json labcheck_out icm/spreads.json rates
 ```
