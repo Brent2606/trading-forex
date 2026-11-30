@@ -804,6 +804,85 @@ Two slips, neither of which changes a verdict:
   (`ONLY_MODEL=1` repeats part 3 alone); the journal was corrected. The bar only ever used the
   check and final stretches, and the repeat gives the same t-values there.
 
+## What the big players hold: the COT report (`cot.py`; plan written down 30 November 2026, before any result was computed)
+
+Everything above looks at prices, and most of it trades so often that costs eat what is there.
+This is the first test on other information, at no more than one decision a week: the weekly
+Commitments of Traders report of the US regulator (CFTC), which shows what large speculators
+hold in currency futures. Only the files' dates and columns were looked at before this was written.
+
+**What is known.** Klitgaard and Weir (New York Fed, 2004) found that changes in speculators'
+positions move together with the exchange rate in the same week but do not predict the next one.
+A study by the Reserve Bank of Australia (RDP 2004-07) reads speculators' profits in these futures
+as possibly a premium that hedgers pay them. Many traders do the opposite and bet against
+extreme positions. So there are three rules, each with its direction fixed here; a rule that
+loses is not turned round.
+
+**Data.** The legacy report, futures only, from the CFTC's public data service, for EUR, JPY, GBP,
+CHF, CAD, AUD and NZD, from January 2001 (weekly publication began in 2000; before 1999 the euro's
+code holds another contract, the ECU). The measure is (speculators' longs - shorts) / open
+interest, "speculators" being the report's non-commercial group. All these futures are quoted in
+dollars per unit, so a net long means they expect that currency to rise against the dollar.
+
+**When a report may be used.** It shows positions on a Tuesday and normally appears on Friday
+(Monday after some holidays). It is used on the close of the first trading day at least **eight
+days** after the date it describes. Where publication was disrupted, also not before the day after
+it appeared, from the CFTC's own announcements:
+
+- 2013 shutdown: reports of 1 to 29 October. Publication resumed piece by piece from 25 October
+  and was expected back on schedule with the release of 8 November, so all of them count as
+  published on 8 November;
+- 2018-2019 shutdown: reports of 24 December to 5 March, published one by one on Fridays and
+  Tuesdays from 1 February to 8 March, as the CFTC announced;
+- 2023, the cyber incident at ION: reports of 31 January to 14 March, published 24 February to 21 March;
+- 2025 shutdown: reports of 30 September to 23 December, published 19 November to 29 December.
+
+Files downloaded now can hold later corrections; that cannot be undone and is taken as small.
+
+**The three rules.** A currency takes part when it has the latest report and at least 90% of the
+reports its look-back needs; ranking needs at least five currencies.
+
+1. **Follow the level** (a premium paid to speculators): the average position over 52 weeks; buy
+   the two highest currencies against the dollar, sell the two lowest.
+2. **Fade the extremes:** where the position stands between its lowest (0) and highest (1) of the
+   past 156 weeks; at 0.9 or more sell the currency until it is back at 0.5, at 0.1 or less buy it
+   until it is back at 0.5. Each currency on its own.
+3. **Follow the change:** the change in position over 13 weeks; buy the two that rose most, sell
+   the two that fell most.
+
+Every position is sized to equal risk (60-day volatility up to the day before; the target for the
+whole is the 10% a year of the trend test). Positions and sizes change only when a new report
+may be used. From 1 February 2004 (when rule 2 has its three years) to the end of the prices.
+
+**Costs,** as in the trend test: half the measured round trip (spread, commission, slippage) for
+every unit traded; every calendar night the interest difference from central-bank rates, minus the
+broker's mark-up on currencies, read from its own swap rates.
+
+**Prices.** The broker's daily closes decide. Its USD/CAD history starts in 2025, so CAD is left
+out there: six currencies. The second source is Yahoo's daily closes with all seven.
+
+**The bar,** for each rule, after all costs, on the broker's closes:
+
+- a Sharpe ratio of at least 0.5 with a t-value of at least 2.5;
+- positive in both halves, and a Sharpe ratio of at least 0.3 from 2016;
+- a Sharpe ratio of at least 0.3 on Yahoo's closes;
+- positive with trading costs and the broker's mark-up doubled;
+- on a plateau: the median Sharpe ratio of its four neighbours at least 0.25. Rule 1: 26 or 104
+  weeks, one or three currencies each way. Rule 2: 104 or 208 weeks, limits 0.8 / 0.2 or
+  0.95 / 0.05. Rule 3: 8 or 26 weeks, one or three currencies each way.
+
+By luck alone one of three rules reaches t = 2.5 in about 2% of cases; the other conditions make
+it rarer. For information only, never to pick a rule: the result before costs, each half, the
+neighbours, the same rule with its decisions shifted to other weeks (500 shifts of at least a
+year: how many do at least as well), and its likeness to plain carry (buy the two highest
+interest rates, sell the two lowest), because speculators like high interest too.
+
+A pass makes a candidate, no more. It then has to hold on reports and prices that do not exist
+yet, and it trades only if the owner says so. The self-test has to pass in full before the test
+on real data is started: no report used too early, no signal that changes when the future is cut
+off, the result equal to a day-by-day calculation, and planted effects found with the right sign
+in every currency.
+
 ## Four traps this folder already fell into
 
 1. **Asking the data source for "all" daily history returns monthly bars.** The first trend
