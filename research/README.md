@@ -759,6 +759,51 @@ in part 1, in all three seeds. Six cells; by luck well under one in a hundred ru
 A pass anywhere makes a candidate, no more: as everywhere in this folder, it trades nothing until
 it has held on prices that did not exist when it was found, and then only if the owner says so.
 
+**Results (run 28-29 November 2026, checked and completed 30 November): nothing reaches its bar.**
+
+Part 1, the 30 textbook rules: none passes. Before costs they make between -3.1% and +0.9% a year
+(on positions sized to a daily swing of 1% per market); 13 of the 30 are above zero. After costs
+29 of 30 lose; the morning / evening star on daily candles ends at +0.1%.
+
+| After all costs, a year | Range over the ten patterns |
+| --- | --- |
+| Hourly candles | -15.5% to -1.4% |
+| 4-hour candles | -4.1% to -0.5% |
+| Daily candles | -1.7% to +0.1% |
+
+Part 2, the sieves: 893,960 variants. 129 clear the first sieve (luck without costs would give
+about 1,207), 1 the second, none all three. The 8 promising rules counted as 7 for the refining
+lane; refined, all 7 fell away on the final stretch.
+
+Part 3, the model: no cell passes, in any of the 18 runs. Averages of the three seeds, a year:
+
+| Candles, group | Years it learned on, before costs | Unseen years (2020 on), before costs | Unseen years, after costs |
+| --- | --- | --- | --- |
+| Hourly, currencies | +31.5% | +5.8% (t = 3.1 to 3.4) | -13.6% |
+| Hourly, indices | +78.5% | +2.1% (t = 0.3 to 1.2) | -11.4% |
+| Hourly, metals and oil | +118.7% | -1.9% (t = -1.3 to 0.2) | -32.0% |
+| 4-hour, currencies | +49.6% | +1.1% (t = 0.4 to 1.0) | -6.1% |
+| 4-hour, indices | +74.4% | +1.9% (t = 0.6 to 1.2) | -4.0% |
+| 4-hour, metals and oil | +88.0% | -2.7% (t = -1.7 to -0.5) | -10.2% |
+
+Nearly all of what the model earned on the years it learned from was memory. After costs the
+unseen years are negative in 18 of 18 runs. Only hourly currencies keep something before costs
+(+5.8%); a third of what trading it costs. Whether that is knowledge of direction or comes from
+the bars being bid prices (a spread that opens and closes looks like a small move) was not
+tested, and does not matter for trading it.
+
+Two slips, neither of which changes a verdict:
+
+- The self-test on made-up prices was cut off when the working session closed, and the run went on
+  without it. It was run to the end on 30 November with the same `search.py` and passes: 2,943
+  signals, the candlestick ones among them, do not change when the future is cut off. Hammer,
+  engulfing, doji and shooting star are recognised on hand-drawn candles; the other shapes were
+  not checked that way, and the test does not cover the model of part 3.
+- The first summary gave the model's result over the whole period (+42% before costs, +3.9%
+  after), which includes the years it learned from. `candles.py` now reports the unseen years
+  (`ONLY_MODEL=1` repeats part 3 alone); the journal was corrected. The bar only ever used the
+  check and final stretches, and the repeat gives the same t-values there.
+
 ## Four traps this folder already fell into
 
 1. **Asking the data source for "all" daily history returns monthly bars.** The first trend

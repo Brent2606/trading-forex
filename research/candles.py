@@ -22,6 +22,7 @@ import search as S
 
 import os
 
+ONLY_MODEL = os.environ.get('ONLY_MODEL') == '1'   # part 3 alone (to print its figures again)
 QUICK = os.environ.get('QUICK') == '1'        # a few cells only, on placebo prices: to try the code, not the market
 HOLDS = (1,) if QUICK else (1, 3, 6, 12)
 BOOK_HOLD = 3                       # the textbook rule: in at the next open, out after three candles
@@ -61,7 +62,8 @@ def judge(markets, G, scope, held):
     real, adj, trades, (a, b) = S.series(markets, G, scope, held, (0, 0, 0))
     tC, _ = S.both(real[a:b], adj[a:b])
     tF, shF = S.both(real[b:], adj[b:])
-    out = {'tC': round(tC, 2), 'tF': round(tF, 2), 'shF': round(shF, 2), 'net': round(yearly(real), 2), 'sharpe': round(sharpe(real), 2)}
+    out = {'tC': round(tC, 2), 'tF': round(tF, 2), 'shF': round(shF, 2), 'net': round(yearly(real), 2), 'sharpe': round(sharpe(real), 2),
+           'netNew': round(yearly(real[a:]), 2), 'sharpeNew': round(sharpe(real[a:]), 2), 'cut': a}
     out['pass'] = bool(tC >= BAR[0] and tF >= BAR[1] and shF >= BAR[2])
     if out['pass']:
         out['stress'] = float(S.series(markets, G, scope, held, (0, 0, 0), stress=True)[0].mean())
@@ -136,10 +138,14 @@ def learned(markets, G, log):
                     held[s] = S.base_held(M, hold_signal(M, d, ends, MODEL_HOLD), 1, 0, 0, None)
                 res = judge(markets, G, g, held)
                 gr = gross(markets, G, g, held)
-                res.update(tf=S.CDL_TF[tf], group=g, seed=seed, rows=int(len(y_tr)), gross=round(yearly(gr), 2), grossSharpe=round(sharpe(gr), 2))
+                new = gr[res['cut']:]              # from 2020: years the model never saw
+                res.update(tf=S.CDL_TF[tf], group=g, seed=seed, rows=int(len(y_tr)), gross=round(yearly(gr), 2), grossSharpe=round(sharpe(gr), 2),
+                           grossNew=round(yearly(new), 2), grossNewSharpe=round(sharpe(new), 2), grossNewT=round(S.tstat(new)[0], 2),
+                           grossLearned=round(yearly(gr[:res['cut']]), 2))
                 cells.append(res)
-                log(f"model {S.CDL_TF[tf]} {g} seed {seed}: {len(y_tr)} training candles · before costs {res['gross']:+.1f}%/yr (Sharpe {res['grossSharpe']:+.2f}) · "
-                    f"after {res['net']:+.1f}%/yr · check t {res['tC']:+.2f} · final t {res['tF']:+.2f} · {'PASS' if res['pass'] else 'no'}")
+                log(f"model {S.CDL_TF[tf]} {g} seed {seed}: before costs, years it learned on {res['grossLearned']:+.1f}%/yr · unseen years (2020 on) "
+                    f"{res['grossNew']:+.1f}%/yr before costs (t {res['grossNewT']:+.2f}), {res['netNew']:+.1f}%/yr after · "
+                    f"check t {res['tC']:+.2f} · final t {res['tF']:+.2f} · {'PASS' if res['pass'] else 'no'}")
     return cells
 
 
@@ -161,6 +167,9 @@ def main(fx_folder, fx_spreads, mk_folder, mk_spreads, rates_folder):
     markets = {s: S.prepare(s, k, df, profs[s], rates) for s, (k, df) in frames.items()}
     G = S.finish(markets)
     log(f'{len(markets)} markets ready')
+    if ONLY_MODEL:
+        print('MODEL ' + json.dumps(learned(markets, G, log)))
+        return
 
     # ---- 1. the textbook rules: every pattern and timeframe, held three candles, no filters
     book = []
@@ -212,18 +221,18 @@ def main(fx_folder, fx_spreads, mk_folder, mk_spreads, rates_folder):
     book_pass = [b for b in book if b['pass']]
     ok = bool(book_pass or finalists or model_pass)
     best = max(book, key=lambda b: b['gross'])
-    best_model = max(cells, key=lambda c: c['gross'])
+    best_model = max(cells, key=lambda c: c['grossNew'])
     nl_names = {k: v for k, v in S.CDL_NL.items()}
     print('RESULT ' + json.dumps({
         'verdict': 'pass' if ok else 'fail',
         'headline': {
             'nl': (f"Kaarspatronen: {len(book_pass)} van de 30 boekpatronen haalt de lat, {len(finalists)} van {str(format(totals['tested'], ',')).replace(',', '.')} varianten komt door alle drie de zeven, "
                    f"en het leermodel haalt de lat in {len(model_pass)} van de 6 cellen. Beste boekpatroon vóór kosten: {nl_names[best['pattern']]} op {best['tf']} "
-                   f"({best['gross']:+.1f}% per jaar, na kosten {best['net']:+.1f}%). Beste leermodel vóór kosten {best_model['gross']:+.1f}% per jaar, na kosten {best_model['net']:+.1f}%."
+                   f"({best['gross']:+.1f}% per jaar, na kosten {best['net']:+.1f}%). Beste leermodel op ongeziene jaren: {best_model['grossNew']:+.1f}% per jaar vóór kosten, {best_model['netNew']:+.1f}% na kosten."
                    ),
             'en': (f"Candlestick patterns: {len(book_pass)} of 30 textbook patterns reach the bar, {len(finalists)} of {totals['tested']:,} variants clear all three sieves, "
                    f"and the learning model reaches the bar in {len(model_pass)} of 6 cells. Best textbook pattern before costs: {S.CDL_EN[best['pattern']]} on {best['tf']} "
-                   f"({best['gross']:+.1f}% a year, after costs {best['net']:+.1f}%). Best model before costs {best_model['gross']:+.1f}% a year, after costs {best_model['net']:+.1f}%."),
+                   f"({best['gross']:+.1f}% a year, after costs {best['net']:+.1f}%). Best model on unseen years: {best_model['grossNew']:+.1f}% a year before costs, {best_model['netNew']:+.1f}% after costs."),
         },
         'numbers': {'book': book, 'sieves': totals, 'finalists': finalists[:20], 'model': cells},
     }))
