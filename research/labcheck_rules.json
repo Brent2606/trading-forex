@@ -1,0 +1,1018 @@
+[
+ {
+  "id": "7f8383de",
+  "desc": "EMA 57/115 cross · SL 3.6×ATR · TP 2.7×ATR · EMA50 trend · London+New York · skip high vol",
+  "genome": {
+   "strategy": "ema-cross",
+   "params": {
+    "fast": 57,
+    "slow": 115
+   },
+   "slAtr": 3.6,
+   "tpAtr": 2.7,
+   "trend": 50,
+   "exitOnOpposite": false,
+   "sessions": 10,
+   "vol": 1
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 300,
+    "meanR": 0.1257,
+    "sdR": 0.8518,
+    "pf": 1.3516,
+    "winRate": 0.66
+   },
+   "val": {
+    "n": 103,
+    "meanR": 0.2161,
+    "sdR": 0.8255,
+    "pf": 1.7028,
+    "winRate": 0.7087
+   },
+   "hold": {
+    "n": 100,
+    "meanR": 0.0659,
+    "sdR": 0.8541,
+    "pf": 1.1713,
+    "winRate": 0.63
+   }
+  },
+  "shown": true
+ },
+ {
+  "id": "73f3a638",
+  "desc": "BB(14, 3.2) reversion · SL 2.4×ATR · TP 3.5×ATR · exit on flip · London/NY overlap+New York+Late",
+  "genome": {
+   "strategy": "bb-revert",
+   "params": {
+    "period": 14,
+    "mult": 3.2
+   },
+   "slAtr": 2.4,
+   "tpAtr": 3.5,
+   "trend": 0,
+   "exitOnOpposite": true,
+   "sessions": 28,
+   "vol": 0
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 239,
+    "meanR": 0.1969,
+    "sdR": 1.256,
+    "pf": 1.3743,
+    "winRate": 0.5063
+   },
+   "val": {
+    "n": 55,
+    "meanR": 0.4624,
+    "sdR": 1.2198,
+    "pf": 2.1355,
+    "winRate": 0.6182
+   },
+   "hold": {
+    "n": 71,
+    "meanR": 0.0296,
+    "sdR": 1.2207,
+    "pf": 1.0507,
+    "winRate": 0.4507
+   }
+  },
+  "shown": true
+ },
+ {
+  "id": "303bca45",
+  "desc": "EMA 50/133 cross · SL 3.9×ATR · TP 2.8×ATR · EMA100 trend · London/NY overlap+New York · skip high vol",
+  "genome": {
+   "strategy": "ema-cross",
+   "params": {
+    "fast": 50,
+    "slow": 133
+   },
+   "slAtr": 3.9,
+   "tpAtr": 2.8,
+   "trend": 100,
+   "exitOnOpposite": false,
+   "sessions": 12,
+   "vol": 1
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 243,
+    "meanR": 0.1243,
+    "sdR": 0.8204,
+    "pf": 1.3622,
+    "winRate": 0.6708
+   },
+   "val": {
+    "n": 98,
+    "meanR": 0.1961,
+    "sdR": 0.7884,
+    "pf": 1.6582,
+    "winRate": 0.7143
+   },
+   "hold": {
+    "n": 94,
+    "meanR": 0.0128,
+    "sdR": 0.8337,
+    "pf": 1.0322,
+    "winRate": 0.5957
+   }
+  },
+  "shown": true
+ },
+ {
+  "id": "425746b2",
+  "desc": "BB(12, 3) reversion · SL 2.8×ATR · TP 2.4×ATR · London/NY overlap+New York",
+  "genome": {
+   "strategy": "bb-revert",
+   "params": {
+    "period": 12,
+    "mult": 3
+   },
+   "slAtr": 2.8,
+   "tpAtr": 2.4,
+   "trend": 0,
+   "exitOnOpposite": false,
+   "sessions": 12,
+   "vol": 0
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 231,
+    "meanR": 0.1418,
+    "sdR": 0.9172,
+    "pf": 1.3659,
+    "winRate": 0.632
+   },
+   "val": {
+    "n": 44,
+    "meanR": 0.3415,
+    "sdR": 0.8362,
+    "pf": 2.2554,
+    "winRate": 0.75
+   },
+   "hold": {
+    "n": 71,
+    "meanR": 0.0544,
+    "sdR": 0.929,
+    "pf": 1.1262,
+    "winRate": 0.5915
+   }
+  },
+  "shown": true
+ },
+ {
+  "id": "34631350",
+  "desc": "BB(17, 3.5) reversion · SL 1.8×ATR · TP 3.7×ATR · exit on flip · Asia+London/NY overlap+New York+Late · skip low vol",
+  "genome": {
+   "strategy": "bb-revert",
+   "params": {
+    "period": 17,
+    "mult": 3.5
+   },
+   "slAtr": 1.8,
+   "tpAtr": 3.7,
+   "trend": 0,
+   "exitOnOpposite": true,
+   "sessions": 29,
+   "vol": 2
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 217,
+    "meanR": 0.2378,
+    "sdR": 1.545,
+    "pf": 1.3822,
+    "winRate": 0.4286
+   },
+   "val": {
+    "n": 46,
+    "meanR": 0.526,
+    "sdR": 1.5565,
+    "pf": 2.0211,
+    "winRate": 0.5217
+   },
+   "hold": {
+    "n": 68,
+    "meanR": 0.0337,
+    "sdR": 1.479,
+    "pf": 1.049,
+    "winRate": 0.3676
+   }
+  },
+  "shown": true
+ },
+ {
+  "id": "43505efe",
+  "desc": "RSI(29) 29/73 reversion · SL 3.3×ATR · TP 2.3×ATR · London/NY overlap · skip low vol",
+  "genome": {
+   "strategy": "rsi-revert",
+   "params": {
+    "period": 29,
+    "lower": 29,
+    "upper": 73
+   },
+   "slAtr": 3.3,
+   "tpAtr": 2.3,
+   "trend": 0,
+   "exitOnOpposite": false,
+   "sessions": 4,
+   "vol": 2
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 101,
+    "meanR": 0.2148,
+    "sdR": 0.7636,
+    "pf": 1.7705,
+    "winRate": 0.7327
+   },
+   "val": {
+    "n": 41,
+    "meanR": 0.2792,
+    "sdR": 0.7557,
+    "pf": 2.1404,
+    "winRate": 0.7805
+   },
+   "hold": {
+    "n": 36,
+    "meanR": 0.0614,
+    "sdR": 0.8456,
+    "pf": 1.163,
+    "winRate": 0.6389
+   }
+  },
+  "shown": true
+ },
+ {
+  "id": "861c009c",
+  "desc": "EMA 41/195 cross · SL 3.7×ATR · TP 6.9×ATR · Asia+London+New York · skip high vol",
+  "genome": {
+   "strategy": "ema-cross",
+   "params": {
+    "fast": 41,
+    "slow": 195
+   },
+   "slAtr": 3.7,
+   "tpAtr": 6.9,
+   "trend": 0,
+   "exitOnOpposite": false,
+   "sessions": 11,
+   "vol": 1
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 406,
+    "meanR": 0.1783,
+    "sdR": 1.4327,
+    "pf": 1.2953,
+    "winRate": 0.4286
+   },
+   "val": {
+    "n": 135,
+    "meanR": 0.2663,
+    "sdR": 1.4395,
+    "pf": 1.4675,
+    "winRate": 0.4593
+   },
+   "hold": {
+    "n": 142,
+    "meanR": 0.0269,
+    "sdR": 1.3861,
+    "pf": 1.0413,
+    "winRate": 0.3803
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "11abe05f",
+  "desc": "EMA 22/193 cross · SL 3.8×ATR · TP 4.3×ATR · EMA100 trend · London · skip high vol",
+  "genome": {
+   "strategy": "ema-cross",
+   "params": {
+    "fast": 22,
+    "slow": 193
+   },
+   "slAtr": 3.8,
+   "tpAtr": 4.3,
+   "trend": 100,
+   "exitOnOpposite": false,
+   "sessions": 2,
+   "vol": 1
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 209,
+    "meanR": 0.1552,
+    "sdR": 1.0707,
+    "pf": 1.3364,
+    "winRate": 0.5598
+   },
+   "val": {
+    "n": 67,
+    "meanR": 0.3043,
+    "sdR": 1.0494,
+    "pf": 1.7824,
+    "winRate": 0.6269
+   },
+   "hold": {
+    "n": 66,
+    "meanR": 0.1816,
+    "sdR": 1.0525,
+    "pf": 1.419,
+    "winRate": 0.5909
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "7c206a38",
+  "desc": "BB(10, 2.7) reversion · SL 3.7×ATR · TP 8×ATR · exit on flip · Asia+London/NY overlap · skip high vol",
+  "genome": {
+   "strategy": "bb-revert",
+   "params": {
+    "period": 10,
+    "mult": 2.7
+   },
+   "slAtr": 3.7,
+   "tpAtr": 8,
+   "trend": 0,
+   "exitOnOpposite": true,
+   "sessions": 5,
+   "vol": 1
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 265,
+    "meanR": 0.1787,
+    "sdR": 1.4196,
+    "pf": 1.3118,
+    "winRate": 0.4415
+   },
+   "val": {
+    "n": 76,
+    "meanR": 0.3482,
+    "sdR": 1.4747,
+    "pf": 1.661,
+    "winRate": 0.5
+   },
+   "hold": {
+    "n": 83,
+    "meanR": 0.098,
+    "sdR": 1.3979,
+    "pf": 1.1648,
+    "winRate": 0.4217
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "99b9b8d5",
+  "desc": "EMA 19/234 cross · SL 4×ATR · TP 4.3×ATR · London+London/NY overlap+Late · skip high vol",
+  "genome": {
+   "strategy": "ema-cross",
+   "params": {
+    "fast": 19,
+    "slow": 234
+   },
+   "slAtr": 4,
+   "tpAtr": 4.3,
+   "trend": 0,
+   "exitOnOpposite": false,
+   "sessions": 22,
+   "vol": 1
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 385,
+    "meanR": 0.1056,
+    "sdR": 1.0404,
+    "pf": 1.2252,
+    "winRate": 0.5506
+   },
+   "val": {
+    "n": 123,
+    "meanR": 0.2,
+    "sdR": 1.0336,
+    "pf": 1.4722,
+    "winRate": 0.5935
+   },
+   "hold": {
+    "n": 116,
+    "meanR": 0.0183,
+    "sdR": 1.0481,
+    "pf": 1.0359,
+    "winRate": 0.5086
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "9df0321a",
+  "desc": "RSI(26) 31/81 reversion · SL 3.9×ATR · TP 5.6×ATR · London/NY overlap+New York · skip low vol",
+  "genome": {
+   "strategy": "rsi-revert",
+   "params": {
+    "period": 26,
+    "lower": 31,
+    "upper": 81
+   },
+   "slAtr": 3.9,
+   "tpAtr": 5.6,
+   "trend": 0,
+   "exitOnOpposite": false,
+   "sessions": 12,
+   "vol": 2
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 242,
+    "meanR": 0.154,
+    "sdR": 1.2304,
+    "pf": 1.2883,
+    "winRate": 0.4876
+   },
+   "val": {
+    "n": 92,
+    "meanR": 0.2641,
+    "sdR": 1.2511,
+    "pf": 1.5348,
+    "winRate": 0.5326
+   },
+   "hold": {
+    "n": 94,
+    "meanR": 0.0618,
+    "sdR": 1.1922,
+    "pf": 1.1117,
+    "winRate": 0.4681
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "099eabe5",
+  "desc": "EMA 41/220 cross · SL 3.5×ATR · TP 7.5×ATR · EMA50 trend · New York+Late · skip high vol",
+  "genome": {
+   "strategy": "ema-cross",
+   "params": {
+    "fast": 41,
+    "slow": 220
+   },
+   "slAtr": 3.5,
+   "tpAtr": 7.5,
+   "trend": 50,
+   "exitOnOpposite": false,
+   "sessions": 24,
+   "vol": 1
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 180,
+    "meanR": 0.2231,
+    "sdR": 1.5424,
+    "pf": 1.3584,
+    "winRate": 0.4056
+   },
+   "val": {
+    "n": 50,
+    "meanR": 0.4516,
+    "sdR": 1.5764,
+    "pf": 1.8289,
+    "winRate": 0.48
+   },
+   "hold": {
+    "n": 68,
+    "meanR": 0.0685,
+    "sdR": 1.5038,
+    "pf": 1.1027,
+    "winRate": 0.3529
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "4f8485bf",
+  "desc": "RSI(26) 31/88 reversion · SL 3.9×ATR · TP 5.3×ATR · exit on flip · London/NY overlap+New York · skip low vol",
+  "genome": {
+   "strategy": "rsi-revert",
+   "params": {
+    "period": 26,
+    "lower": 31,
+    "upper": 88
+   },
+   "slAtr": 3.9,
+   "tpAtr": 5.3,
+   "trend": 0,
+   "exitOnOpposite": true,
+   "sessions": 12,
+   "vol": 2
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 238,
+    "meanR": 0.1468,
+    "sdR": 1.1934,
+    "pf": 1.2817,
+    "winRate": 0.5
+   },
+   "val": {
+    "n": 92,
+    "meanR": 0.2507,
+    "sdR": 1.2126,
+    "pf": 1.5199,
+    "winRate": 0.5435
+   },
+   "hold": {
+    "n": 94,
+    "meanR": 0.0658,
+    "sdR": 1.1665,
+    "pf": 1.1215,
+    "winRate": 0.4787
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "67ea5f80",
+  "desc": "EMA 41/145 cross · SL 3.7×ATR · TP 6.8×ATR · EMA100 trend · London+New York · skip high vol",
+  "genome": {
+   "strategy": "ema-cross",
+   "params": {
+    "fast": 41,
+    "slow": 145
+   },
+   "slAtr": 3.7,
+   "tpAtr": 6.8,
+   "trend": 100,
+   "exitOnOpposite": false,
+   "sessions": 10,
+   "vol": 1
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 283,
+    "meanR": 0.1568,
+    "sdR": 1.4208,
+    "pf": 1.2581,
+    "winRate": 0.4205
+   },
+   "val": {
+    "n": 113,
+    "meanR": 0.2557,
+    "sdR": 1.4231,
+    "pf": 1.4503,
+    "winRate": 0.4602
+   },
+   "hold": {
+    "n": 94,
+    "meanR": 0.0252,
+    "sdR": 1.3756,
+    "pf": 1.039,
+    "winRate": 0.383
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "a6bececf",
+  "desc": "RSI(26) 31/76 reversion · SL 3.9×ATR · TP 5.5×ATR · London/NY overlap+New York · skip low vol",
+  "genome": {
+   "strategy": "rsi-revert",
+   "params": {
+    "period": 26,
+    "lower": 31,
+    "upper": 76
+   },
+   "slAtr": 3.9,
+   "tpAtr": 5.5,
+   "trend": 0,
+   "exitOnOpposite": false,
+   "sessions": 12,
+   "vol": 2
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 272,
+    "meanR": 0.1459,
+    "sdR": 1.2182,
+    "pf": 1.274,
+    "winRate": 0.489
+   },
+   "val": {
+    "n": 101,
+    "meanR": 0.2316,
+    "sdR": 1.2375,
+    "pf": 1.4618,
+    "winRate": 0.5248
+   },
+   "hold": {
+    "n": 104,
+    "meanR": 0.086,
+    "sdR": 1.1848,
+    "pf": 1.1595,
+    "winRate": 0.4808
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "7b9d8ae8",
+  "desc": "EMA 29/185 cross · SL 3.2×ATR · TP 4.7×ATR · EMA200 trend · London+London/NY overlap · skip high vol",
+  "genome": {
+   "strategy": "ema-cross",
+   "params": {
+    "fast": 29,
+    "slow": 185
+   },
+   "slAtr": 3.2,
+   "tpAtr": 4.7,
+   "trend": 200,
+   "exitOnOpposite": false,
+   "sessions": 6,
+   "vol": 1
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 315,
+    "meanR": 0.1398,
+    "sdR": 1.247,
+    "pf": 1.2551,
+    "winRate": 0.4794
+   },
+   "val": {
+    "n": 120,
+    "meanR": 0.2061,
+    "sdR": 1.2434,
+    "pf": 1.3985,
+    "winRate": 0.5083
+   },
+   "hold": {
+    "n": 97,
+    "meanR": 0.0039,
+    "sdR": 1.2259,
+    "pf": 1.0065,
+    "winRate": 0.433
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "7f37469b",
+  "desc": "RSI(29) 29/77 reversion · SL 4×ATR · TP 2.3×ATR · exit on flip · London+London/NY overlap",
+  "genome": {
+   "strategy": "rsi-revert",
+   "params": {
+    "period": 29,
+    "lower": 29,
+    "upper": 77
+   },
+   "slAtr": 4,
+   "tpAtr": 2.3,
+   "trend": 0,
+   "exitOnOpposite": true,
+   "sessions": 6,
+   "vol": 0
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 144,
+    "meanR": 0.1022,
+    "sdR": 0.7238,
+    "pf": 1.3449,
+    "winRate": 0.7153
+   },
+   "val": {
+    "n": 42,
+    "meanR": 0.2816,
+    "sdR": 0.6247,
+    "pf": 2.5458,
+    "winRate": 0.8333
+   },
+   "hold": {
+    "n": 46,
+    "meanR": 0.0731,
+    "sdR": 0.7422,
+    "pf": 1.232,
+    "winRate": 0.6957
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "7d861a96",
+  "desc": "BB(24, 3.4) reversion · SL 3.5×ATR · TP 7.6×ATR · exit on flip · London/NY overlap+New York · skip high vol",
+  "genome": {
+   "strategy": "bb-revert",
+   "params": {
+    "period": 24,
+    "mult": 3.4
+   },
+   "slAtr": 3.5,
+   "tpAtr": 7.6,
+   "trend": 0,
+   "exitOnOpposite": true,
+   "sessions": 12,
+   "vol": 1
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 133,
+    "meanR": 0.1804,
+    "sdR": 1.4453,
+    "pf": 1.3089,
+    "winRate": 0.4361
+   },
+   "val": {
+    "n": 50,
+    "meanR": 0.3381,
+    "sdR": 1.4717,
+    "pf": 1.635,
+    "winRate": 0.5
+   },
+   "hold": {
+    "n": 50,
+    "meanR": 0.104,
+    "sdR": 1.4672,
+    "pf": 1.166,
+    "winRate": 0.38
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "2b9cce44",
+  "desc": "BB(31, 3.5) reversion · SL 4×ATR · TP 1.6×ATR · London/NY overlap · skip low vol",
+  "genome": {
+   "strategy": "bb-revert",
+   "params": {
+    "period": 31,
+    "mult": 3.5
+   },
+   "slAtr": 4,
+   "tpAtr": 1.6,
+   "trend": 0,
+   "exitOnOpposite": false,
+   "sessions": 4,
+   "vol": 2
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 222,
+    "meanR": 0.0606,
+    "sdR": 0.6001,
+    "pf": 1.2553,
+    "winRate": 0.7703
+   },
+   "val": {
+    "n": 42,
+    "meanR": 0.1317,
+    "sdR": 0.5685,
+    "pf": 1.7066,
+    "winRate": 0.8333
+   },
+   "hold": {
+    "n": 72,
+    "meanR": 0.0834,
+    "sdR": 0.5878,
+    "pf": 1.3798,
+    "winRate": 0.7917
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "75b517e8",
+  "desc": "RSI(29) 31/88 reversion · SL 3.9×ATR · TP 5.5×ATR · exit on flip · London/NY overlap+New York · skip low vol",
+  "genome": {
+   "strategy": "rsi-revert",
+   "params": {
+    "period": 29,
+    "lower": 31,
+    "upper": 88
+   },
+   "slAtr": 3.9,
+   "tpAtr": 5.5,
+   "trend": 0,
+   "exitOnOpposite": true,
+   "sessions": 12,
+   "vol": 2
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 175,
+    "meanR": 0.1269,
+    "sdR": 1.2193,
+    "pf": 1.2349,
+    "winRate": 0.48
+   },
+   "val": {
+    "n": 64,
+    "meanR": 0.2046,
+    "sdR": 1.3121,
+    "pf": 1.3841,
+    "winRate": 0.5
+   },
+   "hold": {
+    "n": 77,
+    "meanR": 0.0817,
+    "sdR": 1.185,
+    "pf": 1.1509,
+    "winRate": 0.4805
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "f1fcd2f0",
+  "desc": "RSI(29) 31/81 reversion · SL 3.9×ATR · TP 5.5×ATR · London/NY overlap+New York · skip low vol",
+  "genome": {
+   "strategy": "rsi-revert",
+   "params": {
+    "period": 29,
+    "lower": 31,
+    "upper": 81
+   },
+   "slAtr": 3.9,
+   "tpAtr": 5.5,
+   "trend": 0,
+   "exitOnOpposite": false,
+   "sessions": 12,
+   "vol": 2
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 177,
+    "meanR": 0.1411,
+    "sdR": 1.2196,
+    "pf": 1.2641,
+    "winRate": 0.4859
+   },
+   "val": {
+    "n": 64,
+    "meanR": 0.2046,
+    "sdR": 1.3121,
+    "pf": 1.3841,
+    "winRate": 0.5
+   },
+   "hold": {
+    "n": 77,
+    "meanR": 0.0817,
+    "sdR": 1.185,
+    "pf": 1.1509,
+    "winRate": 0.4805
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "7f6ba8d1",
+  "desc": "BB(59, 3.5) breakout · SL 3.7×ATR · TP 2.7×ATR · EMA200 trend · New York+Late · skip low vol",
+  "genome": {
+   "strategy": "bb-breakout",
+   "params": {
+    "period": 59,
+    "mult": 3.5
+   },
+   "slAtr": 3.7,
+   "tpAtr": 2.7,
+   "trend": 200,
+   "exitOnOpposite": false,
+   "sessions": 24,
+   "vol": 2
+  },
+  "robust": true,
+  "lab": {
+   "train": {
+    "n": 70,
+    "meanR": 0.1108,
+    "sdR": 0.8365,
+    "pf": 1.311,
+    "winRate": 0.6571
+   },
+   "val": {
+    "n": 55,
+    "meanR": 0.1512,
+    "sdR": 0.8549,
+    "pf": 1.4384,
+    "winRate": 0.6727
+   },
+   "hold": {
+    "n": 47,
+    "meanR": 0.0002,
+    "sdR": 0.8633,
+    "pf": 1.0005,
+    "winRate": 0.5957
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "4e2c547f",
+  "desc": "RSI(29) 34/75 reversion · SL 4×ATR · TP 2.6×ATR · London/NY overlap · skip low vol",
+  "genome": {
+   "strategy": "rsi-revert",
+   "params": {
+    "period": 29,
+    "lower": 34,
+    "upper": 75
+   },
+   "slAtr": 4,
+   "tpAtr": 2.6,
+   "trend": 0,
+   "exitOnOpposite": false,
+   "sessions": 4,
+   "vol": 2
+  },
+  "robust": false,
+  "lab": {
+   "train": {
+    "n": 239,
+    "meanR": 0.1239,
+    "sdR": 0.7763,
+    "pf": 1.3911,
+    "winRate": 0.6987
+   },
+   "val": {
+    "n": 74,
+    "meanR": 0.2536,
+    "sdR": 0.7719,
+    "pf": 2.0015,
+    "winRate": 0.7568
+   },
+   "hold": {
+    "n": 85,
+    "meanR": -0.1002,
+    "sdR": 0.8298,
+    "pf": 0.7787,
+    "winRate": 0.5647
+   }
+  },
+  "shown": false
+ },
+ {
+  "id": "e6c5b996",
+  "desc": "BB(31, 3.3) reversion · SL 4×ATR · no TP · exit on flip · London/NY overlap · skip low vol",
+  "genome": {
+   "strategy": "bb-revert",
+   "params": {
+    "period": 31,
+    "mult": 3.3
+   },
+   "slAtr": 4,
+   "tpAtr": 0,
+   "trend": 0,
+   "exitOnOpposite": true,
+   "sessions": 4,
+   "vol": 2
+  },
+  "robust": false,
+  "lab": {
+   "train": {
+    "n": 276,
+    "meanR": 0.1295,
+    "sdR": 1.6489,
+    "pf": 1.2096,
+    "winRate": 0.3949
+   },
+   "val": {
+    "n": 60,
+    "meanR": 0.3595,
+    "sdR": 1.8813,
+    "pf": 1.5956,
+    "winRate": 0.4333
+   },
+   "hold": {
+    "n": 83,
+    "meanR": -0.1818,
+    "sdR": 1.4392,
+    "pf": 0.7366,
+    "winRate": 0.3373
+   }
+  },
+  "shown": false
+ }
+]

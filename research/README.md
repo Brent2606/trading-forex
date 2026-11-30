@@ -883,6 +883,58 @@ on real data is started: no report used too early, no signal that changes when t
 off, the result equal to a day-by-day calculation, and planted effects found with the right sign
 in every currency.
 
+## The bot's own lab: do its best rules hold on older years? (`labcheck.ts`, `labcheck.py`; plan written down 30 November 2026, before any run)
+
+The owner saw that the six best rules of the bot's lab are positive in all three columns (practice,
+check, unseen) and asked to build on them. The unseen column cannot answer whether they work:
+
+- the lab has tried 4.6 million rules, and a rule only gets its tick, and a place at the top, when
+  that column is **positive** (`gates` and `leaderboardOrder` in `src/core/lab.ts`). Six plus signs
+  there are the result of the selection;
+- it rests on 36 to 100 trades a rule; the six t-values run from 0.15 to 0.77.
+
+**Years the lab has not seen.** It searches 17,999 hourly bars a pair of the bot's broker, back
+to late December 2023 (the files it used before start in February 2024). IC Markets' hourly
+history goes back to 2010-2011 for twelve of its sixteen pairs. The test uses those twelve, and
+only bars **before 1 October 2023**: nearly three months clear of what the lab saw.
+
+**The rules,** frozen in `labcheck_rules.json` as they stood in the bot's state on 30 November 2026:
+the six on the owner's screenshot (EMA 57/115, BB(14, 3.2), EMA 50/133, BB(12, 3), BB(17, 3.5),
+RSI(29) 29/73), and the other 18 of the lab's list of 24. Nothing about them is changed or tuned here.
+
+**The same measurement.** `labcheck.ts` runs the bot's own backtester with exactly the lab's
+settings (its spreads, commission, stop slippage, filters). Two checks come first: its results
+must equal those of the lab's own function, trade for trade, and on the lab's former price files
+(2024-2026, not test data) the six must come out much as the lab reports them.
+
+**Costs the lab leaves out,** added afterwards for every trade (`labcheck.py`):
+
+- the spread measured per hour of the broker's clock, wherever it is wider than the lab's fixed
+  one (a buy pays it at its entry, a sell at its exit); it is never charged less than the lab does.
+  A wider spread that would have set off a sell's stop earlier is not modelled;
+- interest for every night held: the difference between the two central-bank rates and the
+  broker's mark-up (1.04% a year), three nights on the night to Thursday.
+
+**Judging.** Results are in R (profit divided by the money at risk). Trades in different pairs
+overlap, so t-values are taken over weeks: the sum of R of the trades opened in a week, every
+week of the period counted, weeks without trades as zero.
+
+- **The main question, one test: the six together.** All their trades in one pile: the average
+  R per trade after all costs positive, a weekly t of at least 2.0, and positive in both halves.
+- **Each rule by itself** is a candidate only if, after all costs: at least 200 trades; an average
+  R above zero with a weekly t of at least 2.5 (the six) or 3.0 (the other 18); positive in both
+  halves; positive in at least 60% of the pairs with 20 trades or more; and, for the six, its
+  neighbours hold: the median of the average R of rules with one number 10% up or down (each
+  setting of the signal, the stop, the target) is above zero.
+
+For information only: the result with the lab's costs alone, and 300 rules drawn at random from
+the lab's own search space (seed 2026) on the same data and costs: how many of those with at
+least 200 trades do better than the six? That shows whether the lab's picks are better than luck.
+
+A pass makes a candidate, no more: it then has to hold on prices that do not exist yet. A fail
+ends the matter for that rule. It is not tuned on these years until it passes, because then the
+years would no longer be unseen. Nothing here changes the bot.
+
 ## Four traps this folder already fell into
 
 1. **Asking the data source for "all" daily history returns monthly bars.** The first trend
