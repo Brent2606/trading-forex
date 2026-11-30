@@ -27,17 +27,17 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { freshState, parseState, TradingEngine, type EngineEvent } from '../src/core/account';
 import { Autopilot, DEFAULT_AUTOPILOT, freshAutopilotState, liveMean, parseAutopilotState, type ApLogKind, type Lesson } from '../src/core/autopilot';
-import { parseCsv } from '../src/core/csv';
-import { csvDataset, marketDatasets } from '../src/core/datasets';
+import { parseCsv, type CsvImport } from '../src/core/csv';
+import { csvDataset, ratesFromData } from '../src/core/datasets';
 import { escapeHtml, money, moneySigned } from '../src/core/format';
 import type { Genome } from '../src/core/genome';
 import { displaySymbol, FALLBACK_RATES, INSTRUMENTS, unitsToLots } from '../src/core/instruments';
-import type { Dataset, Evaluation, LabStats } from '../src/core/lab';
+import { usableBoard, type Dataset, type Evaluation, type LabStats } from '../src/core/lab';
 import { createLabHost, type LabOut } from '../src/core/labHost';
 import { isValidSnapshot, MarketSim, sanitizeRates, type MarketSeed, type MarketSnapshot } from '../src/core/market';
 import { randomSeed } from '../src/core/rng';
 import { DAY, isFxOpen, nextFxChange, tradingDayKey } from '../src/core/time';
-import { aggregate, bucketStart, TF_MS } from '../src/core/candles';
+import { bucketStart, TF_MS } from '../src/core/candles';
 import { channelsFromEnv, createNotifier } from './notify';
 import { setLang, trLines } from '../src/core/i18n';
 import { freshMirrorState, OandaClient, OandaMarket, OandaMirror, resolveBaseUrl, type MirrorState } from './oanda';
@@ -45,6 +45,7 @@ import type { Candle, Timeframe } from '../src/core/candles';
 import type { MidLookup, Quote } from '../src/core/rates';
 import { handleRequest, loadOrCreateToken } from './api';
 import { CTraderMarket, type Tokens } from './ctrader';
+import { chooseLabData } from './labData';
 import type { BotControl, BotStatus, CandleRow, EngineOp, EngineOpResult, LiveDump, MarketDump, NotesDump } from '../src/core/botTypes';
 
 const env = process.env;
@@ -121,16 +122,29 @@ async function chooseSeed(saved: Partial<Saved>): Promise<MarketSeed> {
 }
 
 function realDatasets(mid: MarketSim['mid']): { datasets: Dataset[]; names: string[] } {
-  const datasets: Dataset[] = [];
-  const names: string[] = [];
+  const skip = (f: string, e: unknown) => log(`Skipping ${f}: ${e instanceof Error ? e.message : String(e)}`, 'warn');
+  const files: { f: string; csv: CsvImport }[] = [];
   for (const f of readdirSync(HISTORY)) {
     if (!/\.(csv|txt)$/i.test(f)) continue;
     try {
-      const csv = parseCsv(readFileSync(join(HISTORY, f), 'utf8'), f);
-      datasets.push(csvDataset(csv, mid));
+      files.push({ f, csv: parseCsv(readFileSync(join(HISTORY, f), 'utf8'), f) });
+    } catch (e) {
+      skip(f, e);
+    }
+  }
+  // Conversion rates from the files themselves, so the same files always give the same scores.
+  const rate = ratesFromData(
+    files.map(({ csv }) => [csv.symbol, csv.candles] as const),
+    mid,
+  );
+  const datasets: Dataset[] = [];
+  const names: string[] = [];
+  for (const { f, csv } of files) {
+    try {
+      datasets.push(csvDataset(csv, rate));
       names.push(`${f} (${csv.candles.length} bars)`);
     } catch (e) {
-      log(`Skipping ${f}: ${e instanceof Error ? e.message : String(e)}`, 'warn');
+      skip(f, e);
     }
   }
   return { datasets, names };
@@ -313,15 +327,24 @@ async function main(): Promise<void> {
 
   // ---- lab (in-process, time-sliced)
   let hof: Evaluation[] = [];
+  /** The rules to store on disk: never the temporary ones found on stand-in data. */
+  let hofToSave: Evaluation[] = [];
   let labStats: LabStats | null = null;
+  let retested = 0;
   let labRate = 0;
   let req = 0;
   const pending = new Map<number, (r: { ok: boolean; detail: string }) => void>();
   const labIn = createLabHost((m: LabOut) => {
     if (m.type === 'progress') {
       hof = m.hof;
+      hofToSave = m.saved;
       labStats = m.stats;
       labRate = m.rate;
+      if (m.stats.retest) retested = Math.max(retested, m.stats.retest);
+      else if (retested) {
+        log(`LAB re-test done: ${retested} rules have a new score on these prices${m.stats.provisional ? ' (temporary prices: no strategy is chosen from them)' : ''}`);
+        retested = 0;
+      }
     } else {
       pending.get(m.req)?.({ ok: m.ok, detail: m.detail });
       pending.delete(m.req);
@@ -338,61 +361,40 @@ async function main(): Promise<void> {
     hofSize: Math.max(12, apState.config.maxDeployments * 3),
   });
   let dataLabel = '';
+  // The lab compares the prices themselves (see dataIdentity), so this can run as often as needed:
+  // the same prices change nothing, and new ones always get through.
   const refreshData = () => {
-    // Best source first: years of the broker's own hourly bars (the prices the bot trades on).
-    if (ctrader?.researchReady) {
-      apState.config.labData = 'sim';
-      const tf = apState.config.tf;
-      const ds = marketDatasets((s) => [...(tf === 'H1' ? ctrader.research[s] : aggregate(ctrader.research[s], tf))], tf, apState.config.universe, market.mid);
-      const label = `${ctrader.label} history ${tf}, ${ds.length} pairs, ${ds[0]?.candles.length ?? 0} bars each (real prices)`;
-      if (label !== dataLabel) {
-        labIn({ type: 'data', datasets: ds, kind: 'real', label });
-        log(`LAB researching ${label}`);
-      }
-      dataLabel = label;
-      return;
-    }
-    const real = realDatasets(market.mid);
-    // With a broker feed, the longer CSV history (if any) still beats the broker's ~10 months of live bars.
-    if (market.real && !real.datasets.length) {
-      apState.config.labData = 'sim';
-      const ds = marketDatasets((s, tf) => market.series(s, tf), apState.config.tf, apState.config.universe, market.mid);
-      const label = `${market.label} ${apState.config.tf}, ${ds.length} pairs (real prices)`;
-      if (label !== dataLabel) log(`LAB researching ${label}`);
-      dataLabel = label;
-      labIn({ type: 'data', datasets: ds, kind: 'real', label: dataLabel });
-      return;
-    }
-    if (real.datasets.length) {
-      apState.config.labData = 'csv';
-      const label = `real data: ${real.names.join(', ')}`;
-      if (label !== dataLabel) {
-        labIn({ type: 'data', datasets: real.datasets, kind: 'real', label });
-        log(`LAB researching ${label}`);
-      }
-      dataLabel = label;
-    } else {
-      apState.config.labData = 'sim';
-      const ds = marketDatasets((s, tf) => market.series(s, tf), apState.config.tf, apState.config.universe, market.mid);
-      dataLabel = `simulated ${apState.config.tf}, ${ds.length} pairs`;
-      labIn({ type: 'data', datasets: ds, kind: 'sim', label: dataLabel });
+    const d = chooseLabData({ tf: apState.config.tf, universe: apState.config.universe, mid: market.mid, market, ctrader, files: () => realDatasets(market.mid) });
+    const before = labStats?.dataId;
+    apState.config.labData = d.labData;
+    dataLabel = d.label;
+    labIn({ type: 'data', datasets: d.datasets, kind: d.kind, label: d.label, source: d.source, provisional: d.provisional });
+    if (labStats && labStats.dataId !== before) {
+      const until = labStats.lastBar ? new Date(labStats.lastBar).toISOString() : 'none';
+      log(`LAB researching ${d.label} · newest closed bar ${until} · data ${labStats.dataId.split(' | ').pop()} · ${labStats.retest} rules to re-test first`);
     }
   };
   refreshData();
   labIn({ type: 'run', on: apState.config.lab, duty: DUTY });
   if (ctrader) {
     // Fetch the long research history in the background (a few minutes), and again every day.
+    // Until the first load works, no new strategy is chosen, so a failure is retried soon.
     const research = () =>
       ctrader
         .loadResearch()
         .then((bars) => {
-          if (!bars) return;
-          log(`cTrader research history loaded: ${bars}+ hourly bars per pair`, 'ok');
-          refreshData();
+          if (bars) {
+            log(`cTrader research history loaded: ${bars}+ hourly bars per pair`, 'ok');
+            refreshData();
+          }
+          return DAY;
         })
-        .catch((e) => log(`cTrader research history not loaded (${e instanceof Error ? e.message : String(e)}); the lab keeps its current data`, 'warn'));
+        .catch((e) => {
+          log(`cTrader research history not loaded (${e instanceof Error ? e.message : String(e)}); the lab keeps its current data and tries again in 15 minutes`, 'warn');
+          return 15 * 60_000;
+        })
+        .then((wait) => void setTimeout(() => void research(), wait));
     void research();
-    setInterval(() => void research(), DAY);
   }
 
   const autopilot = new Autopilot(apState, {
@@ -484,7 +486,7 @@ async function main(): Promise<void> {
       autopilot: autopilot.state,
       market: { t: market.time, rates: sim ? sim.snapshotRates() : (saved.market?.rates ?? null) },
       mirror: mirror?.state,
-      lab: { hof, stats: labStats ?? {} },
+      lab: { hof: hofToSave, stats: labStats ?? {} },
       equity: equityLog,
       report,
     };
@@ -507,7 +509,7 @@ async function main(): Promise<void> {
       apState.config.enabled = true;
       log('Autopilot was off; switched back ON (auto-trading is locked on)', 'warn');
     }
-    if (apState.config.enabled) autopilot.sync(hof.filter((e) => e.dataVersion === labStats?.dataVersion), labStats?.tested ?? 0);
+    if (apState.config.enabled) autopilot.sync(usableBoard(hof, labStats), labStats?.tested ?? 0);
     if (apState.blacklist.length > banned) {
       labIn({ type: 'ban', ids: apState.blacklist.slice(banned) });
       banned = apState.blacklist.length;
@@ -574,7 +576,13 @@ async function main(): Promise<void> {
         generation: labStats?.generation ?? 0,
         tested: labStats?.tested ?? 0,
         perMinute: labRate,
-        best: hof.slice(0, 12).map((e) => ({
+        dataId: labStats?.dataId,
+        lastBar: labStats?.lastBar,
+        provisional: labStats?.provisional,
+        retest: labStats?.retest,
+        // Only what may decide something is shown as a result: no score that waits for a re-test
+        // and nothing scored on stand-in prices.
+        best: usableBoard(hof, labStats).slice(0, 12).map((e) => ({
           strategy: e.desc,
           score: Math.round(e.score * 100) / 100,
           trainR: Math.round(e.train.meanR * 1000) / 1000,
