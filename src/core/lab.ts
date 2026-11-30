@@ -99,9 +99,18 @@ export interface LabStats {
 }
 
 /**
+ * The data a score was made on. Scores of the lab carry the identity of their prices (see
+ * dataIdentity). A score without one, as in a test that does not name its data, is known only
+ * by its data version. Two scores can be compared only when this is the same for both.
+ */
+export function dataOf(e: Pick<Evaluation, 'dataId' | 'dataVersion'>): string {
+  return e.dataId ?? `data version ${e.dataVersion}`;
+}
+
+/**
  * The leaderboard rules that may decide anything: scored on the data in use, with nothing left
  * to re-test, and not on stand-in data. Empty otherwise, so an old or temporary score never
- * picks a strategy.
+ * picks a strategy. The same holds for any other list of the lab's scores, such as watched().
  */
 export function usableBoard(hof: readonly Evaluation[], stats: LabStats | null): Evaluation[] {
   if (!stats || stats.provisional || stats.retest > 0) return [];
@@ -363,6 +372,10 @@ export class Lab {
   private stalePop: Genome[] = [];
   /** The leaderboard from before stand-in data, set aside until the real data is there. */
   private kept: Evaluation[] = [];
+  /** Rules outside the search that must have a score on the data in use: see watch(). */
+  private watchList: { id: string; genome: Genome }[] = [];
+  /** Their scores on the data in use; empty after every change of data until they are scored again. */
+  private watchScores = new Map<string, Evaluation>();
   private seen = new Set<string>();
 
   constructor(seed: number, cfg: LabConfig = DEFAULT_LAB) {
@@ -420,6 +433,7 @@ export class Lab {
     const waiting = new Map([...this.stalePop, ...this.pop.map((e) => e.genome), ...found].map((g) => [genomeId(g), g]));
     this.stalePop = [...waiting.values()];
     this.pop = [];
+    this.watchScores.clear();
     // These were bred from parents chosen by their old scores: breed again after the re-test.
     for (const g of this.queue) this.seen.delete(genomeId(g));
     this.queue = [];
@@ -427,9 +441,36 @@ export class Lab {
   }
 
   private countRetests(): void {
-    // A rule on the leaderboard and in the population is scored once.
-    const board = new Set(this.stale.map((e) => e.id));
-    this.stats.retest = board.size + this.stalePop.filter((g) => !board.has(genomeId(g))).length;
+    // A rule on the leaderboard, in the population or watched is scored once.
+    const waiting = new Set(this.stale.map((e) => e.id));
+    for (const g of this.stalePop) waiting.add(genomeId(g));
+    for (const w of this.watchList) if (!this.watchScores.has(w.id)) waiting.add(w.id);
+    this.stats.retest = waiting.size;
+  }
+
+  /**
+   * Names the rules that must have a score on the data in use even when the search has dropped
+   * them: the strategies the autopilot trades. A candidate can then be compared with them on
+   * the same prices. They are scored again after every change of data, with the re-test and
+   * before anything is chosen. This only measures: a watched rule is not added to the
+   * leaderboard or the population, so the search itself stays as it is.
+   */
+  watch(genomes: readonly Genome[]): void {
+    const next = new Map(genomes.map((g) => [genomeId(g), g]));
+    for (const id of [...this.watchScores.keys()]) if (!next.has(id)) this.watchScores.delete(id);
+    this.watchList = [...next].map(([id, genome]) => ({ id, genome }));
+    // A rule that already has a score on the data in use needs no second test.
+    for (const e of [...this.hofList, ...this.pop]) this.noteWatched(e);
+    this.countRetests();
+  }
+
+  /** The watched rules that have a score on the data in use (all of them once nothing waits). */
+  watched(): Evaluation[] {
+    return this.watchList.flatMap((w) => this.watchScores.get(w.id) ?? []);
+  }
+
+  private noteWatched(e: Evaluation): void {
+    if (!this.watchScores.has(e.id) && this.watchList.some((w) => w.id === e.id)) this.watchScores.set(e.id, e);
   }
 
   hasData(): boolean {
@@ -497,6 +538,7 @@ export class Lab {
     this.stats.tested++;
     this.pop.push(e);
     this.addToHof(e);
+    this.noteWatched(e);
     return e;
   }
 
@@ -508,7 +550,15 @@ export class Lab {
   private retestNext(): Evaluation | null {
     const onBoard = this.stale.length > 0;
     const g = onBoard ? this.stale[0].genome : this.stalePop[0];
-    if (!g) return null;
+    if (!g) {
+      // Last the watched rules that are in neither list: scored, and nothing else.
+      const w = this.watchList.find((x) => !this.watchScores.has(x.id));
+      if (!w) return null;
+      const scored = this.score(w.genome);
+      this.watchScores.set(w.id, scored);
+      this.countRetests();
+      return scored;
+    }
     const e = this.score(g);
     if (onBoard) this.stale = this.stale.slice(1);
     const inPop = this.stalePop.filter((x) => genomeId(x) !== e.id);
@@ -517,6 +567,7 @@ export class Lab {
       this.pop.push(e);
     }
     this.addToHof(e);
+    this.noteWatched(e);
     this.countRetests();
     return e;
   }

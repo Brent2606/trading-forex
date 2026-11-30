@@ -77,7 +77,10 @@ The **Autopilot** tab (or `auto on` / `lab on` on the command line) automates ev
   Near-identical strategies are never deployed together, and one strategy family gets at most
   a third of the slots (minimum two), because strategies of one family tend to trade the same
   moves. A stronger candidate
-  can replace an untested probation strategy (at most every 10 minutes). Portfolio limits:
+  can replace an untested probation strategy that has no open position (at most every 10
+  minutes). Both are judged on the same prices: the lab keeps a score on the data in use for
+  every strategy that trades, and each strategy remembers which data it was deployed on. Without
+  a score on the same prices there is no swap. Portfolio limits:
   max open positions, max positions per currency, no opposite positions on one pair, and the
   risk guard still applies.
 * **Learning from mistakes**: every autopilot trade is journaled with its context (session,

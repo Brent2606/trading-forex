@@ -329,6 +329,8 @@ async function main(): Promise<void> {
   let hof: Evaluation[] = [];
   /** The rules to store on disk: never the temporary ones found on stand-in data. */
   let hofToSave: Evaluation[] = [];
+  /** The lab's scores on the data in use for the strategies that trade now. */
+  let watched: Evaluation[] = [];
   let labStats: LabStats | null = null;
   let retested = 0;
   let labRate = 0;
@@ -338,6 +340,7 @@ async function main(): Promise<void> {
     if (m.type === 'progress') {
       hof = m.hof;
       hofToSave = m.saved;
+      watched = m.watched;
       labStats = m.stats;
       labRate = m.rate;
       if (m.stats.retest) retested = Math.max(retested, m.stats.retest);
@@ -500,6 +503,7 @@ async function main(): Promise<void> {
 
   // ---- loops
   let banned = 0;
+  let watching = '-';
   setInterval(() => {
     market.advanceTo(Date.now(), () => engine.onTick());
     autopilot.onTick();
@@ -509,7 +513,15 @@ async function main(): Promise<void> {
       apState.config.enabled = true;
       log('Autopilot was off; switched back ON (auto-trading is locked on)', 'warn');
     }
-    if (apState.config.enabled) autopilot.sync(usableBoard(hof, labStats), labStats?.tested ?? 0);
+    // The lab keeps a score on the data in use for every strategy that trades, so a candidate
+    // is only ever compared with it on the same prices.
+    const trading = autopilot.liveDeployments();
+    const key = trading.map((d) => d.id).join(' ');
+    if (key !== watching) {
+      watching = key;
+      labIn({ type: 'watch', genomes: trading.map((d) => d.genome) });
+    }
+    if (apState.config.enabled) autopilot.sync(usableBoard(hof, labStats), labStats?.tested ?? 0, usableBoard(watched, labStats));
     if (apState.blacklist.length > banned) {
       labIn({ type: 'ban', ids: apState.blacklist.slice(banned) });
       banned = apState.blacklist.length;
