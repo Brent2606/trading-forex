@@ -80,7 +80,9 @@ The **Autopilot** tab (or `auto on` / `lab on` on the command line) automates ev
   can replace an untested probation strategy that has no open position (at most every 10
   minutes). Both are judged on the same prices: the lab keeps a score on the data in use for
   every strategy that trades, and each strategy remembers which data it was deployed on. Without
-  a score on the same prices there is no swap. Portfolio limits:
+  a score on the same prices there is no swap. The candidate has to score higher by at least
+  0.10 plus a quarter of the size of that strategy's score, whether that score is above, at or
+  below zero; a candidate that scores lower or the same never gets in. Portfolio limits:
   max open positions, max positions per currency, no opposite positions on one pair, and the
   risk guard still applies.
 * **Learning from mistakes**: every autopilot trade is journaled with its context (session,
