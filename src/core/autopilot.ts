@@ -4,7 +4,7 @@ import { atr } from './indicators';
 import { explainEntry, rebuildEntry, type TradeNote } from './explain';
 import { ALL_SESSIONS, computeFeatures, contextAt, describeGenome, similarSignal, SESSION_NAMES, signalAt, VOL_NAMES, type Genome, type TradeContext } from './genome';
 import { findInstrument, getInstrument, INSTRUMENTS, lotsToUnits } from './instruments';
-import type { Evaluation } from './lab';
+import { dataOf, type Evaluation } from './lab';
 import { pipValuePerLot, type MidLookup, type Quote } from './rates';
 import { lotsForRisk } from './risk';
 
@@ -56,7 +56,13 @@ export interface Deployment {
   id: string;
   genome: Genome;
   desc: string;
+  /** What history promised when the strategy was deployed. */
   expected: { valMeanR: number; holdMeanR: number; score: number; robust: boolean };
+  /**
+   * The data `expected` was scored on (see dataOf). Missing on a strategy deployed before this
+   * was recorded: its old score then compares with nothing.
+   */
+  scoredOn?: string;
   since: number;
   status: 'probation' | 'active' | 'benched';
   note: string;
@@ -252,6 +258,14 @@ export class Autopilot {
   state: AutopilotState;
   private readonly deps: AutopilotDeps;
   private sinceLearn = 0;
+  /** The data for which a held-back swap was last reported, so the log says it once. */
+  private heldOn = '';
+  /**
+   * Strategies deployed in this run. Only for these can the score they were deployed with still
+   * be the score of now: it came from the lab that is running, with its settings. A strategy
+   * loaded from a saved state was scored by an earlier run, whose costs may have been others.
+   */
+  private readonly deployedThisRun = new Set<string>();
   private learning: Promise<void> | null = null;
   private rerun = false;
 
@@ -289,8 +303,11 @@ export class Autopilot {
   /**
    * Fills free deployment slots from the lab's hall of fame (best first), and swaps an
    * untested probation strategy for a clearly stronger candidate at most every 10 minutes.
+   *
+   * `scored`: the scores the lab has on the data in use for the strategies that trade now
+   * (Lab.watched). They let a candidate be compared with such a strategy on the same prices.
    */
-  sync(hof: readonly Evaluation[], tested = Infinity): void {
+  sync(hof: readonly Evaluation[], tested = Infinity, scored: readonly Evaluation[] = []): void {
     if (tested < MIN_TESTED_BEFORE_DEPLOY) return;
     const st = this.state;
     // Retire benched deployments once their positions are closed.
@@ -305,7 +322,7 @@ export class Autopilot {
     let free = this.config.maxDeployments - live.length;
     const eligible = this.eligible(hof);
     if (free <= 0) {
-      this.maybeSwap(eligible);
+      this.maybeSwap(eligible, scored);
       return;
     }
     const deployed = new Set(st.deployments.map((d) => d.id));
@@ -317,6 +334,7 @@ export class Autopilot {
         genome: e.genome,
         desc: describeGenome(e.genome),
         expected: { valMeanR: e.val.meanR, holdMeanR: e.hold.meanR, score: e.score, robust: e.robust },
+        scoredOn: dataOf(e),
         since: this.deps.now(),
         status: 'probation',
         stage: emptyLive(),
@@ -324,6 +342,7 @@ export class Autopilot {
         live: emptyLive(),
       };
       st.deployments.push(d);
+      this.deployedThisRun.add(d.id);
       deployed.add(d.id);
       families.add(d.genome.strategy);
       free--;
@@ -343,17 +362,49 @@ export class Autopilot {
     }
   }
 
-  private maybeSwap(eligible: Evaluation[]): void {
+  /**
+   * The score a deployed strategy has on the given data, or null when there is none.
+   *
+   * A score compares only with a score made on the same data. So this is the score the lab made
+   * for the strategy on that data (`scored`). Failing that, it is the score the strategy was
+   * deployed with, but only when that was in this run and on the same data: then nothing it was
+   * made of has changed. A score from other data, or from an earlier run, is never used.
+   */
+  private scoreOn(d: Deployment, data: string, scored: readonly Evaluation[]): number | null {
+    const now = scored.find((e) => e.id === d.id && dataOf(e) === data);
+    if (now) return now.score;
+    return this.deployedThisRun.has(d.id) && d.scoredOn === data ? d.expected.score : null;
+  }
+
+  /**
+   * Swaps a strategy on probation that has hardly traded and has no open position for a clearly
+   * stronger candidate. Both are judged on the candidate's data. A strategy without a score on
+   * that data is left alone: no fair comparison, no swap.
+   */
+  private maybeSwap(eligible: Evaluation[], scored: readonly Evaluation[]): void {
     const now = this.deps.now();
     const live = this.liveDeployments();
     const best = eligible.find((e) => !live.some((d) => similarSignal(d.genome, e.genome) && d.live.n >= 5));
     if (!best || now - this.state.lastSwap < SWAP_EVERY) return;
-    const replaceable = this.liveDeployments()
-      .filter((d) => d.status === 'probation' && d.live.n < 5 && this.openOf(d.id).length === 0)
-      .sort((a, b) => a.expected.score - b.expected.score)[0];
-    if (!replaceable || best.score < replaceable.expected.score * 1.25 + 0.1) return;
+    const data = dataOf(best);
+    const untested = live.filter((d) => d.status === 'probation' && d.live.n < 5 && this.openOf(d.id).length === 0);
+    const comparable = untested
+      .map((d) => ({ d, score: this.scoreOn(d, data, scored) }))
+      .filter((x): x is { d: Deployment; score: number } => x.score !== null)
+      .sort((a, b) => (a.score < b.score ? -1 : a.score > b.score ? 1 : 0));
+    if (!comparable.length) {
+      if (untested.length && this.heldOn !== data) {
+        this.heldOn = data;
+        this.deps.log(`AUTOPILOT holds back a swap: ${untested.length} strategies on probation have no score on the prices in use yet`, 'info');
+      }
+      return;
+    }
+    const { d: replaceable, score } = comparable[0];
+    if (best.score < score * 1.25 + 0.1) return;
     replaceable.status = 'benched';
-    replaceable.note = `Replaced by a stronger candidate (score ${best.score.toFixed(2)} vs ${replaceable.expected.score.toFixed(2)})`;
+    replaceable.note = Number.isFinite(score)
+      ? `Replaced by a stronger candidate (score ${best.score.toFixed(2)} vs ${score.toFixed(2)})`
+      : `Replaced by a stronger candidate (score ${best.score.toFixed(2)}; this one no longer gets a score on the same prices)`;
     this.state.lastSwap = now;
     this.deps.log(`AUTOPILOT upgrade: ${replaceable.desc} makes room for a stronger candidate`, 'info');
     this.sync([best]);
