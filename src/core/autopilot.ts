@@ -6,7 +6,7 @@ import { ALL_SESSIONS, computeFeatures, contextAt, describeGenome, similarSignal
 import { findInstrument, getInstrument, INSTRUMENTS, lotsToUnits } from './instruments';
 import { dataOf, gateMisses, type Evaluation, type LessonCheck } from './lab';
 import { pipValuePerLot, type MidLookup, type Quote } from './rates';
-import { isRecord } from './record';
+import { isNum, isRecord } from './record';
 import { lotsForRisk } from './risk';
 
 /**
@@ -278,7 +278,6 @@ export function freshAutopilotState(config: Partial<AutopilotConfig> = {}): Auto
   };
 }
 
-const isNum = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
 const LIVE_FIELDS = Object.keys(emptyLive());
 const liveIsSound = (l: unknown) => isRecord(l) && LIVE_FIELDS.every((f) => isNum(l[f]));
 

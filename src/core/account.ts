@@ -1,5 +1,6 @@
 import { getInstrument, LOT_UNITS, MAX_LOTS, MIN_UNITS, roundPrice, type Instrument } from './instruments';
 import { marginRequired, pipValuePerLot, profitUsd, type MidLookup, type Quote } from './rates';
+import { isNum } from './record';
 import { riskUsdFor } from './risk';
 import { tradingDayKey } from './time';
 
@@ -206,10 +207,6 @@ export function freshState(settings: AccountSettings = DEFAULT_SETTINGS, guard: 
     guard: { ...guard },
     day: { key: -1, startEquity: settings.startBalance, locked: false, lockReason: '', trades: 0 },
   };
-}
-
-function isNum(v: unknown): v is number {
-  return typeof v === 'number' && Number.isFinite(v);
 }
 
 /** A price the engine may act on: real numbers above zero, and the ask not below the bid. */
