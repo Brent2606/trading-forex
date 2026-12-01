@@ -105,8 +105,11 @@ export interface BotStatus {
       backtestR?: number | null;
       /** ... and, above, what the paper trades show: `avgR` over `liveTrades`. */
     }[];
-    /** `check`: the last check against history (missing when there was none on known data). */
-    lessons: { lesson: string; status: string; detail: string; check?: { at: number; result: string; current: boolean } }[];
+    /**
+     * `check`: the last check against history (missing when there was none on known data).
+     * `precautionUntil`: it blocks trades only as a precaution, until this time at most (null: it does not).
+     */
+    lessons: { lesson: string; status: string; detail: string; check?: { at: number; result: string; current: boolean }; precautionUntil?: number | null }[];
     counters: Record<string, number>;
     /** Benched on their own results: they don't come back. */
     benched?: number;

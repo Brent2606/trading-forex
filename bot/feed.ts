@@ -51,7 +51,7 @@ export function choosePrices(env: Settings, storedTokens: boolean): PriceChoice 
 /** Why there are no prices without a broker and without the simulator. */
 export const NO_BROKER = 'The bot is paused: no broker is set up. Set one up, or allow made-up prices with NEONFX_SIMULATOR=on';
 
-/** Why there are no prices while the owner has to choose a saved account (see StateFile). */
+/** Why there are no prices while the owner has to choose a saved account, with everything that goes with it (see StateFile). */
 export const ON_HOLD = 'The bot is paused: it is not clear which saved account is the right one, so it waits for its owner';
 
 /**
@@ -60,19 +60,23 @@ export const ON_HOLD = 'The bot is paused: it is not clear which saved account i
  * Until something is, the bot is paused: no prices, no trades, and open positions wait. With a
  * broker that lasts until it is connected. Without one it lasts until the bot is started with
  * other settings (see choosePrices). It never falls back on the simulator by itself. On hold it
- * has no prices at all, because they would open and close trades in the wrong account.
+ * has no prices at all, also when there were prices before, because they would open and close
+ * trades in an account that may be the wrong one.
  */
 export class PriceFeed implements BotMarket {
-  private source: BotMarket | null = null;
+  private connected: BotMarket | null = null;
   /** The broker that the bot waits for while there is no source ('' when none is set up). */
   waitingFor = '';
   /** The owner has to choose an account first: until the bot is started again, no source is used. */
   hold = false;
 
   use(source: BotMarket): void {
-    if (this.hold) return;
-    this.source = source;
+    this.connected = source;
     this.waitingFor = '';
+  }
+
+  private get source(): BotMarket | null {
+    return this.hold ? null : this.connected;
   }
 
   get ready(): boolean {

@@ -1,13 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, TradingEngine, type ClosedTrade } from '../src/core/account';
-import { Autopilot, clearlyBetter, emptyLive, freshAutopilotState, parseAutopilotState, scoreToBeat, type AutopilotConfig, type AutopilotDeps, type AutopilotState, type Deployment, type Lesson } from '../src/core/autopilot';
+import { Autopilot, clearlyBetter, emptyLive, freshAutopilotState, parseAutopilotState, type AutopilotConfig, type AutopilotDeps, type AutopilotState, type Deployment, type Lesson } from '../src/core/autopilot';
 import type { Candle } from '../src/core/candles';
 import { settingsIdentity } from '../src/core/dataId';
-import { ALL_SESSIONS, genomeId, normalize, randomGenome, type Genome } from '../src/core/genome';
-import { DEFAULT_LAB, gateMisses, gates, Lab, scoreGenome, scoreSettings, segmentStats, usableBoard, validateLessonOnHistory, type Dataset, type Evaluation, type LessonCheck } from '../src/core/lab';
+import { ALL_SESSIONS, genomeId, normalize, type Genome } from '../src/core/genome';
+import { cautiousSqn, DEFAULT_LAB, gateMisses, gates, Lab, scoreGenome, scoreSettings, segmentStats, usableBoard, validateLessonOnHistory, type Dataset, type Evaluation, type LessonCheck } from '../src/core/lab';
 import { createLabHost, type LabOut } from '../src/core/labHost';
 import { Rng } from '../src/core/rng';
-import { STANDARD_SCORE, type ScoreSettings } from '../src/core/scoreSettings';
 import { FakeMarket } from './helpers';
 
 /**
@@ -29,11 +28,11 @@ const rsi = rule('rsi-revert', { period: 14, lower: 30, upper: 70 });
 
 function scoreOf(g: Genome, score: number, over: Partial<Evaluation> = {}): Evaluation {
   const s = segmentStats(Array.from({ length: 40 }, (_, i) => (i % 3 ? 1 : -1)));
-  return { id: genomeId(g), genome: g, desc: 'x', train: s, val: s, hold: s, fitness: 2, score, estimate: score, breadth: 1, breadthN: 4, validated: true, robust: true, at: 0, dataVersion: 1, dataId: A, ...over };
+  return { id: genomeId(g), genome: g, desc: 'x', train: s, val: s, hold: s, fitness: 2, score, breadth: 1, breadthN: 4, validated: true, robust: true, at: 0, dataVersion: 1, dataId: A, ...over };
 }
-/** A strategy with too few validation trades for a score, and what it would score over those. */
-const without = (g: Genome, estimate: number, trades = 37, over: Partial<Evaluation> = {}) =>
-  scoreOf(g, -Infinity, { estimate, val: { ...segmentStats([1, -1]), n: trades }, validated: false, robust: false, ...over });
+/** A strategy with too few validation trades for a score. */
+const without = (g: Genome, trades = 37, over: Partial<Evaluation> = {}) =>
+  scoreOf(g, -Infinity, { val: { ...segmentStats([1, -1]), n: trades }, validated: false, robust: false, ...over });
 
 function setup(config: Partial<AutopilotConfig> = {}, deps: Partial<AutopilotDeps> = {}, state?: AutopilotState) {
   const m = new FakeMarket();
@@ -79,40 +78,21 @@ function prices(seed: number, bars = 2400): Dataset[] {
 
 // ------------------------------------------------------------------ swaps
 
-describe('the estimate of a rule with too few validation trades for a score', () => {
-  const data = prices(77);
-  const base = scoreSettings(DEFAULT_LAB);
-  const rng = new Rng(4);
-  const rules = Array.from({ length: 60 }, () => randomGenome(rng));
-
-  it('is the score itself when there is one, and goes on without a jump when trades fall short', () => {
-    let short = 0;
-    for (const g of rules) {
-      const e = scoreGenome(g, data, base);
-      if (Number.isFinite(e.score)) expect(e.estimate).toBe(e.score);
-      if (!Number.isFinite(e.score) || e.val.n <= STANDARD_SCORE.plainMinValTrades) continue;
-      // Ask for one trade more than there are: the score is gone, the measure is the same.
-      const gone = scoreGenome(g, data, { ...base, minValTrades: e.val.n + 1 });
-      expect(gone.score).toBe(-Infinity);
-      expect(gone.estimate).toBe(e.score);
-      short++;
-    }
-    expect(short).toBeGreaterThan(5);
-  });
-
-  it('is not there when there are too few trades to say anything', () => {
-    const g = rules.find((r) => Number.isFinite(scoreGenome(r, data, base).score))!;
-    const e = scoreGenome(g, data, base);
-    const at = (over: Partial<ScoreSettings>) => scoreGenome(g, data, { ...base, minValTrades: 10_000, ...over }).estimate;
-    expect([at({ plainMinValTrades: e.val.n }), at({ plainMinValTrades: e.val.n + 1 })]).toEqual([e.score, -Infinity]);
-    expect([at({ minTrainTrades: e.train.n }), at({ minTrainTrades: e.train.n + 1 })]).toEqual([e.score, -Infinity]);
+describe('a rule with too few validation trades for a score', () => {
+  it('can\'t be compared on the same measure over those few trades: fewer trades alone make that lower', () => {
+    // The same results per trade for both, so neither is better than the other.
+    const results = (n: number) => Array.from({ length: n }, (_, i) => (i % 2 ? -0.6 : 1.4));
+    const candidate = cautiousSqn(results(96));
+    expect(new Set([12, 24, 36, 96].map((n) => segmentStats(results(n)).meanR.toFixed(6)))).toEqual(new Set(['0.400000']));
+    // So with that comparison, the candidate would have taken the place of its equal each time.
+    for (const trades of [12, 24, 36]) expect([trades, clearlyBetter(candidate, cautiousSqn(results(trades)))]).toEqual([trades, true]);
   });
 
   it('ranks and picks nothing: such a rule does not reach the leaderboard', () => {
     const lab = new Lab(3, { ...DEFAULT_LAB, popSize: 12, hofSize: 8, score: { minValTrades: 100_000 } });
-    lab.setData(data, 'real', 'A', 'A');
+    lab.setData(prices(77), 'real', 'A', 'A');
     const seen = Array.from({ length: 60 }, () => lab.step()!);
-    expect(seen.some((e) => e.estimate! > 1)).toBe(true);
+    expect(seen.some((e) => e.val.n >= 40 && e.val.meanR > 0)).toBe(true);
     expect(seen.every((e) => e.score === -Infinity)).toBe(true);
     expect(usableBoard(lab.hof(), lab.stats)).toEqual([]);
   });
@@ -124,56 +104,62 @@ describe('a strategy that has no score now', () => {
     ap.sync([scoreOf(donchian, 2.3)]);
     for (let k = 0; k < 5; k++) {
       m.t += 11 * 60_000;
-      ap.sync([scoreOf(ema, 0.74, { dataId: B })], Infinity, [without(donchian, 2.21, 37, { dataId: B })]);
+      ap.sync([scoreOf(ema, 0.74, { dataId: B })], Infinity, [without(donchian, 37, { dataId: B })]);
       expect(trading(ap)).toEqual(ids(donchian));
     }
     expect(ap.state.retired).toEqual([]);
     expect(ap.state.lastSwap).toBe(0);
     expect(logs.filter((l) => l.includes('makes room'))).toEqual([]);
-    expect(ap.swapLook).toMatchObject({ swapped: false, reason: expect.stringContaining('The best candidate scores 0.74; it takes 2.86') });
+    expect(ap.swapLook).toMatchObject({ swapped: false, reason: '1 strategies on probation have too few trades in history for a fair comparison' });
   });
 
-  it('is compared on its estimate with the normal margin, on the same data, and the note says so', () => {
-    const at = (candidate: number, estimate: number) => {
-      const { ap, m } = setup();
-      ap.sync([scoreOf(donchian, 9)]);
-      m.t += 11 * 60_000;
-      ap.sync([scoreOf(ema, candidate, { dataId: B })], Infinity, [without(donchian, estimate, 37, { dataId: B })]);
-      return ap;
-    };
-    for (const estimate of [2, 0, -1, -0.3]) {
-      const bar = scoreToBeat(estimate);
-      expect(trading(at(bar - 0.01, estimate))).toEqual(ids(donchian));
-      expect(trading(at(bar + 0.01, estimate))).toEqual(ids(ema));
-    }
-    expect(at(3, 2).state.retired[0].note).toBe('Replaced by a stronger candidate (score 3.00 vs 2.00, estimated from 37 validation trades)');
-    // An estimate on other data is no comparison.
-    const { ap, m } = setup();
-    ap.sync([scoreOf(donchian, 9)]);
-    m.t += 11 * 60_000;
-    ap.sync([scoreOf(ema, 50, { dataId: B })], Infinity, [without(donchian, 0.1)]);
-    expect(trading(ap)).toEqual(ids(donchian));
-  });
-
-  it('is never replaced when there is not even an estimate, and the reason is given', () => {
-    const { ap, m, logs } = setup();
-    ap.sync([scoreOf(donchian, 2.3)]);
-    for (const none of [-Infinity, NaN, undefined]) {
-      for (const candidate of [0.1, 50, 1e6]) {
-        m.t += 11 * 60_000;
-        ap.sync([scoreOf(ema, candidate, { dataId: B })], Infinity, [without(donchian, none as number, 3, { dataId: B })]);
-        expect(trading(ap)).toEqual(ids(donchian));
+  it('is never replaced, whatever a candidate scores and however many trades it has, and the reason is given', () => {
+    for (const trades of [0, 3, 12, 24, 36, 39]) {
+      for (const none of [-Infinity, NaN, null as unknown as number]) {
+        const { ap, m, logs } = setup();
+        ap.sync([scoreOf(donchian, 2.3)]);
+        for (const candidate of [0.1, 3.17, 50, 1e6]) {
+          m.t += 11 * 60_000;
+          ap.sync([scoreOf(ema, candidate, { dataId: B })], Infinity, [without(donchian, trades, { score: none, dataId: B })]);
+          expect([trades, candidate, trading(ap)]).toEqual([trades, candidate, ids(donchian)]);
+        }
+        // Also when the lab has not looked at it on these prices yet, or only on other ones.
+        for (const scored of [[], [scoreOf(donchian, 0.1)]]) {
+          m.t += 11 * 60_000;
+          ap.sync([scoreOf(ema, 1e6, { dataId: B })], Infinity, scored);
+          expect([trading(ap), ap.state.retired, ap.state.lastSwap]).toEqual([ids(donchian), [], 0]);
+          expect(ap.swapLook?.reason).toBe('1 strategies on probation have no score on the prices in use yet');
+        }
+        expect(logs.filter((l) => l.includes('too few trades in history for a fair comparison'))).toHaveLength(1);
       }
     }
-    expect(ap.swapLook?.reason).toBe('1 strategies on probation have too few trades in history for a fair comparison');
-    expect(logs.filter((l) => l.includes('too few trades in history for a fair comparison'))).toHaveLength(1);
+  });
+
+  it('is never replaced on the score it was chosen with: not after a restart, and not on other prices', () => {
+    const first = setup();
+    first.ap.sync([scoreOf(donchian, 0.1)]);
+    const again = setup({}, {}, saved(first.ap));
+    const other = setup();
+    other.ap.sync([scoreOf(donchian, 0.1)]);
+    for (const [{ ap, m }, dataId] of [
+      [again, A],
+      [other, B],
+    ] as const) {
+      m.t += 11 * 60_000;
+      ap.sync([scoreOf(ema, 50, { dataId })]);
+      expect(trading(ap)).toEqual(ids(donchian));
+    }
+    // In the same run and on the same prices that is its score of now.
+    first.m.t += 11 * 60_000;
+    first.ap.sync([scoreOf(ema, 50)]);
+    expect(trading(first.ap)).toEqual(ids(ema));
   });
 
   it('does not keep the others from being compared, and is not taken for the weakest', () => {
     const { ap, m } = setup({ maxDeployments: 3 });
     ap.sync([scoreOf(donchian, 3), scoreOf(ema, 2), scoreOf(macd, 1)]);
     m.t += 11 * 60_000;
-    ap.sync([scoreOf(rsi, 9)], Infinity, [without(donchian, -Infinity, 2), without(ema, 4), scoreOf(macd, 5)]);
+    ap.sync([scoreOf(rsi, 9)], Infinity, [without(donchian, 2), scoreOf(ema, 4), scoreOf(macd, 5)]);
     expect(trading(ap)).toEqual(ids(donchian, macd, rsi)); // ema: the lowest that can be compared
   });
 
@@ -181,22 +167,22 @@ describe('a strategy that has no score now', () => {
     const { ap, m } = setup();
     ap.sync([scoreOf(donchian, 9)]);
     m.t += 11 * 60_000;
-    ap.sync([scoreOf(ema, 3)], Infinity, [without(donchian, 2.9)]);
+    ap.sync([scoreOf(ema, 3)], Infinity, [without(donchian)]);
     expect(trading(ap)).toEqual(ids(donchian));
     m.t += 11 * 60_000;
     ap.sync([scoreOf(ema, 3)], Infinity, [scoreOf(donchian, 2)]);
     expect(trading(ap)).toEqual(ids(ema));
   });
 
-  it('keeps an open paper position, whatever its estimate', () => {
+  it('keeps an open paper position, with and without a score', () => {
     const { ap, m, engine } = setup();
     ap.sync([scoreOf(donchian, 2)]);
     expect(engine.submit({ symbol: 'EURUSD', side: 'buy', units: 1000, type: 'market', slPips: 30, tpPips: 60 }).ok).toBe(true);
     ap.state.owned[String(engine.state.positions[0].id)] = { dep: genomeId(donchian), ctx: { session: 1, vol: 1, withTrend: true, wideSpread: false } };
     const before = JSON.stringify(engine.state.positions);
-    for (const e of [-Infinity, -9, 0]) {
+    for (const now of [without(donchian), scoreOf(donchian, -9), scoreOf(donchian, 0)]) {
       m.t += 11 * 60_000;
-      ap.sync([scoreOf(ema, 50)], Infinity, [without(donchian, e)]);
+      ap.sync([scoreOf(ema, 50)], Infinity, [now]);
       expect(trading(ap)).toEqual(ids(donchian));
     }
     expect(JSON.stringify(engine.state.positions)).toBe(before);
@@ -231,11 +217,10 @@ describe('a strategy that has no score now', () => {
         const own = scoreGenome(d.genome, lab.data(), lab.scoreSettings());
         const board = usableBoard(lab.hof(), lab.stats);
         const best = ap.eligible(board)[0];
-        const by = Number.isFinite(own.score) ? own.score : own.estimate!;
         m.t += 11 * 60_000;
         ap.sync(board, Infinity, usableBoard(lab.watched(), lab.stats));
         const swapped = trading(ap)[0] !== d.id;
-        expect(swapped).toBe(!!best && clearlyBetter(best.score, by));
+        expect(swapped).toBe(!!best && Number.isFinite(own.score) && clearlyBetter(best.score, own.score));
         days++;
         if (!Number.isFinite(own.score)) withoutScore++;
         if (swapped) swaps++;
@@ -306,7 +291,7 @@ describe('what the dashboard can say about swaps and candidates', () => {
     ap.sync([scoreOf(ema, 5)], Infinity, [scoreOf(donchian, 1)]);
     expect(ap.whyNot(scoreOf(macd, 9))).toBe('All places are taken. At most one strategy is replaced every ten minutes');
     m.t += 11 * 60_000;
-    ap.sync([scoreOf(macd, 9)], Infinity, [without(ema, -Infinity, 2)]);
+    ap.sync([scoreOf(macd, 9)], Infinity, [without(ema, 2)]);
     expect(ap.whyNot(scoreOf(macd, 9))).toBe('All places are taken. 1 strategies on probation have too few trades in history for a fair comparison');
   });
 
@@ -361,7 +346,7 @@ describe('lessons and what history says about them now', () => {
     expect(again.asked).toEqual([]);
   });
 
-  it('stay in force during the check, and go only when history clearly disagrees', async () => {
+  it('stay in force during the check, and go when history disagrees', async () => {
     let answer: (r: LessonCheck & { on?: string }) => void = () => {};
     const s = withLesson(lesson(), () => new Promise((r) => (answer = r)));
     const busy = s.ap.recheckLessons(A);
@@ -374,12 +359,17 @@ describe('lessons and what history says about them now', () => {
     expect(s.logs.at(-1)).toContain('AUTOPILOT drops a lesson: normal volatility');
   });
 
-  it('stay in force when history can not tell', async () => {
+  it('also go when history can no longer confirm them, just as a new one is not learned then', async () => {
     const s = withLesson(lesson(), () => ({ ok: false, detail: 'History has only 3 such trades', on: A }));
     await s.ap.recheckLessons(A);
-    expect(s.l()).toMatchObject({ status: 'active', check: { on: A, result: 'unclear' } });
+    expect(s.l()).toMatchObject({ status: 'rejected', check: { on: A, result: 'unclear' }, detail: 'Live: x. Checked again: History has only 3 such trades' });
+    expect(s.logs.at(-1)).toBe('AUTOPILOT drops a lesson: normal volatility. History has only 3 such trades');
     await s.ap.recheckLessons(A);
     expect(s.asked).toHaveLength(1);
+    // One that an earlier version kept after such an answer is asked about again.
+    const kept = withLesson(lesson({ check: { on: A, at: 1, result: 'unclear', detail: '' } }), () => ({ ok: true, detail: 'agrees', on: A }));
+    await kept.ap.recheckLessons(A);
+    expect([kept.asked.length, kept.l().check!.result, kept.l().status]).toEqual([1, 'confirmed', 'active']);
   });
 
   it.each([
@@ -626,7 +616,7 @@ describe('what history promised, what it says now, and what the paper account sh
     trades(s.ap, s.d, 1, 0.1);
     expect(s.d.basis).toMatchObject({ settings: S2, valMeanR: null });
     // Nor one that rests on too few trades.
-    s.ap.sync([], Infinity, [without(donchian, -Infinity, 2)]);
+    s.ap.sync([], Infinity, [without(donchian, 39)]);
     trades(s.ap, s.d, 1, 0.1);
     expect(s.d.basis!.valMeanR).toBeNull();
   });

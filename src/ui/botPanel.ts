@@ -1,3 +1,4 @@
+import { PRECAUTION } from '../core/autopilot';
 import type { BotControl, BotStatus } from '../core/botTypes';
 import { EXTRA_CHECK, evidenceText } from '../core/evidence';
 import { clock, dateTime, escapeHtml, lots as fmtLots, money, moneySigned, pct } from '../core/format';
@@ -266,7 +267,7 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
       '</tbody>';
     $('bot-lessons').innerHTML =
       s.autopilot.lessons
-        .map((l) => `<li><span class="badge ${escapeHtml(l.status)}">${escapeHtml(l.status)}</span> ${escapeHtml(l.lesson)}<span class="dim">${escapeHtml(l.detail)}</span>${l.status === 'active' && l.check && !l.check.current ? '<span class="dim">Will be checked again on the prices and costs of now</span>' : ''}</li>`)
+        .map((l) => `<li><span class="badge ${escapeHtml(l.status)}">${escapeHtml(l.status)}</span> ${escapeHtml(l.lesson)}<span class="dim">${escapeHtml(l.detail)}</span>${l.precautionUntil ? `<span class="dim">${PRECAUTION}</span>` : ''}</li>`)
         .join('') || '<li class="dim">No lessons yet</li>';
     $('bot-board').innerHTML =
       `<thead><tr><th>Strategy</th><th class="r">Train</th><th class="r">Valid</th><th class="r" title="${EXTRA_CHECK}">Extra check</th><th class="r" title="How far the extra check lies above zero, in standard errors">t</th><th class="r">Pairs +</th><th></th></tr></thead><tbody>` +

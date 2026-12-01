@@ -387,7 +387,7 @@ describe('when the state file is gone', () => {
     };
     const begun = clock;
     begin();
-    const originals = keeps === 'all' ? names().map((n) => text(join(dir, n))) : keeps === 'broken' ? ['broken'] : [];
+    const there = () => names().map((n) => text(join(dir, n)));
     disk.steps = 0;
     run();
     const total = disk.steps;
@@ -396,6 +396,8 @@ describe('when the state file is gone', () => {
       for (const n of names()) rmSync(join(dir, n));
       clock = begun;
       begin();
+      // Each run of the bot has a name of its own, so these are not the same every time.
+      const originals = keeps === 'all' ? there() : keeps === 'broken' ? ['broken'] : [];
       Object.assign(disk, { steps: 0, cutAt: cut });
       try {
         run();
@@ -409,8 +411,7 @@ describe('when the state file is gone', () => {
         const got = open().load();
         expect([cut, again, got.from === 'new' || got.from === 'unclear', ways.includes(JSON.stringify(got.data.account))]).toEqual([cut, again, false, true]);
       }
-      const there = names().map((n) => text(join(dir, n)));
-      for (const o of originals) expect([cut, there.includes(o)]).toEqual([cut, true]);
+      for (const o of originals) expect([cut, there().includes(o)]).toEqual([cut, true]);
     }
   });
 });
@@ -486,10 +487,14 @@ describe('when the state file and its copy are both valid', () => {
     ['only the file has a time', T1, undefined],
     ['the time of the copy is not a time', T1, NaN],
   ];
-  /** Which one is used: only when it holds everything of the other one and no time speaks against it. */
+  /**
+   * These states are from before saves were numbered, and hold nothing but the account. Which one
+   * is used: only when its account holds everything of the other one, and no time speaks against
+   * it. A time alone is no proof: two accounts with the same trades and another stop are unclear.
+   */
   const used: Record<string, string> = {
     'the same': 'file copy file file file file',
-    'the same trades, and a stop that was moved': 'file copy unclear unclear unclear unclear',
+    'the same trades, and a stop that was moved': 'unclear unclear unclear unclear unclear unclear',
     'more in the file': 'file unclear file file file file',
     'more in the copy': 'unclear copy copy copy copy copy',
     'each went its own way': 'unclear unclear unclear unclear unclear unclear',
@@ -682,7 +687,7 @@ describe('when the state file and its copy are both valid', () => {
       const again = open();
       expect(again.load()).toMatchObject({ from: 'file', problem: '', data: { account: a } });
       clock -= 86_400_000;
-      // Also when nothing got a number: only the time can tell.
+      // Also when nothing in the account got a number: only the numbers of the saves can tell.
       a = { ...a, positions: a.positions.map((p) => ({ ...p, sl: 1.091 + run / 1000 })) };
       expect(again.save({ account: a })).toBe(true);
     }
@@ -703,6 +708,7 @@ describe('a disk that does not hold what was written to it', () => {
     expect(s.save({ account: account(2) })).toBe(false);
     expect([s.error, s.savedAt]).toEqual(['the file does not hold what was written to it', clock - 60_000]);
     expect(readFileSync(s.copy, 'utf8')).toBe(copy);
+    expect(kept('original').map((n) => readFileSync(join(dir, n), 'utf8'))).toEqual([JSON.stringify({ account: account(666) })]);
     disk.renamed = null;
     expect([s.save({ account: account(3) }), s.error]).toEqual([true, '']);
     expect(balance(JSON.parse(readFileSync(s.copy, 'utf8')) as State)).toBe(3);

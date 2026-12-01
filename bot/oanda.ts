@@ -323,6 +323,8 @@ export class OandaMirror {
   currency = '';
   openTrades = 0;
   error = '';
+  /** Nothing is sent any more: it is not known whether the paper account is the right one. */
+  paused = false;
 
   constructor(
     private readonly client: OandaClient,
@@ -363,6 +365,7 @@ export class OandaMirror {
 
   async onOpen(p: Position): Promise<void> {
     if (this.navUsd === null) await this.refreshAccount();
+    if (this.paused) return this.log(`OANDA order for #${p.id} ${p.symbol} is not sent: the bot waits for its owner`, true);
     const units = this.brokerUnits(p) * (p.side === 'buy' ? 1 : -1);
     try {
       const r = await this.client.marketOrder(this.account, toOanda(p.symbol), units, this.price(p.symbol, p.sl), this.price(p.symbol, p.tp));
@@ -386,6 +389,7 @@ export class OandaMirror {
     const stillOpen = this.engine.state.positions.find((p) => p.id === t.positionId);
     // Stops and targets live on OANDA too; give them a moment before closing ourselves.
     if (!stillOpen && (t.reason === 'sl' || t.reason === 'tp' || t.reason === 'trail')) await new Promise((r) => setTimeout(r, this.closeDelayMs));
+    if (this.paused) return this.log(`OANDA trade ${id} is not closed: the bot waits for its owner`, true);
     try {
       if (stillOpen) {
         const units = Math.max(1, Math.round(this.brokerUnits({ ...stillOpen, units: t.units })));
@@ -411,6 +415,7 @@ export class OandaMirror {
   /** Sends changed stops / targets (trailing stops, break-even, edits) to OANDA. */
   async syncStops(): Promise<void> {
     for (const p of this.engine.state.positions) {
+      if (this.paused) return;
       const key = String(p.id);
       const id = this.state.trades[key];
       const sent = this.state.sent[key];

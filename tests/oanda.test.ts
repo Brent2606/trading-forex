@@ -2,7 +2,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { freshMirrorState, fromOanda, OandaClient, OandaError, OandaMarket, OandaMirror, resolveBaseUrl, toOanda } from '../bot/oanda';
-import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, TradingEngine, type Position } from '../src/core/account';
+import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, TradingEngine, type ClosedTrade, type Position } from '../src/core/account';
 import { INSTRUMENTS } from '../src/core/instruments';
 import { FakeMarket } from './helpers';
 
@@ -202,6 +202,30 @@ describe('OANDA order mirror', () => {
     engine.onTick();
     await mirror.onClose(closes[0]);
     expect(logs.some((l) => /already closed/.test(l.m))).toBe(true);
+  });
+
+  it('sends nothing any more while the bot waits for its owner, also what had already begun', async () => {
+    const { engine, mirror, logs } = setup();
+    const open = (side: 'buy' | 'sell') => (engine.submit({ symbol: 'EURUSD', side, units: 1000, type: 'market', slPips: 20 }) as { value: Position }).value;
+    const [one, two] = [open('buy'), open('sell')];
+    await mirror.onOpen(one);
+    expect(engine.modify(one.id, { sl: one.sl! - 0.0005 }).ok).toBe(true);
+    const links = JSON.stringify(mirror.state);
+    const sent = () => calls.filter((c) => c.method !== 'GET').map((c) => c.method);
+    calls.length = 0;
+    // A close waits a moment for the stop at the broker, and an order may first ask for the account.
+    engine.state.positions = [two];
+    mirror.navUsd = null;
+    const begun = [mirror.onClose({ positionId: one.id, reason: 'sl' } as ClosedTrade), mirror.onOpen(two)];
+    mirror.paused = true;
+    await Promise.all(begun);
+    engine.state.positions = [one, two];
+    await mirror.syncStops();
+    expect([sent(), JSON.stringify(mirror.state)]).toEqual([[], links]);
+    expect(logs.filter((l) => l.important).map((l) => l.m).sort()).toEqual([`OANDA order for #${two.id} EURUSD is not sent: the bot waits for its owner`, expect.stringMatching(/^OANDA trade \S+ is not closed: the bot waits for its owner$/)]);
+    mirror.paused = false;
+    await mirror.syncStops();
+    expect(sent()).toEqual(['PUT']);
   });
 
   it('reports a rejected order as important', async () => {

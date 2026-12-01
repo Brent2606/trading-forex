@@ -520,7 +520,7 @@ const NL: Record<string, string> = {
   'Closed trades on the paper account': 'Gesloten trades op de papieren rekening',
   'Average per closed trade on the paper account': 'Gemiddelde per gesloten trade op de papieren rekening',
   'This bot does not report its checks': 'Deze bot meldt zijn controles niet',
-  'Will be checked again on the prices and costs of now': 'Wordt opnieuw gecontroleerd met de koersen en kosten van nu',
+  'Waits for a check on the prices and costs of now. Until then, and for at most a day, it only blocks trades as a precaution': 'Wacht op een controle met de koersen en kosten van nu. Tot dan, en hooguit een dag, houdt hij trades alleen uit voorzorg tegen',
   'Last 20% of the data. It helps to choose (the robust rules come first), so it is no independent evidence': 'Laatste 20% van de data. Dit helpt bij het kiezen (robuuste regels gaan voor), dus het is geen onafhankelijk bewijs',
   'How far the extra check lies above zero, in standard errors': 'Hoe ver de extra controle boven nul ligt, in standaardfouten',
   '! SAVED ACCOUNT NOT USABLE · KEPT ASIDE · NEW ACCOUNT STARTED': '! BEWAARDE REKENING ONBRUIKBAAR · APART BEWAARD · NIEUWE REKENING GESTART',
@@ -606,6 +606,8 @@ function desc(s: string): string {
 const looksLikeDesc = (s: string) => / · SL [\d.]+×ATR/.test(s);
 
 type Rule = [RegExp, (...g: string[]) => string];
+/** The parts of a saved state that have another name in Dutch. */
+const STATE_PARTS_NL: Record<string, string> = { account: 'rekening', market: 'koersen', equity: 'vermogensverloop', report: 'dagrapport', mirror: 'koppelingen met oefentrades' };
 
 const RULES: Rule[] = [
   [/^AUTO ON · (\d+)$/, (n) => `AUTO AAN · ${n}`],
@@ -724,6 +726,7 @@ const RULES: Rule[] = [
   [/^live average (.+) over (\d+) trades is significantly negative$/, (a, n) => `live gemiddelde ${a} over ${n} trades is significant negatief`],
   [/^(\d+) losses in a row$/, (n) => `${n} verliezen op rij`],
   [/^drawdown of (.+)$/, (d) => `drawdown van ${d}`],
+  // Also of swaps that are kept in the saved state: these are no longer made.
   [/^Replaced by a stronger candidate \(score (.+) vs (.+), estimated from (\d+) validation trades\)$/, (a, b, n) => `Vervangen door een sterkere kandidaat (score ${a} tegen ${b}, geschat uit ${n} validatietrades)`],
   [/^Replaced by a stronger candidate \(score (.+) vs (.+)\)$/, (a, b) => `Vervangen door een sterkere kandidaat (score ${a} tegen ${b})`],
   [/^Replaced by a stronger candidate \(score (.+); this one no longer gets a score on the same prices\)$/, (a) => `Vervangen door een sterkere kandidaat (score ${a}; deze krijgt op dezelfde koersen geen score meer)`],
@@ -791,16 +794,24 @@ const RULES: Rule[] = [
   [/^No new prices from (.+): trading waits until they return$/, (b) => `Geen nieuwe koersen van ${b}: handelen wacht tot ze terug zijn`],
   [/^(.+) unavailable: (.+)\. The bot is paused: no prices and no trades, and open positions wait\. It tries again in (\d+) min$/, (b, e, n) => `${b} niet bereikbaar: ${e}. De bot staat op pauze: geen koersen en geen trades, en open posities wachten. Over ${n} min probeert hij het opnieuw`],
   [/^Connected after (\d+) attempts: (.+)\. The bot goes on\.$/, (n, l) => `Verbonden na ${n} pogingen: ${l}. De bot gaat verder.`],
-  [/^It is not clear which saved account is the right one, so nothing is traded or saved\. (.+?)(?:\. Kept as ([^ ]+(?:, [^ ]+)*))?\. Stop the bot, move each file that should not be used to another folder, and start it again$/, (files, kept) =>
-    `Het is niet duidelijk welke bewaarde rekening de juiste is, dus er wordt niet gehandeld en niets opgeslagen. ${files.split('; ').map(tr).join('; ')}${kept ? `. Bewaard als ${kept}` : ''}. Stop de bot, verplaats elk bestand dat niet gebruikt moet worden naar een andere map en start hem opnieuw`],
-  [/^(\S+\.(?:json|tmp)): saved (\S+)(?:, balance (.+), (\d+) closed trades, (\d+) open positions, (\d+) waiting orders, next number (\d+))?$/, (f, at, b, t, p, o, n) =>
-    `${f}: opgeslagen ${at}${b ? `, saldo ${b}, ${t} gesloten trades, ${p} open posities, ${o} wachtende orders, volgend nummer ${n}` : ''}`],
+  [/^(It is not clear .+ the right one|\S+ was changed by something else .+), so nothing is traded or saved\. (.+?)(?:\. Not the same in each: ([\w, ]+))?(?:\. Kept as ([^ ]+(?:, [^ ]+)*))?\. Stop the bot, move each file that should not be used to another folder, and start it again$/, (why, files, parts, kept) =>
+    `${tr(why)}, dus er wordt niet gehandeld en niets opgeslagen. ${files.split('; ').map(tr).join('; ')}${parts ? `. Niet overal gelijk: ${parts.split(', ').map((p) => STATE_PARTS_NL[p] ?? p).join(', ')}` : ''}${kept ? `. Bewaard als ${kept}` : ''}. Stop de bot, verplaats elk bestand dat niet gebruikt moet worden naar een andere map en start hem opnieuw`],
+  [/^(\S+ was changed by something else .+), so nothing is traded or saved\. What this bot had not saved yet could not be kept either: (.+)$/, (why, e) =>
+    `${tr(why)}, dus er wordt niet gehandeld en niets opgeslagen. Ook wat deze bot nog niet had opgeslagen, kon niet worden bewaard: ${e}`],
+  [/^It is not clear which saved account is the right one$/, () => 'Het is niet duidelijk welke bewaarde rekening de juiste is'],
+  [/^(\S+\.json) was changed by something else while the bot was running$/, (f) => `${f} is door iets anders gewijzigd terwijl de bot draaide`],
+  [/^(\S+\.(?:json|tmp)): saved (\S+?)(?:, (balance .+))?$/, (f, at, figures) => `${f}: opgeslagen ${at}${figures ? `, ${tr(figures)}` : ''}`],
+  [/^balance (\S+), (\d+) closed trades, (\d+) open positions, (\d+) waiting orders, next number (\d+)(?:, (.+))?$/, (b, t, p, o, n, more) =>
+    `saldo ${b}, ${t} gesloten trades, ${p} open posities, ${o} wachtende orders, volgend nummer ${n}${more ? `, ${tr(more)}` : ''}`],
+  [/^(\d+) strategies, (\d+) earlier ones, (\d+) lessons, (\d+) benched for good(?:, (\d+) rules on the leaderboard, (\d+) tested)?$/, (d, r, l, b, rules, tested) =>
+    `${d} strategieën, ${r} eerdere, ${l} lessen, ${b} voorgoed op de bank${rules ? `, ${rules} regels op de ranglijst, ${tested} getest` : ''}`],
   [/^(\S+\.(?:json|tmp)) can't be read \((.+)\)$/, (f, why) => `${f} is niet te lezen (${why})`],
   [/^(The saved state .+)\. (\S+\.(?:json|tmp)) is not used; it is kept as (.+)$/, (w, f, k) => `${tr(w)}. ${f} is niet gebruikt en blijft bewaard als ${k}`],
   [/^(The saved state .+)\. Restored from (.+) of (\S+), kept as (.+): what happened after that is not in it$/, (w, f, at, k) => `${tr(w)}. Hersteld uit ${f} van ${at}, bewaard als ${k}: wat daarna is gebeurd, staat er niet in`],
   [/^(The saved state .+)\. There is no good copy, so this is a new start\. Kept here: (.+)$/, (w, f) => `${tr(w)}. Er is geen goede kopie, dus de bot begint opnieuw. Hier bewaard: ${f}`],
   [/^(?:(.+)\. )?(\S+\.(?:json|tmp)) can't be used \((.+)\); it is kept as (.+)$/, (w, f, why, k) => `${w ? `${tr(w)}. ` : ''}${f} is onbruikbaar (${tr(why)}) en blijft bewaard als ${k}`],
-  [/^(\S+\.(?:json|tmp)) can't be used \((.+)\)$/, (f, why) => `${f} is onbruikbaar (${tr(why)})`],
+  [/^(\S+\.(?:json|tmp)) can't be used \((.+?)\)(?:, but the account in it is valid: (.+))?$/, (f, why, account) =>
+    `${f} is onbruikbaar (${tr(why)})${account ? `, maar de rekening erin klopt wel: ${tr(account)}` : ''}`],
   [/^The saved state of (\S+) is older than (\S+) of (\S+); it is kept as (.+)$/, (a, f, b, k) => `De bewaarde status van ${a} is ouder dan ${f} van ${b} en blijft bewaard als ${k}`],
   [/^The saved state is missing$/, () => 'De bewaarde status ontbreekt'],
   [/^The saved state can't be used \((.+)\); it is kept as (.+)$/, (w, f) => `De bewaarde status is onbruikbaar (${tr(w)}) en blijft bewaard als ${f}`],
@@ -808,6 +819,12 @@ const RULES: Rule[] = [
   [/^it is not a saved state$/, () => 'het is geen bewaarde status'],
   [/^the account in it is missing or not valid$/, () => 'de rekening erin ontbreekt of klopt niet'],
   [/^the strategies in it are not valid$/, () => 'de strategieën erin kloppen niet'],
+  [/^the leaderboard in it is not valid$/, () => 'de ranglijst erin klopt niet'],
+  [/^the equity history in it is not valid$/, () => 'het vermogensverloop erin klopt niet'],
+  [/^the daily report in it is not valid$/, () => 'het dagrapport erin klopt niet'],
+  [/^the links to the practice trades in it are not valid$/, () => 'de koppelingen met de oefentrades erin kloppen niet'],
+  [/^it was not saved by this version of the bot$/, () => 'het is niet door deze versie van de bot opgeslagen'],
+  [/^it was changed after the bot saved it$/, () => 'het is gewijzigd nadat de bot het had opgeslagen'],
   [/^the file does not hold what was written to it$/, () => 'in het bestand staat niet wat is weggeschreven'],
   [/^not saved, because it could not be loaded again: (.+)$/, (w) => `niet opgeslagen, want dit is niet opnieuw te laden: ${tr(w)}`],
   [/^Could not save state: (.+)$/, (e) => `Status opslaan mislukt: ${tr(e)}`],
@@ -868,7 +885,10 @@ const RULES: Rule[] = [
   [/^max (\d+) autopilot positions open$/, (n) => `max ${n} autopilot-posities open`],
   [/^another strategy holds the opposite side$/, () => 'een andere strategie zit aan de andere kant'],
   [/^(\w+) exposure would exceed (\d+) positions$/, (c, n) => `${c}-blootstelling zou boven ${n} posities komen`],
-  [/^lesson "(.+)"$/, (l) => `les "${tr(l)}"`],
+  [/^lesson "(.+)"(, as a precaution until it is checked on the prices and costs of now)?$/, (l, wait) =>
+    `les "${tr(l)}"${wait ? ', uit voorzorg tot hij is gecontroleerd met de koersen en kosten van nu' : ''}`],
+  [/^For a day it could not be checked on the prices and costs of now$/, () => 'Een dag lang kon hij niet worden gecontroleerd met de koersen en kosten van nu'],
+  [/^(Avoid .+) \(waits for a new check\)$/, (l) => `${tr(l)} (wacht op een nieuwe controle)`],
   [/^Waiting for the lab: it deploys only validated strategies, after testing at least (\d+)\.$/, (n) => `Wacht op het lab: het zet alleen gevalideerde strategieën in, na minstens ${n} tests.`],
   [/^signals checked at every (.+) close · next in (.+)$/, (tf, d) => `signalen bij elke ${tf}-slot · volgende over ${dur(d)}`],
   [/^(.+) ago$/, (d) => `${dur(d)} geleden`],
@@ -890,7 +910,8 @@ const RULES: Rule[] = [
   [/^MARGIN CALL: margin level (.+)$/, (l) => `MARGIN CALL: margeniveau ${l}`],
   [/^Lab: (\d+) tested, best score (.+) \((.+)\)$/, (t, s, d) => `Lab: ${t} getest, beste score ${s} (${d})`],
   [/^NEONFX bot started · (.+)$/, (r) => `NEONFX-bot gestart · ${r.split(' · ').map(tr).join(' · ').replace('autopilot ON', 'autopilot AAN').replace('autopilot OFF', 'autopilot UIT').replace('lab ON', 'lab AAN').replace('lab OFF', 'lab UIT').replace('market open', 'markt open').replace('market closed (weekend)', 'markt dicht (weekend)')}`],
-  [/^NEONFX bot stopped \((.+)\)\. Nothing was saved: the bot was waiting for its owner\.$/, (s) => `NEONFX-bot gestopt (${s}). Er is niets opgeslagen: de bot wachtte op zijn eigenaar.`],
+  [/^NEONFX bot stopped \((.+?)\)\. Nothing was saved: the bot was waiting for its owner\.(?: (.+))?$/, (s, why) =>
+    `NEONFX-bot gestopt (${s}). Er is niets opgeslagen: de bot wachtte op zijn eigenaar.${why ? ` ${tr(why)}` : ''}`],
   [/^NEONFX bot stopped \((.+)\)\. Equity (.+)\. State NOT saved: (.+)$/, (s, e, why) => `NEONFX-bot gestopt (${s}). Equity ${e}. Toestand NIET opgeslagen: ${tr(why)}`],
   [/^NEONFX bot stopped \((.+)\)\. Equity (.+)\. State saved\.$/, (s, e) => `NEONFX-bot gestopt (${s}). Equity ${e}. Toestand opgeslagen.`],
   [/^NEONFX · (.+)$/, (m) => `NEONFX · ${tr(m)}`],
