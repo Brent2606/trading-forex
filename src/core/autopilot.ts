@@ -345,14 +345,7 @@ export class Autopilot {
   sync(hof: readonly Evaluation[], tested = Infinity, scored: readonly Evaluation[] = []): void {
     if (tested < MIN_TESTED_BEFORE_DEPLOY) return;
     const st = this.state;
-    // Retire benched deployments once their positions are closed.
-    for (const d of [...st.deployments]) {
-      if (d.status !== 'benched') continue;
-      if (Object.values(st.owned).some((o) => o.dep === d.id)) continue;
-      st.deployments.splice(st.deployments.indexOf(d), 1);
-      st.retired.unshift(d);
-      st.retired.length = Math.min(st.retired.length, 12);
-    }
+    this.retireBenched();
     const live = this.liveDeployments();
     let free = this.config.maxDeployments - live.length;
     const eligible = this.eligible(hof);
@@ -363,38 +356,61 @@ export class Autopilot {
     const deployed = new Set(st.deployments.map((d) => d.id));
     // Prefer variety: first one genome per strategy family, then fill remaining slots.
     const families = new Set(live.map((d) => d.genome.strategy));
-    const deploy = (e: Evaluation) => {
-      const d: Deployment = {
-        id: e.id,
-        genome: e.genome,
-        desc: describeGenome(e.genome),
-        expected: { valMeanR: e.val.meanR, holdMeanR: e.hold.meanR, score: e.score, robust: e.robust },
-        scoredOn: dataOf(e),
-        since: this.deps.now(),
-        status: 'probation',
-        stage: emptyLive(),
-        note: e.robust ? 'Passed every historical test; now proving itself live' : 'Validated in history, not on the holdout; small risk',
-        live: emptyLive(),
-      };
-      st.deployments.push(d);
-      this.deployedThisRun.add(d.id);
-      deployed.add(d.id);
-      families.add(d.genome.strategy);
-      free--;
-      this.deps.log(`AUTOPILOT deployed ${d.desc} on probation (${this.config.probationRiskPct}% risk)`, 'info');
-    };
     const chosen = live.map((d) => d.genome);
-    // Strategies of one family tend to trade the same moves: keep room for the other families.
-    const perFamily = Math.max(2, Math.ceil(this.config.maxDeployments / 3));
     for (const sameFamily of [false, true]) {
       for (const e of eligible) {
         if (free <= 0) return;
-        if (deployed.has(e.id) || chosen.some((g) => similarSignal(g, e.genome)) || (!sameFamily && families.has(e.genome.strategy))) continue;
-        if (chosen.filter((g) => g.strategy === e.genome.strategy).length >= perFamily) continue;
+        if (deployed.has(e.id) || !this.fits(e.genome, chosen) || (!sameFamily && families.has(e.genome.strategy))) continue;
         chosen.push(e.genome);
-        deploy(e);
+        this.deploy(e);
+        deployed.add(e.id);
+        families.add(e.genome.strategy);
+        free--;
       }
     }
+  }
+
+  /** Moves benched deployments to the retired list once their positions are closed. */
+  private retireBenched(): void {
+    const st = this.state;
+    for (const d of [...st.deployments]) {
+      if (d.status !== 'benched') continue;
+      if (Object.values(st.owned).some((o) => o.dep === d.id)) continue;
+      st.deployments.splice(st.deployments.indexOf(d), 1);
+      st.retired.unshift(d);
+      st.retired.length = Math.min(st.retired.length, 12);
+    }
+  }
+
+  /**
+   * Whether a rule may trade beside the given strategies: it is not the same bet as one of them
+   * and its family is not full. Strategies of one family tend to trade the same moves, so a
+   * family gets at most a third of the places (minimum two) and the others keep room.
+   */
+  private fits(g: Genome, beside: readonly Genome[]): boolean {
+    if (beside.some((x) => similarSignal(x, g))) return false;
+    const perFamily = Math.max(2, Math.ceil(this.config.maxDeployments / 3));
+    return beside.filter((x) => x.strategy === g.strategy).length < perFamily;
+  }
+
+  /** Puts a rule to work on probation. The caller has made sure that it fits and that there is a place. */
+  private deploy(e: Evaluation): Deployment {
+    const d: Deployment = {
+      id: e.id,
+      genome: e.genome,
+      desc: describeGenome(e.genome),
+      expected: { valMeanR: e.val.meanR, holdMeanR: e.hold.meanR, score: e.score, robust: e.robust },
+      scoredOn: dataOf(e),
+      since: this.deps.now(),
+      status: 'probation',
+      stage: emptyLive(),
+      note: e.robust ? 'Passed every historical test; now proving itself live' : 'Validated in history, not on the holdout; small risk',
+      live: emptyLive(),
+    };
+    this.state.deployments.push(d);
+    this.deployedThisRun.add(d.id);
+    this.deps.log(`AUTOPILOT deployed ${d.desc} on probation (${this.config.probationRiskPct}% risk)`, 'info');
+    return d;
   }
 
   /**
@@ -415,34 +431,48 @@ export class Autopilot {
    * Swaps a strategy on probation that has hardly traded and has no open position for a clearly
    * stronger candidate (see clearlyBetter). Both are judged on the candidate's data. A strategy
    * without a score on that data is left alone: no fair comparison, no swap.
+   *
+   * A swap is one move: the strategy leaves only when the candidate takes its place. A candidate
+   * that could not be deployed in that place (it is the same bet as another strategy that
+   * trades, or its family is full) replaces nothing, and the next candidate is looked at. So a
+   * swap never leaves a place open for a rule that was not compared with the strategy that left.
    */
   private maybeSwap(eligible: Evaluation[], scored: readonly Evaluation[]): void {
     const now = this.deps.now();
+    if (now - this.state.lastSwap < SWAP_EVERY) return;
     const live = this.liveDeployments();
-    const best = eligible.find((e) => !live.some((d) => similarSignal(d.genome, e.genome) && d.live.n >= 5));
-    if (!best || now - this.state.lastSwap < SWAP_EVERY) return;
-    const data = dataOf(best);
+    // More strategies than places (the limit was lowered): a strategy that left would not be replaced.
+    if (live.length > this.config.maxDeployments) return;
     const untested = live.filter((d) => d.status === 'probation' && d.live.n < 5 && this.openOf(d.id).length === 0);
-    const comparable = untested
-      .map((d) => ({ d, score: this.scoreOn(d, data, scored) }))
-      .filter((x): x is { d: Deployment; score: number } => x.score !== null)
-      .sort((a, b) => (a.score < b.score ? -1 : a.score > b.score ? 1 : 0));
-    if (!comparable.length) {
-      if (untested.length && this.heldOn !== data) {
-        this.heldOn = data;
-        this.deps.log(`AUTOPILOT holds back a swap: ${untested.length} strategies on probation have no score on the prices in use yet`, 'info');
+    for (const candidate of eligible) {
+      if (live.some((d) => similarSignal(d.genome, candidate.genome) && d.live.n >= 5)) continue;
+      const data = dataOf(candidate);
+      const comparable = untested
+        .map((d) => ({ d, score: this.scoreOn(d, data, scored) }))
+        .filter((x): x is { d: Deployment; score: number } => x.score !== null)
+        .sort((a, b) => (a.score < b.score ? -1 : a.score > b.score ? 1 : 0));
+      if (!comparable.length) {
+        if (untested.length && this.heldOn !== data) {
+          this.heldOn = data;
+          this.deps.log(`AUTOPILOT holds back a swap: ${untested.length} strategies on probation have no score on the prices in use yet`, 'info');
+        }
+        return;
       }
+      const { d: replaceable, score } = comparable[0];
+      // Could the candidate trade beside the strategies that stay? If not, it replaces nothing.
+      const staying = live.filter((d) => d !== replaceable).map((d) => d.genome);
+      if (!this.fits(candidate.genome, staying)) continue;
+      if (!clearlyBetter(candidate.score, score)) return;
+      replaceable.status = 'benched';
+      replaceable.note = Number.isFinite(score)
+        ? `Replaced by a stronger candidate (score ${candidate.score.toFixed(2)} vs ${score.toFixed(2)})`
+        : `Replaced by a stronger candidate (score ${candidate.score.toFixed(2)}; this one no longer gets a score on the same prices)`;
+      this.state.lastSwap = now;
+      this.deps.log(`AUTOPILOT upgrade: ${replaceable.desc} makes room for a stronger candidate`, 'info');
+      this.retireBenched();
+      this.deploy(candidate);
       return;
     }
-    const { d: replaceable, score } = comparable[0];
-    if (!clearlyBetter(best.score, score)) return;
-    replaceable.status = 'benched';
-    replaceable.note = Number.isFinite(score)
-      ? `Replaced by a stronger candidate (score ${best.score.toFixed(2)} vs ${score.toFixed(2)})`
-      : `Replaced by a stronger candidate (score ${best.score.toFixed(2)}; this one no longer gets a score on the same prices)`;
-    this.state.lastSwap = now;
-    this.deps.log(`AUTOPILOT upgrade: ${replaceable.desc} makes room for a stronger candidate`, 'info');
-    this.sync([best]);
   }
 
   private openOf(depId: string): Position[] {

@@ -279,19 +279,16 @@ describe('the broker is only asked for prices', () => {
 });
 
 /**
- * A gap the three changes do not close. It is older than they are: the code of before behaves
- * the same.
+ * The gap this check of the three changes found, now closed (see tests/swapPlacement.test.ts).
  *
- * The autopilot benches the weakest strategy for the best candidate, and only then tries to
- * deploy that candidate. When the candidate cannot be deployed (it is the same bet as another
- * strategy that trades, or its family is full), the place stays empty and the next round fills
- * it with whatever can be deployed: a rule that was never compared with the strategy that left,
- * and may score lower. Ten minutes later the same candidate benches that one too.
+ * The autopilot benched the weakest strategy for the best candidate and only then tried to
+ * deploy that candidate. When the candidate could not be deployed (it was the same bet as
+ * another strategy that trades, or its family was full), the place stayed open and the next
+ * round filled it with a rule that was never compared with the strategy that left.
  *
- * `it.fails` marks what should hold and does not yet: these pass as long as the gap is there
- * and start to fail when it is closed, which is the moment to turn them into ordinary tests.
+ * These two were written as `it.fails` while the gap was open, and are ordinary tests since.
  */
-describe('known gap: a strategy makes room for a candidate that cannot take its place', () => {
+describe('a strategy does not make room for a candidate that cannot take its place', () => {
   const A = 'history H1 · broker | 16 | 287984 | 2026-11-30T20:00:00.000Z | aaaa';
   const base: Genome = normalize({ strategy: 'donchian', params: { period: 20 }, slAtr: 1.5, tpAtr: 3, trend: 0, exitOnOpposite: false, sessions: ALL_SESSIONS, vol: 0 });
   const ema = normalize({ ...base, strategy: 'ema-cross', params: { fast: 10, slow: 50 } });
@@ -301,7 +298,7 @@ describe('known gap: a strategy makes room for a candidate that cannot take its 
     return { id: genomeId(g), genome: g, desc: 'x', train: s, val: s, hold: s, fitness: 2, score, breadth: 1, breadthN: 4, validated: true, robust: true, at: 0, dataVersion: 1, dataId: A };
   };
 
-  it.fails('when the candidate is the same bet as another strategy that trades', () => {
+  it('when the candidate is the same bet as another strategy that trades', () => {
     const twin = normalize({ ...ema, params: { fast: 10, slow: 52 } });
     expect(similarSignal(ema, twin)).toBe(true);
     const { ap, m } = setup({ maxDeployments: 2 });
@@ -311,11 +308,13 @@ describe('known gap: a strategy makes room for a candidate that cannot take its 
       m.t += 11 * 60_000;
       ap.sync([scoreOf(twin, 9), scoreOf(macd, 0.5)], Infinity, scored);
     }
-    // Either the strategy that scores 3 still trades, or the candidate that beat it does. Not a rule that scores 0.5.
+    // The strategy that scores 3 still trades. Not a rule that scores 0.5, and no place is left open.
     expect(trading(ap)).not.toContain(genomeId(macd));
+    expect(trading(ap)).toEqual([genomeId(ema), genomeId(base)]);
+    expect(ap.state.retired).toEqual([]);
   });
 
-  it.fails('when the family of the candidate is full', () => {
+  it('when the family of the candidate is full', () => {
     const slow = normalize({ ...ema, params: { fast: 30, slow: 150 } });
     const third = normalize({ ...ema, params: { fast: 5, slow: 100 } });
     const { ap, m } = setup({ maxDeployments: 3 });
@@ -328,5 +327,7 @@ describe('known gap: a strategy makes room for a candidate that cannot take its 
       ap.sync([scoreOf(third, 9), scoreOf(macd, 0.5)], Infinity, scored);
     }
     expect(trading(ap)).not.toContain(genomeId(macd));
+    expect(trading(ap)).toEqual([genomeId(ema), genomeId(base), genomeId(slow)]);
+    expect(ap.state.retired).toEqual([]);
   });
 });
