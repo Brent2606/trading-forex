@@ -17,6 +17,8 @@ export interface HealthInput {
   broker: { name: string; connected: boolean; demo: boolean; mirror: boolean; error: string; nextTry: number } | null;
   /** The prices come from the simulator. Without it and without a broker there are none. */
   simulator: boolean;
+  /** The owner has to choose a saved account first: the one that is shown may be the wrong one. */
+  hold: boolean;
   prices: { last: number; open: boolean; closedReason: string | null };
   lab: {
     running: boolean;
@@ -98,7 +100,7 @@ function mode({ broker: b, simulator }: HealthInput): [HealthState, string] {
 }
 
 function broker({ broker: b, simulator, now }: HealthInput): [HealthState, string] {
-  if (!b) return simulator ? ['unknown', 'No broker is set up'] : ['fail', 'No broker is set up, and the simulator is not allowed'];
+  if (!b) return simulator ? ['unknown', 'No broker is set up'] : ['fail', 'No broker is set up, and the simulator is off'];
   if (b.connected) return b.error ? ['warn', b.error] : ['ok', `Connected with ${b.name}`];
   const next = b.nextTry > now ? `. Next attempt in ${ago(b.nextTry - now)}` : '';
   return ['fail', `Not connected with ${b.name}${b.error ? `: ${b.error}` : ''}${next}`];
@@ -140,7 +142,8 @@ function autopilot({ autopilot: a, account: c, prices: p }: HealthInput): [Healt
   return a.active + a.probation > 0 ? ['ok', `Auto-trading is on: ${strategies}`] : ['unknown', 'Auto-trading is on, but there is no strategy yet'];
 }
 
-function account({ account: a }: HealthInput): [HealthState, string] {
+function account({ account: a, hold }: HealthInput): [HealthState, string] {
+  if (hold) return ['fail', 'It is not known which saved account is the right one'];
   if (a.unpriced.length) return ['fail', `No valid price for ${a.unpriced.join(', ')}: the account can't be valued, so no new orders`];
   if (!a.open) return ['ok', 'No open positions'];
   if (!Number.isFinite(a.risk.pct)) return ['fail', 'The risk of the open positions is not known'];

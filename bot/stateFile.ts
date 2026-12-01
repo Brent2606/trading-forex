@@ -1,9 +1,21 @@
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
+import { parseState } from '../src/core/account';
+import { accountSummary, continues } from './accountOrder';
 
-/** Where the state that the bot starts with came from: its file, a copy of an earlier one, or nowhere. */
-export type StateSource = 'file' | 'copy' | 'new';
+/**
+ * Where the state that the bot starts with came from: its file, a copy of it, or nowhere. It is
+ * `unclear` when only the owner can say which one is right: `data` is then only there to be
+ * shown, nothing may be done with the account, and nothing is saved.
+ */
+export type StateSource = 'file' | 'copy' | 'new' | 'unclear';
+
+/** What every saved state has. `savedAt` is filled in when it is saved, and never goes back. */
+export interface Stored {
+  account?: unknown;
+  savedAt?: number;
+}
 
 export interface LoadedState<T> {
   data: Partial<T>;
@@ -12,25 +24,55 @@ export interface LoadedState<T> {
   problem: string;
 }
 
+type Usable<T> = { kind: 'state'; source: string; data: Partial<T>; text: string };
+type Content<T> = Usable<T> | { kind: 'missing'; source: string } | { kind: 'damaged' | 'unreadable'; source: string; why: string };
+
 const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
- * The bot's state on disk: the account, the strategies and the leaderboard.
- *
- * Nothing that can't be read is ever overwritten. A state file that is damaged, or that holds
- * something the bot can't trust, is first set aside under a name of its own. Then, and also when
- * the file is gone, the bot goes on with the last good copy, and `problem` says so. Without one
- * it uses a write that was finished and only missed its name. It starts anew only when there is
- * none of these, and says so unless nothing was ever kept here. The copy stays as it is until the
- * restored state is in the state file itself. The state is also looked at before it is written:
- * one that the bot could not load again never replaces a good file.
+ * When a state was saved, by what it says itself. The time of its file can be anything, for
+ * instance after a backup was put back. NaN without a time, or with one that no date can have.
  */
-export class StateFile<T extends object> {
+const savedAt = ({ savedAt: t }: Stored) => (typeof t === 'number' && Number.isInteger(t) && t > 0 && t < 8e15 ? t : NaN);
+
+/** Whether nothing of `b` is lost when `a` is used: it holds its whole account, and no time says that `b` is newer. */
+function replaces<T extends Stored>(a: Usable<T>, b: Usable<T>): boolean {
+  if (a.text === b.text) return true;
+  const [x, y] = [parseState(a.data.account), parseState(b.data.account)];
+  if (!x || !y || !continues(x, y)) return false;
+  const [at, then] = [savedAt(a.data), savedAt(b.data)];
+  if (at > then) return true;
+  if (at < then) return false;
+  // Without two times that differ, the account itself has to tell.
+  return !continues(y, x) || JSON.stringify(x) === JSON.stringify(y);
+}
+
+/**
+ * The bot's state on disk: the account, the strategies and the leaderboard. There is the state
+ * file, a good copy of an earlier moment, and after a power cut maybe a write that was finished
+ * and only missed its name.
+ *
+ * The bot only goes on with one of them when that one provably holds everything of the others
+ * and is the newest (see continues). Usually that is the state file. When it is another one,
+ * because the file is gone, damaged or older, `problem` says so. In every other case it is
+ * `unclear`, and nothing is written at all until the owner has chosen. It starts anew only when
+ * there is nothing that can be used, and says so unless nothing was ever kept here.
+ *
+ * Before a restore, everything that is there is first kept as it was, under a name of its own,
+ * and so is anything damaged before it is written over. After a restore the copy stays as it is
+ * until the restored state is in the state file itself. The state is also looked at before it is
+ * written: one that the bot could not load again never replaces a good file.
+ */
+export class StateFile<T extends Stored> {
   /** When the state was last written (0 = not yet), and why the last attempt failed ('' = it did not). */
   savedAt = 0;
   error = '';
   readonly copy: string;
   private copiedAt = 0;
+  /** The newest time in a state, read or saved. */
+  private newest = 0;
+  /** It is unclear which state is right, so none is written. */
+  private held = false;
 
   constructor(
     readonly file: string,
@@ -43,29 +85,36 @@ export class StateFile<T extends object> {
     this.copy = file.replace(/(\.json)?$/, '.good.json');
   }
 
-  /** Throws when a file is there and can't be read: it may be fine, so the bot must not start without it. */
   load(): LoadedState<T> {
-    const main = this.read(this.file);
-    if (main.ok) {
-      this.keepCopy(main.text);
-      return { data: main.data, from: 'file', problem: '' };
+    const found = [this.file, this.copy, `${this.file}.tmp`, `${this.copy}.tmp`].map((source) => this.read(source));
+    const states = found.filter((f): f is Usable<T> => f.kind === 'state');
+    this.newest = Math.max(0, ...states.map((f) => savedAt(f.data)).filter((t) => t > 0));
+    const best = states.find((a) => states.every((b) => replaces(a, b)));
+    // What can't be read may be fine, and newer.
+    if (found.some((f) => f.kind === 'unreadable') || (states.length && !best)) return this.hold(found, states);
+
+    const [main, ...others] = found;
+    const damaged = (list: readonly Content<T>[]) => list.flatMap((f) => (f.kind === 'damaged' ? [`${basename(f.source)} can't be used (${f.why}); it is kept as ${this.setAside(f.source)}`] : []));
+    if (best === main) {
+      const problem = damaged(others).join('. ');
+      this.keepCopy(best.text);
+      return { data: best.data, from: 'file', problem };
     }
-    const problems = [main.missing ? 'The saved state is missing' : `The saved state can't be used (${main.why}); it is kept as ${this.setAside(this.file)}`];
-    // The good copy, or else a write that was finished and only missed its name.
-    const writes = [`${this.file}.tmp`, `${this.copy}.tmp`];
-    for (const source of [this.copy, ...writes]) {
-      const other = this.read(source);
-      if (other.ok) {
-        const at = new Date(statSync(source).mtimeMs).toISOString();
-        // Under its own name the next write would go over it.
-        if (source !== this.copy) renameSync(source, this.copy);
-        this.copiedAt = this.now();
-        problems.push(`Restored from ${basename(source)} of ${at}: what happened after that is not in it`);
-        // Another finished write can be newer, and the next one would go over it as well.
-        for (const left of writes) if (this.holdsState(left)) problems.push(`${basename(left)} is not used; it is kept as ${this.setAside(left, 'unused')}`);
-        return { data: other.data, from: 'copy', problem: problems.join('. ') };
-      }
-      if (!other.missing) problems.push(`${basename(source)} can't be used (${other.why}); it is kept as ${this.setAside(source)}`);
+    const problems = [
+      main.kind === 'damaged'
+        ? `The saved state can't be used (${main.why}); it is kept as ${this.setAside(this.file)}`
+        : main.kind === 'state' && best
+          ? `The saved state of ${this.when(main)} is older than ${basename(best.source)} of ${this.when(best)}; it is kept as ${this.setAside(this.file, 'original')}`
+          : 'The saved state is missing',
+      ...damaged(others),
+    ];
+    if (best) {
+      problems.push(`Restored from ${basename(best.source)} of ${this.when(best)}, kept as ${this.setAside(best.source, 'original')}: what happened after that is not in it`);
+      for (const f of others) if (f.kind === 'state' && f !== best) problems.push(`${basename(f.source)} is not used; it is kept as ${this.setAside(f.source, 'original')}`);
+      // Under its own name the next write would go over it.
+      if (best.source !== this.copy) renameSync(best.source, this.copy);
+      this.copiedAt = this.now();
+      return { data: best.data, from: 'copy', problem: problems.join('. ') };
     }
     // What was set aside, now or before: without any of it this is simply the first start.
     const kept = readdirSync(dirname(this.file)).filter((n) => n.startsWith(basename(this.file, 'json')) && /-[0-9a-f]{12}\.json$/.test(n));
@@ -73,10 +122,45 @@ export class StateFile<T extends object> {
     return { data: {}, from: 'new', problem: `${problems.join('. ')}. There is no good copy, so this is a new start. Kept here: ${kept.sort().join(', ')}` };
   }
 
+  /** Leaves everything as it is, and says what there is and what the owner can do. */
+  private hold(found: readonly Content<T>[], states: readonly Usable<T>[]): LoadedState<T> {
+    const items: string[] = [];
+    const kept: string[] = [];
+    for (const f of found) {
+      const name = basename(f.source);
+      if (f.kind === 'unreadable') items.push(`${name} can't be read (${f.why})`);
+      if (f.kind === 'damaged') {
+        items.push(`${name} can't be used (${f.why})`);
+        kept.push(basename(this.setAside(f.source)));
+      }
+      if (f.kind === 'state') {
+        const account = parseState(f.data.account);
+        items.push(`${name}: saved ${this.when(f)}${account ? `, ${accountSummary(account)}` : ''}`);
+        kept.push(basename(this.setAside(f.source, 'original')));
+      }
+    }
+    this.held = true;
+    this.error = [
+      'It is not clear which saved account is the right one, so nothing is traded or saved',
+      items.join('; '),
+      ...(kept.length ? [`Kept as ${kept.join(', ')}`] : []),
+      'Stop the bot, move each file that should not be used to another folder, and start it again',
+    ].join('. ');
+    return { data: states[0]?.data ?? {}, from: 'unclear', problem: this.error };
+  }
+
+  /** The time to show for a state: the one it was saved at, or else the one of its file. */
+  private when(f: Usable<T>): string {
+    return new Date(savedAt(f.data) || statSync(f.source).mtimeMs).toISOString();
+  }
+
   /** Writes the state. Returns false, with the reason in `error`, when it was not written. */
   save(data: T): boolean {
+    if (this.held) return false;
     try {
-      const text = JSON.stringify(data);
+      // Later than every state before it, also when the clock was set back: the order tells which one is newest.
+      this.newest = Math.max(this.now(), this.newest + 1);
+      const text = JSON.stringify({ ...data, savedAt: this.newest });
       // As it will be read back: in JSON a number that went wrong has become null.
       const why = this.check(JSON.parse(text) as T);
       if (why) throw new Error(`not saved, because it could not be loaded again: ${why}`);
@@ -93,30 +177,21 @@ export class StateFile<T extends object> {
     }
   }
 
-  private read(file: string): { ok: true; data: Partial<T>; text: string } | { ok: false; missing: boolean; why: string } {
+  private read(source: string): Content<T> {
     let text: string;
     try {
-      text = readFileSync(file, 'utf8');
+      text = readFileSync(source, 'utf8');
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { ok: false, missing: true, why: '' };
-      throw new Error(`${file} can't be read: ${reason(e)}`);
+      return (e as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'missing', source } : { kind: 'unreadable', source, why: reason(e) };
     }
+    const damaged = (why: string): Content<T> => ({ kind: 'damaged', source, why });
     try {
       const data = JSON.parse(text) as Partial<T> | null;
-      if (!data || typeof data !== 'object' || Array.isArray(data)) return { ok: false, missing: false, why: 'it is not a saved state' };
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return damaged('it is not a saved state');
       const why = this.check(data);
-      return why ? { ok: false, missing: false, why } : { ok: true, data, text };
+      return why ? damaged(why) : { kind: 'state', source, data, text };
     } catch (e) {
-      return { ok: false, missing: false, why: text.trim() ? reason(e) : 'the file is empty' };
-    }
-  }
-
-  /** Whether a file holds a state that can be used. One that can't be read does not count: the good copy is in use. */
-  private holdsState(file: string): boolean {
-    try {
-      return this.read(file).ok;
-    } catch {
-      return false;
+      return damaged(text.trim() ? reason(e) : 'the file is empty');
     }
   }
 

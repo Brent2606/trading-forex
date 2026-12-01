@@ -152,19 +152,35 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
 * Logboek: `data/neonfx.log`. Toestand: `data/neonfx-state.json`, elke 30 seconden en direct na
   elke trade opgeslagen. Er staat een goede kopie naast (`neonfx-state.good.json`, hooguit een
   uur oud zolang opslaan lukt).
-* **Herstel:** is dat bestand weg of beschadigd, dan gaat de bot verder met de goede kopie. Hij
-  meldt dat in het logboek, als bericht en bij de controle *Opgeslagen status*, met de tijd van
-  de kopie. Wat daarna is gebeurd, staat er niet in. Een beschadigd bestand blijft bewaard onder
-  een eigen naam (`neonfx-state.unreadable-….json`). De kopie wordt pas vervangen als de
-  herstelde toestand is opgeslagen en teruggelezen, en niet binnen een uur. Alleen na een herstart
-  met een goed hoofdbestand kan dat eerder. Is er ook geen bruikbare kopie, dan zoekt de bot nog
-  naar een complete opslag die alleen zijn naam nog niet had (`….tmp`). Is die er ook niet, dan
-  begint hij met een nieuwe rekening. Staan er nog eerder bewaarde bestanden, dan meldt hij welke.
-  Een complete opslag die hij niet gebruikt, blijft ook bewaard (`….unused-….json`), want er
-  kunnen nieuwere trades in staan. Is een bestand er wel maar niet te lezen (bijvoorbeeld door
-  rechten), dan start de bot niet, want het kan nog goed zijn.
-* **Bewust opnieuw beginnen:** stop de bot en verplaats alle bestanden `neonfx-state*` naar een
-  andere map. Alleen `neonfx-state.json` weghalen zet de rekening uit de kopie terug.
+* **Herstel:** bij elke start vergelijkt de bot het hoofdbestand, de goede kopie en complete
+  opslagen die alleen hun naam nog niet hadden (`….tmp`, bijvoorbeeld na een stroomstoring). Hij
+  gebruikt alleen een bestand dat aantoonbaar **alles** uit de andere bevat en ook het nieuwste is.
+  Alle trades, posities en orders moeten overeenkomen en het saldo moet daarbij kloppen. Voor de
+  tijd telt wat **in** het bestand staat, en die tijd loopt nooit terug. De bestandsdatum telt
+  niet. Meestal gaat hij gewoon verder met het hoofdbestand.
+  Is een ander bestand nieuwer, of is het hoofdbestand weg of beschadigd, dan bewaart hij eerst
+  alle bestanden precies zoals ze waren (`….original-….json`, of `….unreadable-….json` als ze
+  onbruikbaar zijn). Daarna gaat hij verder met het nieuwste bestand. Hij meldt dat in het
+  logboek, als bericht en bij de controle *Opgeslagen status*. De kopie wordt daarna pas
+  vervangen als de herstelde toestand is opgeslagen en teruggelezen, en niet binnen een uur.
+  Alleen na een herstart met een goed hoofdbestand kan dat eerder.
+* **Niet duidelijk welke rekening klopt?** Dan wacht de bot op jou. Dat gebeurt bijvoorbeeld als
+  twee rekeningen uit elkaar zijn gelopen, als de tijden elkaar tegenspreken of als een bestand
+  niet te lezen is. Hij maakt geen verbinding met de broker, handelt niet, accepteert geen
+  wijzigingen uit de terminal en slaat niets op. Hij bewaart wel een kopie van elk bestand dat hij
+  kan lezen. In het bericht en bij *Opgeslagen status* staan de tijd en de belangrijkste cijfers
+  van elk bruikbaar bestand. Stop de bot, verplaats elk bestand dat niet gebruikt moet worden naar
+  een andere map en start hem opnieuw. Is een bestand niet te lezen, dan kun je ook eerst dat
+  probleem oplossen.
+* **Een nieuwe rekening** begint alleen als geen enkel bestand bruikbaar is. Staan er nog eerder
+  bewaarde bestanden, dan meldt de bot welke.
+* **Bewust opnieuw beginnen of een oudere back-up terugzetten:** stop de bot en verplaats alle
+  bestanden `neonfx-state*` naar een andere map. Zet daarna, als je een back-up wilt gebruiken,
+  alleen die terug als `neonfx-state.json`. Vervang je alleen het hoofdbestand, dan kan de bot de
+  nieuwere kopie gebruiken of op jou wachten.
+* **Vervang deze bestanden alleen als de bot gestopt is,** en start nooit twee bots met dezelfde
+  datamap. De bot let alleen bij het starten op de bestanden, dus daarna kan een opslag ze
+  overschrijven.
 * De statuspagina toont ook een equity-grafiek (één punt per uur) en de **controles**: papieren
   rekening, broker, koersen, historie, lab, autopilot, risico en opslag. Een controle is alleen
   groen als echt is vastgesteld dat het klopt; wat niet bekend is, is grijs.
@@ -376,8 +392,9 @@ bot/            the headless 24/7 bot (Node): API, notifications, OANDA practice
                   and the attempts to connect
   bars.ts         the bars of a broker feed: their maximum length, and the repair after a gap
   labData.ts      which price data the lab gets (broker history, files, live series, simulator)
-  stateFile.ts    the bot's state on disk: good copy and recovery from it, damaged files set aside,
-                  checked before and after writing
+  stateFile.ts    the bot's state on disk: which file is used at the start, when the bot waits for
+                  its owner, what is kept first, and the checks before and after writing
+  accountOrder.ts whether one saved account holds everything of another one
 scripts/        trial-broker.mjs: a stand-in broker for trials on a copy of the bot's data
 tests/          vitest suites for everything in src/core and bot
 ```
@@ -413,7 +430,8 @@ npx tsc --noEmit        # types
 npm test                # everything
 npx vitest run tests/paperEngine.test.ts tests/paperIsolation.test.ts   # the paper engine and broker errors
 npx vitest run tests/feed.test.ts tests/dataQuality.test.ts             # prices, connection and data
-npx vitest run tests/autopilotHardening.test.ts tests/stateFile.test.ts tests/health.test.ts
+npx vitest run tests/accountOrder.test.ts tests/stateFile.test.ts       # which saved account is used
+npx vitest run tests/autopilotHardening.test.ts tests/health.test.ts
 npx vitest run tests/botStart.test.ts   # builds and starts the real bot, without any connection to the outside
 npm run build && npm run bot:build
 ```
@@ -443,7 +461,15 @@ copy of its data, see the comment in `scripts/trial-broker.mjs`.
 * **After a lost or damaged state file** the trades since the good copy are lost from the state.
   That copy is at most an hour old as long as saving works. A damaged file is kept; a lost one
   can't be. A position that was closed after that copy is open again: its stop and target are then
-  checked against the prices of that moment. When both files are lost, the bot starts a new account: keep backups elsewhere.
+  checked against the prices of that moment. When nothing usable is left, the bot starts a new
+  account: keep backups elsewhere.
+* **The bot rather waits than guesses.** When it is not clear which saved account is right, it
+  stays paused until its owner has chosen, also when that takes days. Until then no stop is
+  checked. It also waits when more than 2,000 trades came in between two files, because the
+  account keeps no more than that. An older backup that is put back on its own can't be told from
+  a file that lost its newest data: a newer copy is then used, and the backup is kept.
+* **The files are only compared at the start.** While the bot runs, it writes over a file that
+  somebody else changes, and two bots on one data folder write over each other's state.
 * **Lessons about the spread** go by paper trades alone: history has no spreads.
 
 ## Broker connection (OANDA practice) and remote view

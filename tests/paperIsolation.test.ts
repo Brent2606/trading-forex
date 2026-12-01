@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -305,6 +305,129 @@ describe('the paper account as a whole: signal, order, save, crash, restart', ()
     expect([four.engine.state.balance, four.ap.state.journal.length]).toEqual([three.engine.state.balance, 1]);
   });
 
+  describe('with a file and a copy of two moments', () => {
+    const path = (name: string) => join(dir, name);
+    const read = (name: string) => readFileSync(path(name), 'utf8');
+    type Bot = ReturnType<typeof start>;
+    /** Everything that a trade changes, and that would change again if it were handled twice. */
+    const facts = (b: Bot) => {
+      const { balance, nextId, positions, orders, history } = b.engine.state;
+      const { counters, owned, journal, deployments } = b.ap.state;
+      const opened = positions.map((p) => [p.id, p.symbol, p.side, p.units, p.entry, p.openTime]);
+      return JSON.parse(JSON.stringify({ balance, nextId, opened, orders, history, counters, owned: Object.keys(owned), journal, live: deployments.map((d) => d.live) })) as object;
+    };
+    /** The state on disk at three moments: before a trade, while it is open, and after its stop. */
+    async function moments() {
+      const m = new FakeMarket();
+      const begin = m.t;
+      const series = [breakout(begin - H), breakout(begin), breakout(begin + H)];
+      let bar = 0;
+      const bot = start(m, () => series[bar]);
+      bot.ap.sync([rule]);
+      bot.engine.onTick();
+      bot.ap.onTick();
+      bot.save();
+      const states = [{ text: read('state.json'), facts: facts(bot) }];
+      bar = 1;
+      m.t = begin + 2 * MIN;
+      bot.ap.onTick();
+      await settled();
+      const position = bot.engine.state.positions[0];
+      states.push({ text: read('state.json'), facts: facts(bot) });
+      const open = m.quote('EURUSD')!.bid;
+      m.set('EURUSD', position.sl! - 0.002);
+      bot.engine.onTick();
+      await settled();
+      states.push({ text: read('state.json'), facts: facts(bot) });
+      expect(states.map((x) => (JSON.parse(x.text) as { account: AccountState }).account).map((x) => [x.positions.length, x.history.length])).toEqual([[0, 0], [1, 0], [0, 1]]);
+      rmSync(dir, { recursive: true });
+      mkdirSync(dir);
+      return { m, states, series, begin, position: JSON.parse(JSON.stringify(position)) as AccountState['positions'][number], open, next: () => void (bar = 2), now: () => series[bar] };
+    }
+    const cases: [string, number, number, 'file' | 'copy', number][] = [
+      ['the copy is newer: the trade has ended', 1, 2, 'copy', 2],
+      ['the copy is newer: the trade is open', 0, 1, 'copy', 1],
+      ['the copy is newer: the trade came and went', 0, 2, 'copy', 2],
+      ['the file is newer: the trade has ended', 2, 1, 'file', 2],
+      ['the file is newer: the trade is open', 1, 0, 'file', 1],
+      ['the file is newer: the trade came and went', 2, 0, 'file', 2],
+    ];
+    it.each(cases)('%s: over many restarts it is handled once', async (_name, inFile, inCopy, from, newest) => {
+      const x = await moments();
+      const { m, states, position } = x;
+      writeFileSync(path('state.json'), states[inFile].text);
+      writeFileSync(path('state.good.json'), states[inCopy].text);
+      // At the price it was opened at, or still past its stop when it has ended.
+      m.set('EURUSD', newest === 1 ? x.open : position.sl! - 0.002);
+
+      // Crashes before anything is saved: each time the same, also with the same signal in the same bar.
+      for (let k = 0; k < 4; k++) {
+        const bot = start(m, x.now);
+        expect([k, bot.from, facts(bot)]).toEqual([k, from, states[newest].facts]);
+        for (let n = 0; n < 4; n++) {
+          bot.engine.onTick();
+          bot.ap.onTick();
+        }
+        await settled();
+        expect([k, facts(bot)]).toEqual([k, states[newest].facts]);
+        expect(read('state.json')).toBe(states[inFile].text);
+      }
+      // Then saved, with restarts in between, and nothing changes either.
+      for (let k = 0; k < 3; k++) {
+        const bot = start(m, x.now);
+        expect([k, bot.from, facts(bot)]).toEqual([k, k ? 'file' : from, states[newest].facts]);
+        bot.engine.onTick();
+        bot.ap.onTick();
+        expect(bot.save()).toBe(true);
+      }
+      if (newest === 1) {
+        // The open trade ends once, with one result.
+        m.set('EURUSD', position.sl! - 0.002);
+        start(m, x.now).engine.onTick();
+        await settled();
+        for (let k = 0; k < 3; k++) {
+          const bot = start(m, x.now);
+          bot.engine.onTick();
+          expect([k, bot.from, bot.engine.state.positions, bot.engine.state.history.map((t) => [t.positionId, t.reason]), bot.ap.state.journal.length]).toEqual([k, 'file', [], [[position.id, 'sl']], 1]);
+          expect(bot.ap.state.deployments[0].live.n).toBe(1);
+        }
+      }
+      // The next trade gets a number that was never used, and is opened once.
+      const used = JSON.parse(read('state.json')) as { account: AccountState };
+      x.next();
+      m.t = x.begin + H + 2 * MIN;
+      m.set('EURUSD', 1.12);
+      const ids = new Set<number>();
+      for (let k = 0; k < 3; k++) {
+        const bot = start(m, x.now);
+        bot.engine.onTick();
+        bot.ap.onTick();
+        await settled();
+        expect([k, bot.engine.state.positions.length, bot.ap.state.counters.orders]).toEqual([k, 1, 2]);
+        ids.add(bot.engine.state.positions[0].id);
+      }
+      expect([...ids]).toEqual([used.account.nextId]);
+      // What the file and the copy held is still there when one of them was restored.
+      const kept = readdirSync(dir).filter((n) => n.includes('original')).map(read);
+      expect(kept.sort()).toEqual(from === 'copy' ? [states[inFile].text, states[inCopy].text].sort() : []);
+    });
+
+    it('two ways from the same moment: nothing is ever saved over either of them', async () => {
+      const { m, states, now } = await moments();
+      const ended = JSON.parse(states[2].text) as { account: AccountState };
+      ended.account.history[0].exit += 0.001;
+      writeFileSync(path('state.json'), states[2].text);
+      writeFileSync(path('state.good.json'), JSON.stringify(ended));
+      const before = [read('state.json'), read('state.good.json')];
+      for (let k = 0; k < 3; k++) {
+        const bot = start(m, now);
+        expect([bot.from, bot.save()]).toEqual(['unclear', false]);
+        await settled();
+        expect([read('state.json'), read('state.good.json')]).toEqual(before);
+      }
+    });
+  });
+
   it('a damaged file costs nothing that was in the good copy, and the bot says so', async () => {
     const m = new FakeMarket();
     const one = start(m, () => []);
@@ -313,7 +436,6 @@ describe('the paper account as a whole: signal, order, save, crash, restart', ()
     await settled();
     const { positions, balance } = one.engine.state;
     const path = join(dir, 'state.json');
-    const { writeFileSync } = await import('node:fs');
     writeFileSync(path, readFileSync(path, 'utf8').slice(0, 200));
     const two = start(m, () => []);
     expect([two.from, two.engine.state.balance]).toEqual(['copy', balance]);

@@ -190,7 +190,8 @@ export const DEFAULT_GUARD: GuardSettings = {
   autoFlatten: false,
 };
 
-const HISTORY_CAP = 2000;
+/** Closed trades that the account keeps: the oldest go first. */
+export const HISTORY_CAP = 2000;
 const cents = (v: number) => Math.round(v * 100) / 100;
 
 export function freshState(settings: AccountSettings = DEFAULT_SETTINGS, guard: GuardSettings = DEFAULT_GUARD): AccountState {
