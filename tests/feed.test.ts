@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { addPrice, buildSeries, MAX_BARS, mergeBars, repairSeries } from '../bot/bars';
 import { CTraderMarket, PT, type Tokens } from '../bot/ctrader';
-import { BrokerLink, PriceFeed, RETRY_AFTER, researchRetry, type BotMarket } from '../bot/feed';
+import { BrokerLink, choosePrices, NO_BROKER, PriceFeed, RETRY_AFTER, researchRetry, simulatorAllowed, type BotMarket } from '../bot/feed';
 import { OandaMarket, type OandaClient } from '../bot/oanda';
 import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, TradingEngine } from '../src/core/account';
 import type { Candle } from '../src/core/candles';
@@ -24,7 +24,56 @@ const bar = (t: number, c = 1.1, over: Partial<Candle> = {}): Candle => ({ t, o:
 beforeEach(() => void vi.useFakeTimers({ now: T0 }));
 afterEach(() => void vi.useRealTimers());
 
+// ------------------------------------------------------------------ which prices
+
+describe('where the prices come from', () => {
+  const ctrader = ['CLIENT_ID', 'CLIENT_SECRET', 'ACCESS_TOKEN', 'REFRESH_TOKEN', 'ACCOUNT', 'URL'].map((n) => `NEONFX_CTRADER_${n}`);
+  const oanda = ['TOKEN', 'ACCOUNT', 'URL'].map((n) => `NEONFX_OANDA_${n}`);
+  const choose = (env: Record<string, string | undefined>, tokens = false) => choosePrices(env, tokens);
+
+  it('is nowhere without any setting, and only the simulator when that is allowed in so many words', () => {
+    for (const no of [undefined, '', 'off', 'no', 'false', '0', '2', 'onn', ' on', 'on ', 'simulator', 'yes please', 'null']) {
+      expect([no, simulatorAllowed({ NEONFX_SIMULATOR: no }), choose({ NEONFX_SIMULATOR: no })]).toEqual([no, false, { from: 'nowhere' }]);
+    }
+    for (const yes of ['on', 'ON', '1', 'true', 'yes']) expect(choose({ NEONFX_SIMULATOR: yes })).toEqual({ from: 'simulator' });
+    // Other settings do not allow it, and an empty setting is no setting.
+    const others = { NEONFX_AUTO: 'on', NEONFX_LAB: 'on', NEONFX_MODE: 'explore', NEONFX_DATA: '/x', NEONFX_OANDA_TRADE: 'on', NEONFX_OANDA_MAX_UNITS: '1' };
+    expect(choose(others)).toEqual({ from: 'nowhere' });
+    const empty = Object.fromEntries([...ctrader, ...oanda].map((n) => [n, '']));
+    expect([choose(empty), choose({ ...empty, NEONFX_SIMULATOR: 'on' })]).toEqual([{ from: 'nowhere' }, { from: 'simulator' }]);
+  });
+
+  it('is a broker with any of its settings, or its tokens: never the simulator, whatever is allowed', () => {
+    for (const NEONFX_SIMULATOR of ['', 'on']) {
+      for (const n of ctrader) expect([n, choose({ [n]: 'x', NEONFX_SIMULATOR })]).toEqual([n, { from: 'broker', brokers: ['cTrader'] }]);
+      for (const n of oanda) expect([n, choose({ [n]: 'x', NEONFX_SIMULATOR })]).toEqual([n, { from: 'broker', brokers: ['OANDA'] }]);
+      expect(choose({ NEONFX_SIMULATOR }, true)).toEqual({ from: 'broker', brokers: ['cTrader'] });
+      expect(choose({ NEONFX_CTRADER_CLIENT_ID: 'x', NEONFX_CTRADER_CLIENT_SECRET: 'x', NEONFX_SIMULATOR }, true)).toEqual({ from: 'broker', brokers: ['cTrader'] });
+    }
+  });
+
+  it('is OANDA first, and cTrader after it only when its app is set up', () => {
+    const token = { NEONFX_OANDA_TOKEN: 'x' };
+    expect(choose({ ...token, NEONFX_CTRADER_CLIENT_ID: 'x' })).toEqual({ from: 'broker', brokers: ['OANDA', 'cTrader'] });
+    for (const rest of [{}, { NEONFX_CTRADER_ACCESS_TOKEN: 'x' }]) {
+      for (const tokens of [false, true]) expect(choose({ ...token, ...rest }, tokens)).toEqual({ from: 'broker', brokers: ['OANDA'] });
+    }
+    expect(choose({ NEONFX_OANDA_ACCOUNT: 'x', NEONFX_CTRADER_CLIENT_ID: 'x' })).toEqual({ from: 'broker', brokers: ['cTrader'] });
+  });
+});
+
 // ------------------------------------------------------------------ no broker yet
+
+describe('without a broker and without the simulator', () => {
+  it('there is no price, and the reason says what to do', () => {
+    const feed = new PriceFeed();
+    expect([feed.ready, feed.real, feed.isOpen(), feed.lastPrice, feed.quote('EURUSD'), feed.series('EURUSD', 'H1')]).toEqual([false, false, false, 0, undefined, []]);
+    expect([feed.label, feed.closedReason()]).toEqual(['PAUSED · no broker is set up', NO_BROKER]);
+    expect(NO_BROKER).toMatch(/^The bot is paused: no broker is set up\. .*NEONFX_SIMULATOR=on/);
+    vi.setSystemTime(Date.UTC(2026, 10, 28, 12)); // also in the weekend
+    expect(feed.closedReason()).toBe(NO_BROKER);
+  });
+});
 
 describe('while a configured broker is not connected', () => {
   function paused() {

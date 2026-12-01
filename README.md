@@ -118,32 +118,52 @@ themselves on paper first.
 
 De browserversie handelt alleen zolang het tabblad open staat. Voor echt 24/7 draai je de
 **headless bot** op een computer die altijd aan staat (VPS, thuisserver, Raspberry Pi). De bot
-draait dezelfde markt, papieren rekening, autopilot en strategie-lab, slaat alles op in
-`data/` en gaat na een herstart verder waar hij was.
+draait dezelfde papieren rekening, autopilot en strategie-lab op de koersen van een demo-account
+(zie *Echte koersen* hieronder), slaat alles op in `data/` en gaat na een herstart verder waar hij
+was. **Zonder ingestelde broker staat de bot op pauze.**
 
 ```bash
 npm install
 npm run bot                 # bouwen en starten
 # of met Docker, start automatisch opnieuw na een crash of reboot:
 npm run bot:docker          # = npm run bot:build && docker compose up -d --build
+
+# uitproberen zonder broker, op nagemaakte koersen en met een eigen datamap:
+NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
 ```
+
+* **De simulator is alleen om dingen uit te proberen** en werkt pas met `NEONFX_SIMULATOR=on`
+  (of `1`, `true`, `yes`; al het andere telt als nee). Hij wordt nooit gebruikt als er een broker
+  hoort te zijn. Daarvoor is één ingevuld gegeven van OANDA of cTrader al genoeg, of een
+  `ctrader-tokens.json` in de datamap. Gebruik voor de simulator een eigen datamap, want trades op
+  nagemaakte koersen komen in dezelfde rekening terecht. Staat de simulator aan, dan meldt de bot
+  dat bij elke start.
 
 * Statuspagina: http://127.0.0.1:8787/ (JSON op `/status`). Alleen-lezen, en standaard
   alleen bereikbaar op die machine. Gebruik een VPN of SSH-tunnel om hem van buitenaf te
   bekijken; zet de poort niet open naar internet.
-* De gesimuleerde markt (koershistorie en prijzen) wordt elk uur en bij afsluiten opgeslagen
+* Met de simulator aan wordt de gesimuleerde markt (koershistorie en prijzen) elk uur en bij afsluiten opgeslagen
   in `data/neonfx-market.json.gz`. Na een herstart simuleert de bot de tijd dat hij uit stond,
   inclusief stops en targets, zodat alles doorloopt.
 * Echte data: zet CSV-exports (MetaTrader, Dukascopy, HistData, TradingView) in
-  `data/history/`. Het lab onderzoekt dan op echte koersen in plaats van de simulator.
+  `data/history/`. Heeft de bot geen historie van cTrader, dan zoekt het lab op die bestanden.
   Een bestand dat niet kan kloppen (onmogelijke koersen, een gat van meer dan vijf dagen, meer
   dan 10% ontbrekende candles), een tweede bestand van hetzelfde paar of candles die langer zijn
   dan die van het lab worden overgeslagen. Het logboek zegt waarom.
 * Logboek: `data/neonfx.log`. Toestand: `data/neonfx-state.json`, elke 30 seconden en direct na
   elke trade opgeslagen. Er staat een goede kopie naast (`neonfx-state.good.json`, hooguit een
-  uur oud). Is het bestand beschadigd, dan wordt het eerst bewaard onder een eigen naam
-  (`neonfx-state.unreadable-….json`). Daarna gaat de bot verder met de kopie en meldt hij dat.
-  Trades van na die kopie ontbreken dan.
+  uur oud zolang opslaan lukt).
+* **Herstel:** is dat bestand weg of beschadigd, dan gaat de bot verder met de goede kopie. Hij
+  meldt dat in het logboek, als bericht en bij de controle *Opgeslagen status*, met de tijd van de kopie. Wat
+  daarna is gebeurd, staat er niet in. Een beschadigd bestand blijft bewaard onder een eigen naam
+  (`neonfx-state.unreadable-….json`). De kopie blijft staan tot de herstelde toestand is
+  opgeslagen en teruggelezen, en daarna nog een uur of tot een herstart waarbij het hoofdbestand
+  goed is. Is er ook geen bruikbare kopie, dan zoekt de bot nog naar een afgeronde opslag die
+  alleen zijn naam nog niet had (`….tmp`). Pas als ook die er niet is, begint hij met een nieuwe
+  rekening. Is een bestand er wel maar niet te lezen (bijvoorbeeld door rechten), dan start de
+  bot niet, want het kan nog goed zijn.
+* **Bewust opnieuw beginnen:** stop de bot en verplaats alle bestanden `neonfx-state*` naar een
+  andere map. Alleen `neonfx-state.json` weghalen zet de rekening uit de kopie terug.
 * De statuspagina toont ook een equity-grafiek (één punt per uur) en de **controles**: papieren
   rekening, broker, koersen, historie, lab, autopilot, risico en opslag. Een controle is alleen
   groen als echt is vastgesteld dat het klopt; wat niet bekend is, is grijs.
@@ -240,10 +260,13 @@ NEONFX_CTRADER_ACCOUNT=<rekeningnummer, optioneel: anders het eerste demo-accoun
 * **Bij het opstarten:** is er een broker ingesteld maar lukt verbinden niet, dan staat de bot op
   pauze. Hij heeft dan geen koersen, opent en sluit niets en laat open posities staan zoals ze
   zijn. Hij probeert het na 1, 2, 5 en 10 minuten opnieuw en daarna elk kwartier. De bot schakelt
-  nooit over op de simulator: nagemaakte koersen zouden echte papieren trades openen en sluiten.
-  Is van de twee cTrader-gegevens (client id en client secret) er maar één ingevuld, dan pauzeert
-  hij ook. Zonder ingestelde broker gebruikt de bot de simulator, net als voorheen. Op `/` staat tijdens
-  een pauze de gewone statuspagina; daarna verschijnt de terminal weer.
+  dan nooit over op de simulator, ook niet met `NEONFX_SIMULATOR=on`: nagemaakte koersen zouden
+  papieren trades openen en sluiten. Zijn de gegevens van een broker maar voor een deel ingevuld,
+  dan pauzeert hij ook en meldt hij wat er ontbreekt. Op `/` staat tijdens een pauze de gewone
+  statuspagina; daarna verschijnt de terminal weer.
+* **Geen enkel brokergegeven** (bijvoorbeeld door een lege `.env`): de bot staat op pauze en
+  probeert niets. Hij meldt dit als fout in het logboek, als bericht en in de controles
+  *Brokerverbinding* en *Koersen*. Vul de gegevens in en start hem opnieuw.
 * **Onderweg:** valt de verbinding weg of komen er twee minuten geen koersen, dan wacht het
   handelen. Eerst worden de gemiste candles opgehaald, en pas als die er allemaal zijn handelt
   de bot weer. Lukt dat niet, dan blijft hij wachten en probeert hij het opnieuw.
@@ -275,14 +298,15 @@ Tokens worden alleen uit de omgeving gelezen en nooit gelogd. Zet ze niet in git
 * Instellingen via omgevingsvariabelen (zie `docker-compose.yml`): `NEONFX_AUTO`, `NEONFX_LAB`,
   `NEONFX_MODE` (`explore`/`strict`), `NEONFX_RISK`, `NEONFX_TF` (`H1`/`H4`),
   `NEONFX_LAB_DUTY` (0.1–1, aandeel CPU-tijd voor het lab), `NEONFX_PORT`, `NEONFX_HOST`,
-  `NEONFX_DATA`.
+  `NEONFX_DATA`, `NEONFX_SIMULATOR` (`on`/`off`, standaard `off`).
 * Sneller data verzamelen: `NEONFX_MAX_STRATEGIES` (strategieën tegelijk, standaard 3),
   `NEONFX_MAX_OPEN` (open posities van de autopilot, standaard 6) en `NEONFX_MAX_PER_CCY`
   (posities per valuta, standaard 3). Meer strategieën tegelijk geeft meer trades; elke strategie
   houdt zijn eigen regels en begint op proef met klein risico. De risk guard (maximaal aantal
   posities, dagelijkse verlieslimiet) blijft gelden.
 
-De bot handelt met papiergeld: op de gesimuleerde feed, of op de koersen van een demo-account.
+De bot handelt met papiergeld: op de koersen van een demo-account, of met de simulator aan op
+nagemaakte koersen.
 Er gaan nooit orders naar een rekening met echt geld.
 
 ## How the price feed works
@@ -347,18 +371,21 @@ src/core/       pure, tested logic
   time.ts         FX market hours, New York close, sessions
 src/ui/         DOM + canvas UI (chart, ticket, desk, analysis, backtest, autopilot)
 bot/            the headless 24/7 bot (Node): API, notifications, OANDA practice integration
-  feed.ts         the bot's one price source: paused without its broker, and the attempts to connect
+  feed.ts         the bot's one price source: which one its settings allow, paused without it,
+                  and the attempts to connect
   bars.ts         the bars of a broker feed: their maximum length, and the repair after a gap
   labData.ts      which price data the lab gets (broker history, files, live series, simulator)
-  stateFile.ts    the bot's state on disk: good copy, damaged files set aside, checked before writing
+  stateFile.ts    the bot's state on disk: good copy and recovery from it, damaged files set aside,
+                  checked before and after writing
 scripts/        trial-broker.mjs: a stand-in broker for trials on a copy of the bot's data
 tests/          vitest suites for everything in src/core and bot
 ```
 
 ### How it fits together
 
-Prices come from one source (`bot/feed.ts`): the broker's demo prices, or the simulator when no
-broker is set up. The paper engine (`account.ts`) opens, values and closes every trade on those
+Prices come from one source (`bot/feed.ts`): the broker's demo prices. Without a broker there are
+none and the bot is paused, unless the simulator is allowed (`NEONFX_SIMULATOR=on`) and nothing
+says that there should be a broker. The paper engine (`account.ts`) opens, values and closes every trade on those
 prices. The autopilot turns the signals of its strategies into paper orders, and the engine
 checks each order again: market open, valid prices, risk per trade, number of positions, daily
 loss and margin. The lab searches for rules on its own data in the meantime. Its scores only
@@ -386,6 +413,7 @@ npm test                # everything
 npx vitest run tests/paperEngine.test.ts tests/paperIsolation.test.ts   # the paper engine and broker errors
 npx vitest run tests/feed.test.ts tests/dataQuality.test.ts             # prices, connection and data
 npx vitest run tests/autopilotHardening.test.ts tests/stateFile.test.ts tests/health.test.ts
+npx vitest run tests/botStart.test.ts   # builds and starts the real bot, without any connection to the outside
 npm run build && npm run bot:build
 ```
 
@@ -398,33 +426,35 @@ copy of its data, see the comment in `scripts/trial-broker.mjs`.
   makes the bot fit for real money.
 * **The last 20% of the data helps to choose.** It is shown as an extra check, with the luck
   bar. Independent evidence needs data that takes no part in choosing; that changes how rules
-  are selected and is not done.
+  are selected and is not done. `docs/holdout-voorstel.md` is the proposal for it.
 * **The luck bar is a minimum.** Trades at the same time on pairs that move together count as
   separate ones, so the real uncertainty is larger.
 * **The real cTrader connection, the server and running 24/7 are not tested here.** The tests
   use made-up brokers. If the real history fails the checks, the lab keeps its current data (or
   stays temporary) and says so under *History*. If the recent bars fail them at the start, the
   bot stays paused and says why under *Broker connection*.
-* **Without any broker setting the bot runs on the simulator, with the same account.** When the
-  settings get lost (for instance an empty `.env`), an account that was traded on real prices
-  goes on with made-up ones. The *Prices* check then says "Simulated prices", but the bot does
-  not stop by itself.
+* **The simulator is allowed for a whole data folder, not for one account.** With
+  `NEONFX_SIMULATOR=on`, no broker setting at all and no `ctrader-tokens.json` in the folder, the
+  bot trades on made-up prices in whatever account is there. It can't tell which prices that
+  account was traded on before. It says so at every start; use a data folder of its own.
 * **Stops only work while there are prices**, and the paper account has no swap, requotes or
   partial fills. Every pair uses one conversion rate for its whole history.
-* **After a damaged state file** the trades since the last good copy (at most an hour) are lost
-  from the state. The damaged file is kept.
+* **After a lost or damaged state file** the trades since the good copy are lost from the state.
+  That copy is at most an hour old as long as saving works. A damaged file is kept; a lost one
+  can't be. A position that was closed after that copy is open again, and closes on the prices
+  of that moment. When both files are lost, the bot starts a new account: keep backups elsewhere.
 * **Lessons about the spread** go by paper trades alone: history has no spreads.
 
 ## Broker connection (OANDA practice) and remote view
 
-* `NEONFX_OANDA_TOKEN` switches the bot from the simulator to OANDA's real prices and candle
-  history (and to a pause when OANDA can't be reached); `NEONFX_OANDA_TRADE=on` mirrors its trades to the practice account (units scaled to
+* `NEONFX_OANDA_TOKEN` gives the bot OANDA's real prices and candle history (and a pause when
+  OANDA can't be reached); `NEONFX_OANDA_TRADE=on` mirrors its trades to the practice account (units scaled to
   the account's NAV, stops and targets attached and kept in sync). Only the practice API is
   allowed; real-money accounts are refused on purpose. See `bot/oanda.ts`.
 * The terminal's **24/7 Bot** tab shows the bot through its token-protected API
   (`/api/status`, `/api/control`) and can switch its autopilot and lab.
-* The simulated market of the bot is saved hourly and restored after a restart, so history and
-  prices continue.
+* With the simulator on, the simulated market of the bot is saved hourly and restored after a
+  restart, so history and prices continue.
 
 ## Going live
 

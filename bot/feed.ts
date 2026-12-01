@@ -20,17 +20,47 @@ export interface BotMarket {
   advanceTo(now: number, onStep?: () => void): void;
 }
 
+type Settings = Readonly<Record<string, string | undefined>>;
+
+/** Where the bot gets its prices. */
+export type PriceChoice = { from: 'broker'; brokers: ('OANDA' | 'cTrader')[] } | { from: 'simulator' } | { from: 'nowhere' };
+
+/** The simulator has to be allowed in so many words. Anything else, and nothing at all, means no. */
+export function simulatorAllowed(env: Settings): boolean {
+  return /^(1|on|true|yes)$/i.test(env.NEONFX_SIMULATOR ?? '');
+}
+
+/**
+ * Chooses where the prices come from. Made-up prices would open and close trades in an account
+ * that was traded on the prices of a broker, so they need two things: the simulator is allowed,
+ * and nothing says that there should be a broker. One broker setting is enough to say so, also
+ * when the others are missing, and so are cTrader's tokens in the data folder (`storedTokens`):
+ * they are left there by an earlier connection.
+ */
+export function choosePrices(env: Settings, storedTokens: boolean): PriceChoice {
+  const has = (...names: string[]) => names.some((n) => !!env[n]);
+  const oanda = has('NEONFX_OANDA_TOKEN');
+  const ctrader = has('NEONFX_CTRADER_CLIENT_ID', 'NEONFX_CTRADER_CLIENT_SECRET');
+  if (oanda || ctrader) return { from: 'broker', brokers: [...(oanda ? (['OANDA'] as const) : []), ...(ctrader ? (['cTrader'] as const) : [])] };
+  // Not enough to connect with. The attempt says what is missing, and the bot waits.
+  if (storedTokens || has('NEONFX_CTRADER_ACCESS_TOKEN', 'NEONFX_CTRADER_REFRESH_TOKEN', 'NEONFX_CTRADER_ACCOUNT', 'NEONFX_CTRADER_URL')) return { from: 'broker', brokers: ['cTrader'] };
+  if (has('NEONFX_OANDA_ACCOUNT', 'NEONFX_OANDA_URL')) return { from: 'broker', brokers: ['OANDA'] };
+  return { from: simulatorAllowed(env) ? 'simulator' : 'nowhere' };
+}
+
+/** Why there are no prices without a broker and without the simulator. */
+export const NO_BROKER = 'The bot is paused: no broker is set up. Set one up, or allow made-up prices with NEONFX_SIMULATOR=on';
+
 /**
  * The bot's one price source. Everything asks this object, so what is behind it can come later.
  *
- * With a broker configured there is nothing behind it until the broker is connected. The bot is
- * paused then: no prices, no trades, and open positions wait. It never falls back to the
- * simulator, because made-up prices would open and close trades in the account that is
- * otherwise traded on the broker's prices.
+ * Until something is, the bot is paused: no prices, no trades, and open positions wait. With a
+ * broker that lasts until it is connected. Without one it lasts until the bot is started with
+ * other settings (see choosePrices). It never falls back on the simulator by itself.
  */
 export class PriceFeed implements BotMarket {
   private source: BotMarket | null = null;
-  /** What the bot waits for while there is no source. */
+  /** The broker that the bot waits for while there is no source ('' when none is set up). */
   waitingFor = '';
 
   use(source: BotMarket): void {
@@ -47,7 +77,7 @@ export class PriceFeed implements BotMarket {
   }
 
   get label(): string {
-    return this.source?.label ?? `PAUSED · waiting for ${this.waitingFor}`;
+    return this.source?.label ?? (this.waitingFor ? `PAUSED · waiting for ${this.waitingFor}` : 'PAUSED · no broker is set up');
   }
 
   /** Real prices come in: false while there are none. */
@@ -74,7 +104,7 @@ export class PriceFeed implements BotMarket {
   }
 
   closedReason(): string | null {
-    if (!this.source) return `The bot is paused: it waits for ${this.waitingFor}`;
+    if (!this.source) return this.waitingFor ? `The bot is paused: it waits for ${this.waitingFor}` : NO_BROKER;
     return this.source.closedReason?.() ?? null;
   }
 

@@ -961,6 +961,7 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
     const items = healthChecks({
       now,
       broker: null,
+      simulator: true,
       prices: { last: market.time, open: market.isOpen(), closedReason: null },
       lab: {
         running: lab?.running ?? false,
