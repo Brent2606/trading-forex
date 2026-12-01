@@ -667,8 +667,14 @@ describe('a state file that something else changes while the bot runs', () => {
     const again = new Run();
     expect([again.got.from, again.save(), open().load().from]).toEqual(['file', true, 'file']);
     const name = 'neonfx-state.unsaved-0123456789ab.json';
-    writeFileSync(path(name), mine);
-    expect([open().load().from, own(), contents().includes(mine)]).toEqual(['file', [], true]);
+    const keptOf = () => names().filter((n) => n.startsWith('neonfx-state.unsaved-0123456789ab.original-') && text(n) === mine).length;
+    // Also when it is a copy that holds it.
+    for (const from of ['file', 'copy']) {
+      for (const n of names()) if (n.startsWith('neonfx-state.unsaved-0123456789ab')) rmSync(path(n));
+      writeFileSync(path(name), mine);
+      if (from === 'copy') rmSync(path(MAIN));
+      expect([open().load().from, own(), keptOf()]).toEqual([from, [], 1]);
+    }
     expect(contents()).toContain(unsavedText);
   });
 
