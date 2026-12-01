@@ -151,7 +151,8 @@ function account({ account: a }: HealthInput): [HealthState, string] {
 function save({ save: s, now }: HealthInput): [HealthState, string] {
   if (!s) return ['unknown', 'Kept in this browser'];
   if (s.error) return ['fail', `The state is not saved: ${s.error}`];
-  if (!(s.at > 0)) return ['unknown', 'Nothing was saved yet'];
+  // What happened to the saved state at the start is shown at once, and not after the first save.
+  if (!(s.at > 0)) return s.problem ? ['warn', s.problem] : ['unknown', 'Nothing was saved yet'];
   if (!fresh(s.at, now, SAVE_AGE)) return ['fail', `The state was last saved on ${when(s.at)}`];
   return s.problem ? ['warn', s.problem] : ['ok', `Saved ${ago(now - s.at)} ago`];
 }

@@ -198,6 +198,7 @@ it('a bot whose state file is gone goes on with the account of the good copy, an
   const s = await start(MESSAGES);
   expect([s.account.balance, s.account.trades, s.positions.map((p) => p.id)]).toEqual([before.account.balance, 1, [before.account.positions[0].id]]);
   const restored = 'The saved state is missing. Restored from neonfx-state.good.json of ';
+  expect(check(s, 'save')).toMatchObject({ state: 'warn', text: expect.stringContaining(restored) }); // at once, before the first save
   expect([output.includes(`[ERR] ${restored}`), output.includes(`SENT NEONFX · ${restored}`)]).toEqual([true, true]);
   await stop('SIGTERM');
   expect(trades(onDisk())).toEqual(trades(before));
