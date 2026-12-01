@@ -550,6 +550,21 @@ describe('when the state file and its copy are both valid', () => {
     }
   });
 
+  it('while it waits, what is damaged is kept and named as well', () => {
+    put(file, newer, T1);
+    put(copyFile(), traded(other, 1), T2);
+    const cut = JSON.stringify({ account: traded(newer), savedAt: T2 }).slice(0, -2);
+    writeFileSync(`${file}.tmp`, cut);
+    const before = files();
+    for (let k = 0; k < 2; k++) {
+      const got = open().load();
+      const [aside, ...more] = kept('unreadable');
+      expect([got.from, more, text(join(dir, aside)), originals().length]).toEqual(['unclear', [], cut, 2]);
+      expect([got.problem.includes("; neonfx-state.json.tmp can't be used ("), got.problem.includes(`, ${aside}. Stop the bot`)]).toEqual([true, true]);
+      expect(files()).toMatchObject(before);
+    }
+  });
+
   it('a finished write that only missed its name counts as well: the newest one is used, or it waits', () => {
     const write = () => `${file}.tmp`;
     const cases: [AccountState, number, string][] = [
