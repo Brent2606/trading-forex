@@ -201,7 +201,9 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
 * **Terug naar een oudere versie van de bot en daarna weer vooruit:** een oudere versie schrijft
   geen volgnummers. Verplaats daarom, voordat je weer vooruitgaat, alle bestanden `neonfx-state*`
   behalve `neonfx-state.json` naar een andere map. Anders wacht de bot op jou. Bij de eerste
-  update staat er alleen een `neonfx-state.json` zonder volgnummers. Dan hoef je niets te doen.
+  update vanaf een versie zonder volgnummers en zonder kopie hoef je niets te doen als er alleen
+  een `neonfx-state.json` staat. Staat er ook nog een complete `neonfx-state.json.tmp` met andere
+  inhoud, bijvoorbeeld na een oude harde stop, dan kan de bot bij de eerste start op jou wachten.
 * **Bewust opnieuw beginnen of een oudere back-up terugzetten:** stop de bot en verplaats alle
   bestanden `neonfx-state*` naar een andere map. Zet daarna, als je een back-up wilt gebruiken,
   alleen die terug als `neonfx-state.json`. Vervang je alleen het hoofdbestand, dan kan de bot de
