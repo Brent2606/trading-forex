@@ -20,7 +20,7 @@ const fine = (): HealthInput => ({
   broker: { name: 'cTrader', connected: true, demo: true, mirror: false, error: '', nextTry: 0 },
   prices: { last: NOW - 3000, open: true, closedReason: null },
   lab: { running: true, perMinute: 900, data: { kind: 'real', pairs: 16, provisional: false, retest: 0, lastBar: NOW - 60 * MIN }, error: '', skipped: [] },
-  autopilot: { enabled: true, active: 2, probation: 3 },
+  autopilot: { enabled: true, active: 2, probation: 3, benched: 4 },
   account: { open: 2, unpriced: [], locked: '', risk: { usd: 50, pct: 0.5, withoutStop: 0 } },
   save: { at: NOW - 20_000, error: '', problem: '' },
 });
@@ -69,7 +69,7 @@ describe('the checks of the bot on itself', () => {
     ['the search has not reported', 'lab', 'unknown', { lab: { data: null } }, /not reported/],
     ['the search stands still', 'lab', 'warn', { lab: { perMinute: 0 } }, /no rule was tested/],
     ['the speed of the search is not a number', 'lab', 'warn', { lab: { perMinute: NaN } }, /no rule was tested/],
-    ['auto-trading is off', 'autopilot', 'warn', { autopilot: { enabled: false } }, /off \(2 active, 3 on probation\)/],
+    ['auto-trading is off', 'autopilot', 'warn', { autopilot: { enabled: false } }, /off \(2 active, 3 on probation, 4 benched\)/],
     ['trading waits for prices, so the autopilot waits too', 'autopilot', 'warn', { prices: { open: false, closedReason: 'No connection with cTrader: trading waits until prices return' } }, /waits for prices \(2 active/],
     ['trading is locked for today', 'autopilot', 'warn', { account: { locked: 'daily loss' } }, /locked trading for today: daily loss/],
     ['there is no strategy', 'autopilot', 'unknown', { autopilot: { active: 0, probation: 0 } }, /no strategy yet/],
@@ -112,6 +112,10 @@ describe('the checks of the bot on itself', () => {
   it('take the worst as the whole, and know nothing without any check', () => {
     const of = (...s: HealthState[]) => worst(s.map((state) => ({ id: 'lab', label: '', state, text: '' })));
     expect([of(), of('ok'), of('ok', 'unknown'), of('unknown', 'warn', 'ok'), of('warn', 'fail', 'ok')]).toEqual(['unknown', 'ok', 'unknown', 'warn', 'fail']);
+  });
+
+  it('count the strategies that trade, and those that were stopped for good', () => {
+    expect(item('autopilot', {}).text).toBe('Auto-trading is on: 2 active, 3 on probation, 4 benched');
   });
 
   it('say how much is at risk, and that nothing is without open positions', () => {

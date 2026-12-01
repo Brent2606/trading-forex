@@ -25,7 +25,8 @@ export interface HealthInput {
     error: string;
     skipped: readonly string[];
   };
-  autopilot: { enabled: boolean; active: number; probation: number };
+  /** `benched`: stopped for good on their own results. */
+  autopilot: { enabled: boolean; active: number; probation: number; benched: number };
   account: { open: number; unpriced: readonly string[]; locked: string; risk: OpenRisk };
   /** Null where the state is not saved to a file. */
   save: { at: number; error: string; problem: string } | null;
@@ -129,7 +130,7 @@ function lab({ lab: l }: HealthInput): [HealthState, string] {
 }
 
 function autopilot({ autopilot: a, account: c, prices: p }: HealthInput): [HealthState, string] {
-  const strategies = `${a.active} active, ${a.probation} on probation`;
+  const strategies = `${a.active} active, ${a.probation} on probation, ${a.benched} benched`;
   if (!a.enabled) return ['warn', `Auto-trading is off (${strategies})`];
   if (c.locked) return ['warn', `The risk guard has locked trading for today: ${c.locked}`];
   if (p.closedReason) return ['warn', `Auto-trading is on, but waits for prices (${strategies})`];

@@ -974,6 +974,7 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
         enabled: autopilot?.state.config.enabled ?? false,
         active: trading.filter((d) => d.status === 'active').length,
         probation: trading.filter((d) => d.status === 'probation').length,
+        benched: autopilot?.state.blacklist.length ?? 0,
       },
       account: { open: engine.state.positions.length, unpriced: engine.unpriced(), locked: engine.state.guard.enabled && engine.state.day.locked ? engine.state.day.lockReason : '', risk },
       save: null,

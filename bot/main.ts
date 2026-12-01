@@ -650,6 +650,7 @@ async function main(): Promise<void> {
         enabled: apState.config.enabled,
         active: live.filter((d) => d.status === 'active').length,
         probation: live.filter((d) => d.status === 'probation').length,
+        benched: apState.blacklist.length,
       },
       account: {
         open: engine.state.positions.length,
