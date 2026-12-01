@@ -258,10 +258,13 @@ describe('closing everything at the daily loss limit', () => {
     const s = setup({ enabled: false });
     ok(s.engine.submit(buy({ units: 150_000, slPips: null, tpPips: null })));
     ok(s.engine.submit(buy({ symbol: 'GBPUSD', units: 80_000, slPips: null, tpPips: null })));
-    s.m.set('GBPUSD', 1.27); // the largest loss, and then its price is gone
+    s.m.set('GBPUSD', 1.25); // the largest loss, and then its price is gone
     s.engine.onTick();
+    expect(s.engine.state.positions).toHaveLength(2);
     s.m.broken.set('GBPUSD', null);
-    s.m.set('EURUSD', 1.065);
+    s.m.set('EURUSD', 1.087);
+    const [eur, gbp] = s.engine.state.positions.map((p) => s.engine.floating(p));
+    expect(gbp).toBeLessThan(eur);
     s.engine.onTick();
     expect(s.engine.state.history.map((t) => [t.symbol, t.reason])).toEqual([['EURUSD', 'stopout']]);
     expect(s.engine.state.positions.map((p) => p.symbol)).toEqual(['GBPUSD']);
