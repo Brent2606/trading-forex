@@ -5,7 +5,9 @@ import { DEFAULT_LAB, Lab, validateLessonOnHistory, type Dataset, type Evaluatio
 /** Messages into the lab host (a Web Worker in the browser, in-process in the 24/7 bot). */
 export type LabIn =
   | { type: 'init'; seed: number; commission: number; hof: Evaluation[]; stats: Partial<LabStats>; blacklist: string[]; hofSize?: number }
-  | { type: 'data'; datasets: Dataset[]; kind: 'sim' | 'real'; label: string; source?: string; provisional?: boolean }
+  | { type: 'data'; datasets: Dataset[]; kind: 'sim' | 'real'; label: string; source?: string; provisional?: boolean; change?: number }
+  /** The account's commission, when it has changed: it is part of every score (Lab.configure). */
+  | { type: 'settings'; commission: number; change?: number }
   | { type: 'run'; on: boolean; duty?: number }
   | { type: 'ban'; ids: string[] }
   /** The strategies that trade: the lab keeps a score of each on the data in use (Lab.watch). */
@@ -13,7 +15,11 @@ export type LabIn =
   | { type: 'validate'; req: number; lesson: Lesson; genomes: Genome[] };
 
 export type LabOut =
-  | { type: 'progress'; stats: LabStats; hof: Evaluation[]; saved: Evaluation[]; watched: Evaluation[]; running: boolean; rate: number }
+  /**
+   * `change` is the number of the last `data` or `settings` message the lab has taken in (0 =
+   * none had one). Scores in a message with an older number are from before a later change.
+   */
+  | { type: 'progress'; stats: LabStats; hof: Evaluation[]; saved: Evaluation[]; watched: Evaluation[]; running: boolean; rate: number; change: number }
   | { type: 'validated'; req: number; ok: boolean; detail: string };
 
 /** What a lesson check is told when the real prices did not come in time. */
@@ -30,7 +36,7 @@ export const NO_REAL_HISTORY = 'No real price history to check against yet: not 
  */
 export function createLabHost(post: (m: LabOut) => void, slice = 250, lessonWait = 10 * 60_000): (m: LabIn) => void {
   let lab = new Lab(1);
-  let commission = DEFAULT_LAB.commissionPerLot;
+  let change = 0;
   let running = false;
   let duty = 0.6;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -42,7 +48,7 @@ export function createLabHost(post: (m: LabOut) => void, slice = 250, lessonWait
   /** Lesson checks that came in on stand-in prices. */
   const waiting = new Set<Check>();
   const validate = (m: Check) => {
-    const r = validateLessonOnHistory(m.genomes, lab.data(), commission, (ctx) => lessonMatches(m.lesson.key, ctx));
+    const r = validateLessonOnHistory(m.genomes, lab.data(), lab.scoreSettings(), (ctx) => lessonMatches(m.lesson.key, ctx));
     post({ type: 'validated', req: m.req, ...r });
   };
   const check = (m: Check) => {
@@ -59,7 +65,8 @@ export function createLabHost(post: (m: LabOut) => void, slice = 250, lessonWait
   const progress = () => {
     const now = Date.now();
     while (recent.length && now - recent[0] > 60_000) recent.shift();
-    post({ type: 'progress', stats: { ...lab.stats }, hof: lab.hof(), saved: lab.saved(), watched: lab.watched(), running, rate: recent.length });
+    lab.checkSettings(); // first, so the stats and the lists below are of the same moment
+    post({ type: 'progress', stats: { ...lab.stats }, hof: lab.hof(), saved: lab.saved(), watched: lab.watched(), running, rate: recent.length, change });
     lastPost = now;
   };
 
@@ -81,7 +88,6 @@ export function createLabHost(post: (m: LabOut) => void, slice = 250, lessonWait
     switch (m.type) {
       case 'init':
         lab = new Lab(m.seed, { ...DEFAULT_LAB, commissionPerLot: m.commission, ...(m.hofSize ? { hofSize: m.hofSize } : {}) });
-        commission = m.commission;
         lab.restore(m.hof ?? [], m.stats);
         for (const id of m.blacklist ?? []) lab.ban(id);
         lab.watch(watching);
@@ -89,12 +95,18 @@ export function createLabHost(post: (m: LabOut) => void, slice = 250, lessonWait
         break;
       case 'data':
         lab.setData(m.datasets, m.kind, m.label, m.source, m.provisional);
+        change = m.change ?? change;
         progress();
         if (!lab.stats.provisional) {
           const ready = [...waiting];
           waiting.clear();
           ready.forEach(validate);
         }
+        break;
+      case 'settings':
+        lab.configure({ commissionPerLot: m.commission });
+        change = m.change ?? change;
+        progress();
         break;
       case 'run':
         running = m.on;

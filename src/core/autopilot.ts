@@ -59,8 +59,8 @@ export interface Deployment {
   /** What history promised when the strategy was deployed. */
   expected: { valMeanR: number; holdMeanR: number; score: number; robust: boolean };
   /**
-   * The data `expected` was scored on (see dataOf). Missing on a strategy deployed before this
-   * was recorded: its old score then compares with nothing.
+   * The data and settings `expected` was scored with (see dataOf). Missing on a strategy
+   * deployed before this was recorded: its old score then compares with nothing.
    */
   scoredOn?: string;
   since: number;
@@ -414,7 +414,8 @@ export class Autopilot {
   }
 
   /**
-   * The score a deployed strategy has on the given data, or null when there is none.
+   * The score a deployed strategy has on the given data, or null when there is none. "Data" is
+   * what dataOf tells apart: the prices and the settings a score is made with.
    *
    * A score compares only with a score made on the same data. So this is the score the lab made
    * for the strategy on that data (`scored`). Failing that, it is the score the strategy was
