@@ -259,8 +259,9 @@ Daarom gelden deze regels:
    van die ronde is.
 2. **Eén periode hoort bij één ronde.** Na de uitslag is de kluis open en voortaan ontwikkeldata.
    Alleen een bevestiging (2.6) toetst dezelfde regels opnieuw, op een **nieuwe** periode.
-3. **Een vast foutbudget:** hooguit vier rondes van 1,25%, samen 5% (zie ook 2.5). Een bevestiging kost geen extra
-   budget, want die komt alleen na een geslaagde ronde, en beide perioden moeten slagen.
+3. **Een vast foutbudget:** hooguit vier rondes van 1,25%, samen 5% (zie ook 2.5). Een bevestiging
+   kost geen extra budget, want die komt alleen na een geslaagde ronde, en beide perioden moeten
+   slagen.
 4. **Alles telt.** Een gestopte, mislukte of ongeldige ronde gebruikt ook haar periode en haar deel
    van het budget. Alle acht regels blijven meetellen, ook als de autopilot ze uitzet.
 5. **Nooit opnieuw na een fout.** Zit er een fout in de data of berekening nadat een uitslag bekend
