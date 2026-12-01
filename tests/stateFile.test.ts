@@ -3,8 +3,10 @@ import type * as Fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { continues } from '../bot/accountOrder';
 import { soon, StateFile } from '../bot/stateFile';
 import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, parseState, TradingEngine, type AccountState, type ClosedTrade } from '../src/core/account';
+import { Rng } from '../src/core/rng';
 import { load, loadValid, save } from '../src/core/storage';
 import { FakeMarket } from './helpers';
 
@@ -591,6 +593,52 @@ describe('when the state file and its copy are both valid', () => {
       expect([s.save({ account: traded(traded(base)) }), text(join(dir, aside))]).toEqual([true, cut]);
       expect(open().load()).toMatchObject({ from: 'file', data: { account: traded(traded(base)) } });
     }
+  });
+
+  it('300 power cuts at any moment, with a clock that jumps: it never has to wait, and loses nothing that was saved', () => {
+    const rng = new Rng(11);
+    const m = new FakeMarket();
+    const seen = { new: 0, file: 0, copy: 0, unclear: 0, inLoad: 0 };
+    /** The last account that was reported as saved, and the account when the power went out. */
+    let saved = freshState(DEFAULT_SETTINGS, { ...DEFAULT_GUARD, enabled: false });
+    let memory = saved;
+    for (let run = 0; run < 300; run++) {
+      Object.assign(disk, { steps: 0, cutAt: 1 + Math.floor(rng.next() * 60) });
+      const s = open(600_000);
+      let got: ReturnType<typeof s.load>;
+      try {
+        got = s.load();
+      } catch (e) {
+        expect(String(e)).toContain('the power is out');
+        seen.inLoad++;
+        continue;
+      }
+      seen[got.from]++;
+      const loaded = (got.data.account as AccountState | undefined) ?? freshState(DEFAULT_SETTINGS, { ...DEFAULT_GUARD, enabled: false });
+      // Everything that was saved, and nothing that never happened.
+      expect([run, got.from === 'unclear', got.from === 'new' && saved.nextId > 1001, continues(loaded, saved), continues(memory, loaded)]).toEqual([run, false, false, true, true]);
+      const e = new TradingEngine(JSON.parse(JSON.stringify(loaded)) as AccountState, m);
+      saved = memory = loaded;
+      while (disk.steps < disk.cutAt) {
+        clock += Math.round((rng.next() - 0.45) * 4_000_000);
+        m.t += 60_000;
+        m.set('EURUSD', 1.1 + (rng.next() - 0.5) / 100);
+        e.onTick();
+        const roll = rng.next();
+        const [p] = e.state.positions;
+        if (roll < 0.4) e.submit({ symbol: 'EURUSD', side: roll < 0.2 ? 'buy' : 'sell', units: 3000, type: 'market', slPips: 30, trailPips: roll < 0.1 ? 20 : null });
+        else if (roll < 0.55) e.submit({ symbol: 'EURUSD', side: 'buy', units: 1000, type: 'limit', price: m.quote('EURUSD')!.bid * 0.998, slPips: 20 });
+        else if (roll < 0.7 && p) e.close(p.id, p.units > 1000 ? 1000 : undefined);
+        else if (roll < 0.8 && p) e.modify(p.id, { tp: null });
+        else if (roll < 0.9 && e.state.orders.length) e.cancelOrder(e.state.orders[0].id);
+        memory = JSON.parse(JSON.stringify(e.state)) as AccountState;
+        if (s.save({ account: e.state })) saved = memory;
+        else expect(s.error).toContain('the power is out');
+      }
+    }
+    // It really got into all of that, and the account has lived through it.
+    expect([seen.unclear, seen.file > 100, seen.copy > 5, seen.inLoad > 5, memory.history.length > 300]).toEqual([0, true, true, true, true]);
+    expect(kept('original').length).toBeGreaterThan(5);
   });
 
   it('a time that can not be one is not a time, and breaks nothing', () => {
