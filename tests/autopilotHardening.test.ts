@@ -415,9 +415,26 @@ describe('lessons and what history says about them now', () => {
     const busy = s.ap.recheckLessons(A);
     s.m.t = s.l().createdAt + 22 * DAY;
     await s.ap.recheckLessons(A);
-    answer({ ok: true, detail: '', on: A });
+    answer({ ok: false, refuted: true, detail: 'too late', on: A });
     await busy;
-    expect(s.l().status).toBe('expired');
+    expect(s.l()).toMatchObject({ status: 'expired', detail: 'Live: x' });
+    expect(s.logs.filter((l) => l.includes('drops a lesson'))).toEqual([]);
+  });
+
+  it('are checked one after another, however often it is asked', async () => {
+    const answers: ((r: LessonCheck & { on?: string }) => void)[] = [];
+    const s = withLesson(lesson(), () => new Promise((r) => void answers.push(r)));
+    s.ap.state.lessons.push(lesson({ id: 'vol:2', key: { f: 'vol', v: 2 } }), lesson({ id: 'trend:false', key: { f: 'trend', v: false } }));
+    const rounds = [s.ap.recheckLessons(A), s.ap.recheckLessons(A), s.ap.recheckLessons(A)];
+    for (let n = 1; n <= 3; n++) {
+      expect(answers).toHaveLength(n);
+      void s.ap.recheckLessons(A);
+      answers[n - 1]({ ok: true, detail: '', on: A });
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    await Promise.all(rounds);
+    expect(s.asked).toEqual(['vol:1', 'vol:2', 'trend:false']);
+    expect(s.ap.state.lessons.every((l) => l.check?.on === A)).toBe(true);
   });
 
   it('about the spread go by paper trades only: history has no spreads', async () => {
@@ -690,7 +707,8 @@ describe('what history promised, what it says now, and what the paper account sh
     const entry = (tf?: 'H1' | 'H4') => ({ ...again.ap.state.journal[0], ...(tf ? { tf } : {}) });
     for (const [on, n] of [['H1', 3], ['H4', 2]] as const) {
       const other = setup({ tf: on });
-      other.ap.state.journal = [entry('H1'), entry('H1'), entry('H4'), entry()];
+      // Trades of another strategy never count.
+      other.ap.state.journal = [entry('H1'), entry('H1'), entry('H4'), entry(), { ...entry('H1'), dep: genomeId(rsi) }, { ...entry('H4'), dep: genomeId(rsi) }];
       other.ap.sync([scoreOf(donchian, 1)]);
       expect(other.ap.state.deployments[0].live.n).toBe(n);
     }

@@ -241,7 +241,8 @@ NEONFX_CTRADER_ACCOUNT=<rekeningnummer, optioneel: anders het eerste demo-accoun
   pauze. Hij heeft dan geen koersen, opent en sluit niets en laat open posities staan zoals ze
   zijn. Hij probeert het na 1, 2, 5 en 10 minuten opnieuw en daarna elk kwartier. De bot schakelt
   nooit over op de simulator: nagemaakte koersen zouden echte papieren trades openen en sluiten.
-  Zonder ingestelde broker gebruikt de bot de simulator, net als voorheen. Op `/` staat tijdens
+  Is van de twee cTrader-gegevens (client id en client secret) er maar één ingevuld, dan pauzeert
+  hij ook. Zonder ingestelde broker gebruikt de bot de simulator, net als voorheen. Op `/` staat tijdens
   een pauze de gewone statuspagina; daarna verschijnt de terminal weer.
 * **Onderweg:** valt de verbinding weg of komen er twee minuten geen koersen, dan wacht het
   handelen. Eerst worden de gemiste candles opgehaald, en pas als die er allemaal zijn handelt
@@ -402,6 +403,10 @@ copy of its data, see the comment in `scripts/trial-broker.mjs`.
 * **The real cTrader connection, the server and running 24/7 are not tested here.** The tests
   use made-up brokers. If the real history fails the checks, the lab keeps its current data (or
   stays temporary) and says so under *History*.
+* **Without any broker setting the bot runs on the simulator, with the same account.** When the
+  settings get lost (for instance an empty `.env`), an account that was traded on real prices
+  goes on with made-up ones. The *Prices* check then says "Simulated prices", but the bot does
+  not stop by itself.
 * **Stops only work while there are prices**, and the paper account has no swap, requotes or
   partial fills. Every pair uses one conversion rate for its whole history.
 * **After a damaged state file** the trades since the last good copy (at most an hour) are lost
