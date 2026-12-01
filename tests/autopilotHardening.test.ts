@@ -686,6 +686,14 @@ describe('what history promised, what it says now, and what the paper account sh
     // Three more losses make seven in a row.
     trades(again.ap, back, 3, -0.31);
     expect([back.status, back.note]).toEqual(['benched', 'Benched: 7 losses in a row']);
+    // On other bars it is another strategy; what it did on these counts again on these.
+    const entry = (tf?: 'H1' | 'H4') => ({ ...again.ap.state.journal[0], ...(tf ? { tf } : {}) });
+    for (const [on, n] of [['H1', 3], ['H4', 2]] as const) {
+      const other = setup({ tf: on });
+      other.ap.state.journal = [entry('H1'), entry('H1'), entry('H4'), entry()];
+      other.ap.sync([scoreOf(donchian, 1)]);
+      expect(other.ap.state.deployments[0].live.n).toBe(n);
+    }
     // A rule without a past starts with nothing.
     const fresh = setup();
     fresh.ap.sync([scoreOf(rsi, 1)]);
@@ -727,6 +735,12 @@ describe('a signal whose moment has passed', () => {
       const s = run(minutes, true);
       expect(s.engine.state.positions).toHaveLength(1);
       expect(s.ap.state.counters).toMatchObject({ signals: 1, orders: 1, skipped: 0 });
+      // The trade knows on which bars it was made, also once it is closed.
+      const { id } = s.engine.state.positions[0];
+      expect(s.ap.state.owned[String(id)].tf).toBe('H1');
+      s.ap.config.tf = 'H4';
+      expect(s.engine.close(id, undefined, 'signal').ok).toBe(true);
+      expect(s.ap.state.journal.map((j) => j.tf)).toEqual(['H1']);
     }
   });
 

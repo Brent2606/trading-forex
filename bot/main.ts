@@ -215,7 +215,8 @@ async function main(): Promise<void> {
   let sim = null as MarketSim | null;
   let oanda = null as Connection['oanda'];
   let ctrader = null as CTraderMarket | null;
-  const useCtrader = !!(env.NEONFX_CTRADER_CLIENT_ID && env.NEONFX_CTRADER_CLIENT_SECRET);
+  // Also when only one of them is set: a forgotten value must not put the account on simulated prices.
+  const useCtrader = !!(env.NEONFX_CTRADER_CLIENT_ID || env.NEONFX_CTRADER_CLIENT_SECRET);
   const brokers = [...(env.NEONFX_OANDA_TOKEN ? ['OANDA'] : []), ...(useCtrader ? ['cTrader'] : [])].join(' or ');
   const connectOanda = async (token: string): Promise<Connection> => {
     const client = new OandaClient(resolveBaseUrl(env.NEONFX_OANDA_URL), token);
@@ -227,12 +228,13 @@ async function main(): Promise<void> {
     return { market, oanda: { client, account, market }, ctrader: null };
   };
   const connectCtrader = async (): Promise<Connection> => {
+    if (!env.NEONFX_CTRADER_CLIENT_ID || !env.NEONFX_CTRADER_CLIENT_SECRET) throw new Error('Set both NEONFX_CTRADER_CLIENT_ID and NEONFX_CTRADER_CLIENT_SECRET');
     const tokens = loadCtraderTokens();
     if (!tokens) throw new Error('No cTrader tokens: set NEONFX_CTRADER_ACCESS_TOKEN and NEONFX_CTRADER_REFRESH_TOKEN');
     log('Connecting to cTrader demo account: loading real price history (this takes a minute)...');
     const market = await CTraderMarket.create({
-      clientId: env.NEONFX_CTRADER_CLIENT_ID ?? '',
-      clientSecret: env.NEONFX_CTRADER_CLIENT_SECRET ?? '',
+      clientId: env.NEONFX_CTRADER_CLIENT_ID,
+      clientSecret: env.NEONFX_CTRADER_CLIENT_SECRET,
       tokens,
       account: env.NEONFX_CTRADER_ACCOUNT,
       url: env.NEONFX_CTRADER_URL,

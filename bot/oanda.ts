@@ -14,7 +14,7 @@ import type { Candle, Timeframe } from '../src/core/candles';
 import { ACCOUNT_CCY, CURRENCIES, getInstrument, INSTRUMENTS, type Ccy } from '../src/core/instruments';
 import { convert, type MidLookup, type Quote } from '../src/core/rates';
 import { isFxOpen } from '../src/core/time';
-import { addPrice, buildSeries, lastBarBefore, repairSeries, type PairSeries } from './bars';
+import { addPrice, buildSeries, joinsUp, jointOf, repairSeries, type PairSeries } from './bars';
 import { brokerClosedReason, type BotMarket } from './feed';
 
 export const OANDA_PRACTICE = 'https://api-fxpractice.oanda.com';
@@ -228,10 +228,10 @@ export class OandaMarket implements BotMarket {
     try {
       const fixed: { symbol: string; hours: Candle[]; minutes: Candle[] }[] = [];
       for (const { symbol } of INSTRUMENTS) {
-        const from = lastBarBefore(this.candles[symbol].H1, this.missedFrom);
-        const count = Math.min(5000, Math.ceil((Date.now() - from) / 3_600_000) + 1);
-        const hours = (await this.client.candles(toOanda(symbol), 'H1', count)).filter((c) => c.t >= from);
-        if (hours[0]?.t !== from) throw new OandaError(`OANDA returned no ${symbol} bar of ${new Date(from).toISOString()}`, 0);
+        const joint = jointOf(this.candles[symbol].H1, this.missedFrom);
+        const count = Math.min(5000, Math.ceil((Date.now() - joint.from) / 3_600_000) + 1);
+        const hours = (await this.client.candles(toOanda(symbol), 'H1', count)).filter((c) => c.t >= joint.from);
+        if (!joinsUp(hours, joint)) throw new OandaError(`the ${symbol} bars do not join up with those in use, which end at ${new Date(joint.last).toISOString()}`, 0);
         fixed.push({ symbol, hours, minutes: await this.client.candles(toOanda(symbol), 'M1', this.m1Bars) });
       }
       // Prices are asked for every second, so those in use are newer than the bars.

@@ -107,6 +107,8 @@ export interface JournalEntry {
   net: number;
   reason: string;
   ctx: TradeContext;
+  /** The timeframe of the strategy's bars (missing in older entries). */
+  tf?: Timeframe;
 }
 
 export type LessonKey = { f: 'session'; v: number } | { f: 'vol'; v: number } | { f: 'trend'; v: false } | { f: 'spread'; v: true };
@@ -143,7 +145,7 @@ export interface AutopilotState {
   config: AutopilotConfig;
   deployments: Deployment[];
   retired: Deployment[];
-  owned: Record<string, { dep: string; ctx: TradeContext }>;
+  owned: Record<string, { dep: string; ctx: TradeContext; tf?: Timeframe }>;
   /** Why each autopilot trade was taken, by position id (newest NOTES_CAP kept). */
   notes: Record<string, TradeNote>;
   journal: JournalEntry[];
@@ -469,10 +471,12 @@ export class Autopilot {
   /**
    * What a rule did in the paper account before, as far back as the journal goes. A rule that
    * comes back keeps it: otherwise its losses would be forgotten every time it was swapped out.
+   * On bars of another length the same rule is another strategy, so those trades don't count.
+   * Entries of before the timeframe was noted do.
    */
   private recordOf(id: string): LiveStats {
     const live = emptyLive();
-    for (const j of this.state.journal) if (j.dep === id) addLive(live, j.r, j.net);
+    for (const j of this.state.journal) if (j.dep === id && (j.tf === undefined || j.tf === this.config.tf)) addLive(live, j.r, j.net);
     return live;
   }
 
@@ -695,7 +699,7 @@ export class Autopilot {
         continue;
       }
       this.state.counters.orders++;
-      this.state.owned[String(r.value.id)] = { dep: d.id, ctx };
+      this.state.owned[String(r.value.id)] = { dep: d.id, ctx, tf: this.config.tf };
       this.addNote(r.value.id, {
         dep: d.id,
         desc: d.desc,
@@ -798,6 +802,7 @@ export class Autopilot {
       net: t.net,
       reason: t.reason,
       ctx: own.ctx,
+      ...(own.tf ? { tf: own.tf } : {}),
     });
     if (this.state.journal.length > JOURNAL_CAP) this.state.journal.splice(0, this.state.journal.length - JOURNAL_CAP);
     if (dep) {

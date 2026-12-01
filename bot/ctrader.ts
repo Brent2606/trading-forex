@@ -18,7 +18,7 @@ import { MAX_HOLE, MAX_MISSING, seriesProblem } from '../src/core/dataQuality';
 import { getInstrument, INSTRUMENTS } from '../src/core/instruments';
 import type { MidLookup, Quote } from '../src/core/rates';
 import { isFxOpen } from '../src/core/time';
-import { addPrice, buildSeries, lastBarBefore, repairSeries, type PairSeries } from './bars';
+import { addPrice, buildSeries, joinsUp, jointOf, repairSeries, type PairSeries } from './bars';
 import { brokerClosedReason, type BotMarket } from './feed';
 
 export const CTRADER_DEMO = 'wss://demo.ctraderapi.com:5036';
@@ -526,14 +526,15 @@ export class CTraderMarket implements BotMarket {
       started = Date.now();
       fixed.length = 0;
       for (const info of this.symbols.values()) {
-        // From the bar in which the prices stopped. Cut short then, it has to come from the broker as well.
-        const from = lastBarBefore(this.candles[info.symbol].H1, this.missedFrom);
-        const want = Math.ceil((Date.now() - from) / HOUR) + 1;
+        // The bar in which the prices stopped was cut short, so it is fetched as well.
+        const joint = jointOf(this.candles[info.symbol].H1, this.missedFrom);
+        const want = Math.ceil((Date.now() - joint.from) / HOUR) + 1;
         const at = Date.now();
         const bars = await this.bars(info, PERIOD.H1, want, Math.min(35 * DAY, want * HOUR), Math.ceil(want / 840));
-        const hours = bars.filter((c) => c.t >= from);
-        // Without that bar the answer does not join up with the bars in use.
-        if (hours[0]?.t !== from) throw new CTraderError(`cTrader returned no ${info.symbol} bar of ${new Date(from).toISOString()}`, 'MISSING_BARS');
+        const hours = bars.filter((c) => c.t >= joint.from);
+        if (!joinsUp(hours, joint)) {
+          throw new CTraderError(`the ${info.symbol} bars from cTrader do not join up with those in use, which end at ${new Date(joint.last).toISOString()}`, 'MISSING_BARS');
+        }
         fixed.push({ symbol: info.symbol, hours, minutes: await this.bars(info, PERIOD.M1, this.cfg.m1Bars ?? 1440, 2 * DAY, 6), at });
       }
       // When an hour ended meanwhile, some of its bars were fetched before they were complete.

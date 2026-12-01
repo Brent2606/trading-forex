@@ -339,6 +339,23 @@ describe('the cTrader connection', () => {
     expect(m.series(last, 'H1').at(-1)).toMatchObject({ c: expect.closeTo(Broker.price(Date.now(), H), 6), h: 1.17 });
   });
 
+  it('goes on after the weekend, also when a last price made a bar that the broker does not have', async () => {
+    vi.setSystemTime(Date.UTC(2026, 10, 27, 21, 59)); // Friday: the market closes at 22:00 UTC
+    const b = new Broker();
+    m = await connect(b);
+    b.tick();
+    expect(m.isOpen()).toBe(true);
+    await vi.advanceTimersByTimeAsync(MIN + 1000);
+    b.tick(1.105); // just after the close
+    expect(times(m).at(-1)).toBe(22);
+    expect([m.isOpen(), m.closedReason()]).toEqual([false, null]);
+    await vi.advanceTimersByTimeAsync(2 * 24 * H + 3000); // Sunday 22:00 UTC
+    expect(new Date().getUTCDay()).toBe(0);
+    await back(b);
+    expect([m.isOpen(), m.closedReason(), b.sockets.length]).toEqual([true, null, 1]);
+    expect(m.series('EURUSD', 'H1').at(-1)!.t).toBe(Date.UTC(2026, 10, 29, 22));
+  });
+
   it('asks for nothing again while prices keep coming, however little they change', async () => {
     const b = new Broker();
     m = await connect(b);

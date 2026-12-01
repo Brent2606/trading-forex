@@ -29,11 +29,29 @@ export function addPrice(s: PairSeries, t: number, price: number, vol: number): 
   }
 }
 
-/** The start of the bar in which the prices stopped: the newest one that began no later than `stopped`. */
-export function lastBarBefore(own: readonly Candle[], stopped: number): number {
+/** Bars that are fetched once more, before the one in which the prices stopped. */
+const OVERLAP = 5;
+
+/** Where the fetched bars have to begin, and the bar in which the prices stopped. */
+export interface Joint {
+  from: number;
+  last: number;
+}
+
+/**
+ * The joint between the bars in use and the ones to fetch, when prices stopped at `stopped`.
+ * The answer begins some bars earlier and joins up when it holds one of those (joinsUp). It
+ * need not be the very last one: a price just after the market closed makes a bar that the
+ * broker does not have, and the bot would wait for that bar forever.
+ */
+export function jointOf(own: readonly Candle[], stopped: number): Joint {
   let i = own.length - 1;
   while (i > 0 && own[i].t > stopped) i--;
-  return own[i].t;
+  return { from: own[Math.max(0, i - OVERLAP)].t, last: own[i].t };
+}
+
+export function joinsUp(fetched: readonly Candle[], joint: Joint): boolean {
+  return fetched.some((c) => c.t >= joint.from && c.t <= joint.last);
 }
 
 /**
