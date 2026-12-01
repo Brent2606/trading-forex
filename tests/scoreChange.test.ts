@@ -132,6 +132,25 @@ describe('a lesson, when the prices or settings that scores are made with change
     expect(again.logs.filter((l) => l === 'AUTOPILOT drops a lesson: a lesson. For a day it could not be checked on the prices and costs of now')).toHaveLength(3);
   });
 
+  it('one that is sure again because the earlier prices and settings are back, gets a whole day the next time', () => {
+    // The lab never answers, so only what is known already counts.
+    const s = withLessons([lesson()], { validate: () => new Promise(() => {}) });
+    const [l] = s.ap.state.lessons;
+    const look = (on: string | undefined, hours: number) => {
+      s.now.on = on;
+      s.m.t += hours * H;
+      void s.ap.recheckLessons();
+      return [l.status, l.unsure];
+    };
+    expect(look(B, 1)).toEqual(['active', s.m.t]);
+    expect(look(A, 1)).toEqual(['active', undefined]);
+    expect(look(A, 48)).toEqual(['active', undefined]);
+    expect(look(C, 1)).toEqual(['active', s.m.t]);
+    const began = s.m.t;
+    expect(look(undefined, 23)).toEqual(['active', began]);
+    expect(look(B, 1)).toEqual(['expired', began]);
+  });
+
   it('one that is sure goes before one that is not, so the reason is the sure one', () => {
     const s = withLessons([...every({ check: undefined, label: 'not sure' }), ...every({ label: 'sure' })]);
     expect([signal(s), s.logs.at(-1)]).toEqual(['vetoed', 'AUTOPILOT skipped BUY EURUSD: lesson "sure"']);
