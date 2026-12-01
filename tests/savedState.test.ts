@@ -937,16 +937,21 @@ describe('each file that may hold a state, when something else adds or changes i
         const { r, now } = running();
         const theirs = other(now, lost);
         let steps = 0;
+        let mainWas = now;
         disk.before = (step, to) => {
           if (++steps !== at) return;
           // Only between the last look and its rename, a moment without any other step, nothing can be noticed.
           if (step === 'rename' && to.endsWith(name)) return void (steps = -1000);
+          mainWas = step === 'rename' && to.endsWith(`/${MAIN}`) ? Buffer.alloc(0) : bytes(MAIN);
           writeFileSync(path(name), theirs);
         };
         const ok = r.save(() => {}, 61);
         disk.before = null;
         if (steps < 0) continue;
         if (steps < at) break;
+        // From then on the state file is not saved any more either, and no unfinished write stays behind.
+        if (name !== MAIN && mainWas.length) expect([name, at, bytes(MAIN).equals(mainWas)]).toEqual([name, at, true]);
+        if (r.file.held) expect(names().filter((n) => n.endsWith('.tmp') && n !== name)).toEqual([]);
         // Right now or at the next look, and never after something was written over it.
         const noticed = r.file.held || r.file.changed();
         expect([name, at, noticed, bytes(name).equals(theirs)]).toEqual([name, at, true, true]);
@@ -960,6 +965,56 @@ describe('each file that may hold a state, when something else adds or changes i
       }
     }
     expect(held).toBeGreaterThan(40);
+  });
+
+  it('a file that appears or changes while the bot starts, at each step of that: it is never lost, and the bot waits', () => {
+    // A normal start, and one that goes on with a write that only missed its name.
+    for (const restore of [false, true]) {
+      for (const name of [MAIN, ...OTHERS]) {
+        for (let at = 1; ; at++) {
+          clear();
+          const { first, now } = running();
+          const theirs = other(first, lost); // not made from the last save
+          const newest = `${MAIN}.fedcba9876543210.tmp`;
+          if (restore) {
+            writeFileSync(path(MAIN), first);
+            writeFileSync(path(newest), now);
+          } else writeFileSync(path(COPY), first);
+          let steps = 0;
+          disk.before = (step, to) => {
+            if (++steps !== at) return;
+            if (step === 'rename' && to.endsWith(name)) return void (steps = -1000);
+            writeFileSync(path(name), theirs);
+          };
+          const s = open();
+          const { from } = s.load();
+          disk.before = null;
+          if (steps < 0) continue;
+          if (steps < at) break;
+          expect([restore, name, at, bytes(name).equals(theirs)]).toEqual([restore, name, at, true]);
+          expect([restore, name, at, s.held === (from === 'unclear'), s.held || s.changed(), s.save(whole()), s.held]).toEqual([restore, name, at, true, true, false, true]);
+          // The last state of the bot is still there as well.
+          expect([holds(now).length > 0, holds(theirs).length > 1]).toEqual([true, true]);
+          for (let k = 0; k < 2; k++) expect([restore, name, at, new Run().got.from]).toEqual([restore, name, at, 'unclear']);
+        }
+      }
+    }
+  });
+
+  it('it looks at the bytes: what is not text can look the same as text', () => {
+    const { r } = running();
+    const start = (what: number) => Buffer.from([0x7b, what, 0x7d]);
+    expect(start(0xfe).toString()).toBe(start(0xff).toString());
+    for (const [was, now] of [[0xfe, 0xff], [0xff, 0xfe]]) {
+      clear();
+      running();
+      writeFileSync(path(`${MAIN}.tmp`), start(was));
+      const next = new Run();
+      expect([next.got.from, next.file.changed()]).toEqual(['file', false]);
+      writeFileSync(path(`${MAIN}.tmp`), start(now));
+      expect([next.file.changed(), next.save(() => {}), holds(start(was)).length, holds(start(now)).length]).toEqual([true, false, 1, 2]);
+    }
+    expect(r.file.held).toBe(false);
   });
 
   it('a second bot that saves during each step of a save: both stop, nothing of either is lost, and a restart does not choose', () => {
