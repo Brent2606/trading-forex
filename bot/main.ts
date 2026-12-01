@@ -555,6 +555,7 @@ async function main(): Promise<void> {
 
   // ---- persistence
   let saveError = stateFile.error;
+  let copyError = '';
   function persist(): void {
     const data: Saved = {
       // Also what this version does not know.
@@ -575,6 +576,11 @@ async function main(): Promise<void> {
       if (mirror) mirror.paused = true;
       link?.stop();
       log(ON_HOLD, 'err');
+    }
+    if (stateFile.copyError !== copyError) {
+      copyError = stateFile.copyError;
+      log(copyError || 'The good copy is renewed again', copyError ? 'err' : 'ok');
+      if (copyError) notifier.send(`NEONFX · ${copyError}`, 'state', true);
     }
     if (stateFile.error === saveError) return;
     saveError = stateFile.error;
@@ -692,7 +698,7 @@ async function main(): Promise<void> {
         locked: engine.state.guard.enabled && engine.state.day.locked ? engine.state.day.lockReason : '',
         risk: engine.openRisk(),
       },
-      save: { at: stateFile.savedAt, error: stateFile.error, problem: loaded.problem },
+      save: { at: stateFile.savedAt, error: stateFile.error, problem: [loaded.problem, stateFile.copyError].filter(Boolean).join('. ') },
     });
     return { state: worst(items), items };
   };

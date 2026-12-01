@@ -662,6 +662,32 @@ describe('when the state file and its copy are both valid', () => {
     expect(kept('original').length).toBeGreaterThan(5);
   });
 
+  it('the power can go out at any step while it keeps what something else has put there: nothing of it is lost, and nothing is chosen', () => {
+    for (const name of ['neonfx-state.json', 'neonfx-state.good.json', 'neonfx-state.json.tmp', 'neonfx-state.good.json.tmp', 'neonfx-state.unsaved-0123456789ab.json']) {
+      let total = Infinity;
+      for (let cut = 1; cut <= total; cut++) {
+        for (const n of names()) rmSync(join(dir, n));
+        const s = open();
+        s.save({ account: base });
+        const [mine, copy] = [text(file), text(copyFile())];
+        const theirs = JSON.stringify({ account: account(999) }); // not a later moment of the same account
+        writeFileSync(join(dir, name), theirs);
+        Object.assign(disk, { steps: 0, cutAt: cut });
+        expect([name, cut, s.changed(), s.save({ account: newer }), s.held]).toEqual([name, cut, true, false, true]);
+        if (disk.steps < cut) total = disk.steps;
+        expect(s.lost).toBe(disk.steps >= cut);
+        disk.cutAt = Infinity;
+        const there = () => names().map((n) => text(join(dir, n)));
+        for (let k = 0; k < 2; k++) {
+          const next = open();
+          expect([name, cut, next.load().from, next.save({ account: newer }), text(join(dir, name))]).toEqual([name, cut, 'unclear', false, theirs]);
+          expect(there()).toEqual(expect.arrayContaining([name === 'neonfx-state.json' ? copy : mine, theirs]));
+        }
+      }
+      expect(total).toBeGreaterThan(5);
+    }
+  });
+
   it('a time that can not be one is not a time, and breaks nothing', () => {
     for (const savedAt of [1e300, 9e15, 8.7e15, -5, 0, 1.5, '2026', null, {}, [T2]]) {
       for (const n of names()) rmSync(join(dir, n));
@@ -706,12 +732,37 @@ describe('a disk that does not hold what was written to it', () => {
     disk.renamed = (to) => to === file && writeFileSync(file, JSON.stringify({ account: account(666) }));
     clock += 60_000;
     expect(s.save({ account: account(2) })).toBe(false);
-    expect([s.error, s.savedAt]).toEqual(['the file does not hold what was written to it', clock - 60_000]);
+    expect([s.error.startsWith('neonfx-state.json does not hold what was written to it, so nothing is traded or saved. '), s.savedAt]).toEqual([true, clock - 60_000]);
     expect(readFileSync(s.copy, 'utf8')).toBe(copy);
-    expect(kept('original').map((n) => readFileSync(join(dir, n), 'utf8'))).toEqual([JSON.stringify({ account: account(666) })]);
+    const theirs = JSON.stringify({ account: account(666) });
+    expect(kept('original').map((n) => readFileSync(join(dir, n), 'utf8'))).toContain(theirs);
+    // It can also be a state that something else wrote at that moment: it is not written over, and the own state is kept.
     disk.renamed = null;
-    expect([s.save({ account: account(3) }), s.error]).toEqual([true, '']);
-    expect(balance(JSON.parse(readFileSync(s.copy, 'utf8')) as State)).toBe(3);
+    for (let k = 0; k < 2; k++) expect([s.held, s.save({ account: account(3) }), readFileSync(file, 'utf8'), readFileSync(s.copy, 'utf8')]).toEqual([true, false, theirs, copy]);
+    expect(kept('unsaved').filter((n) => !n.includes('original')).map((n) => balance(JSON.parse(readFileSync(join(dir, n), 'utf8')) as State))).toEqual([2]);
+    expect(open().load().from).toBe('unclear');
+  });
+
+  it('a state file that is gone right after the write is reported, and written again', () => {
+    const s = open();
+    s.save({ account: account(1) });
+    disk.renamed = (to) => to === file && rmSync(file);
+    expect([s.save({ account: account(2) }), s.error, s.held]).toEqual([false, 'the file does not hold what was written to it', false]);
+    disk.renamed = null;
+    expect([s.save({ account: account(3) }), s.error, balance(JSON.parse(readFileSync(file, 'utf8')) as State)]).toEqual([true, '', 3]);
+  });
+
+  it('a copy that can\'t be renewed is reported, and the state is still saved', () => {
+    const s = open(0);
+    expect([s.save({ account: account(1) }), s.copyError]).toEqual([true, '']);
+    const copy = readFileSync(s.copy, 'utf8');
+    rmSync(s.copy);
+    mkdirSync(s.copy); // something that can't be read, and so can't be compared
+    expect([s.save({ account: account(2) }), s.error, s.held, s.copyError]).toEqual([true, '', false, expect.stringMatching(/^The good copy can't be renewed: EISDIR/)]);
+    expect(balance(JSON.parse(readFileSync(file, 'utf8')) as State)).toBe(2);
+    rmdirSync(s.copy);
+    writeFileSync(s.copy, copy);
+    expect([s.save({ account: account(3) }), s.copyError, balance(JSON.parse(readFileSync(s.copy, 'utf8')) as State)]).toEqual([true, '', 3]);
   });
 });
 

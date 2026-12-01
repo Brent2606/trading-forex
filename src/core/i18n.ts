@@ -794,12 +794,14 @@ const RULES: Rule[] = [
   [/^No new prices from (.+): trading waits until they return$/, (b) => `Geen nieuwe koersen van ${b}: handelen wacht tot ze terug zijn`],
   [/^(.+) unavailable: (.+)\. The bot is paused: no prices and no trades, and open positions wait\. It tries again in (\d+) min$/, (b, e, n) => `${b} niet bereikbaar: ${e}. De bot staat op pauze: geen koersen en geen trades, en open posities wachten. Over ${n} min probeert hij het opnieuw`],
   [/^Connected after (\d+) attempts: (.+)\. The bot goes on\.$/, (n, l) => `Verbonden na ${n} pogingen: ${l}. De bot gaat verder.`],
-  [/^(It is not clear .+ the right one|\S+ was changed by something else .+), so nothing is traded or saved\. (.+?)(?:\. Not the same in each: ([\w, ]+))?(?:\. Kept as ([^ ]+(?:, [^ ]+)*))?\. Stop the bot, move each file that should not be used to another folder, and start it again$/, (why, files, parts, kept) =>
+  [/^(It is not clear .+ the right one|\S+ was changed by something else .+|\S+ does not hold what was written to it), so nothing is traded or saved\. (.+?)(?:\. Not the same in each: ([\w, ]+))?(?:\. Kept as ([^ ]+(?:, [^ ]+)*))?\. Stop the bot, move each file that should not be used to another folder, and start it again$/, (why, files, parts, kept) =>
     `${tr(why)}, dus er wordt niet gehandeld en niets opgeslagen. ${files.split('; ').map(tr).join('; ')}${parts ? `. Niet overal gelijk: ${parts.split(', ').map((p) => STATE_PARTS_NL[p] ?? p).join(', ')}` : ''}${kept ? `. Bewaard als ${kept}` : ''}. Stop de bot, verplaats elk bestand dat niet gebruikt moet worden naar een andere map en start hem opnieuw`],
-  [/^(\S+ was changed by something else .+), so nothing is traded or saved\. What this bot had not saved yet could not be kept either: (.+)$/, (why, e) =>
+  [/^(\S+ was changed by something else .+|\S+ does not hold what was written to it), so nothing is traded or saved\. What this bot had not saved yet could not be kept either: (.+)$/, (why, e) =>
     `${tr(why)}, dus er wordt niet gehandeld en niets opgeslagen. Ook wat deze bot nog niet had opgeslagen, kon niet worden bewaard: ${e}`],
   [/^It is not clear which saved account is the right one$/, () => 'Het is niet duidelijk welke bewaarde rekening de juiste is'],
-  [/^(\S+\.json) was changed by something else while the bot was running$/, (f) => `${f} is door iets anders gewijzigd terwijl de bot draaide`],
+  [/^(\S+\.(?:json|tmp)) was changed by something else while the bot was running$/, (f) => `${f} is door iets anders toegevoegd of gewijzigd terwijl de bot draaide`],
+  [/^(\S+\.json) does not hold what was written to it$/, (f) => `in ${f} staat niet wat is weggeschreven`],
+  [/^(?:(.+)\. )?The good copy can't be renewed: (.+)$/, (w, e) => `${w ? `${tr(w)}. ` : ''}De goede kopie kan niet worden vernieuwd: ${e}`],
   [/^(\S+\.(?:json|tmp)): saved (\S+?)(?:, (balance .+))?$/, (f, at, figures) => `${f}: opgeslagen ${at}${figures ? `, ${tr(figures)}` : ''}`],
   [/^balance (\S+), (\d+) closed trades, (\d+) open positions, (\d+) waiting orders, next number (\d+)(?:, (.+))?$/, (b, t, p, o, n, more) =>
     `saldo ${b}, ${t} gesloten trades, ${p} open posities, ${o} wachtende orders, volgend nummer ${n}${more ? `, ${tr(more)}` : ''}`],

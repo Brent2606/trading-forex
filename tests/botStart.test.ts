@@ -389,6 +389,73 @@ it('a running bot whose state file is replaced stops at once, keeps both, and st
   expect(onDisk().autopilot.blacklist).toEqual(theirs.autopilot.blacklist);
 });
 
+it.each(['neonfx-state.json.tmp', 'neonfx-state.good.json', 'neonfx-state.good.json.tmp'])('a running bot next to which something else writes another %s stops at once, and a restart does not choose', async (name) => {
+  account();
+  const before = onDisk();
+  await start({ ...SIM_ON, ...MESSAGES });
+  expect((await api('/api/control', { lab: false }))[0]).toBe(200); // this saves
+  const mine = read('neonfx-state.json');
+  put(name, { ...before, autopilot: { ...before.autopilot, blacklist: ['a rule that lost too much'] } });
+  const theirs = read(name);
+  expect((await api<EngineOpResult>('/api/engine', { op: 'cancelOrder', id: before.account.orders[0].id }))[1].ok).toBe(false);
+  const s = await status();
+  expect([s.feed, s.marketOpen, s.health!.state]).toEqual(['PAUSED · waiting for its owner', false, 'fail']);
+  expect(check(s, 'save').text).toContain(`${name} was changed by something else while the bot was running`);
+  await new Promise((r) => setTimeout(r, 1500));
+  await stop('SIGTERM');
+  expect([output.match(/^SENT .*was changed by something else/gm)?.length, /Crash|Fatal|State saved/.test(output)]).toEqual([1, false]);
+  for (let run = 0; run < 2; run++) {
+    // Nothing was written over, and everything is kept under its own name as well.
+    expect(read(name)).toBe(theirs);
+    if (name !== 'neonfx-state.good.json') expect(read('neonfx-state.json')).toBe(mine);
+    expect(Object.values(stateFiles()).filter((x) => x === theirs)).toHaveLength(2);
+    expect((await start(SIM_ON)).feed).toBe('PAUSED · waiting for its owner');
+    await stop('SIGTERM');
+  }
+});
+
+it('two bots on one folder at the same time: both stop, and nothing that either of them saved is lost', async () => {
+  account();
+  const id = onDisk().account.orders[0].id;
+  await start(SIM_ON);
+  const [first, firstPort] = [bot!, port];
+  bot = null;
+  try {
+    await start(SIM_ON);
+    const ports = [firstPort, port];
+    const PAUSED = 'PAUSED · waiting for its owner';
+    const feeds = async () => {
+      const found: string[] = [];
+      for (port of ports) found.push((await status()).feed);
+      return found;
+    };
+    // Each save of one of them is a change for the other one. Made-up prices can make them save, and so does this.
+    let cancelled = false;
+    for (const end = Date.now() + 30_000; Date.now() < end && !(await feeds()).every((f) => f === PAUSED); await new Promise((r) => setTimeout(r, 200))) {
+      for (port of ports) if (!cancelled) cancelled = (await api<EngineOpResult>('/api/engine', { op: 'cancelOrder', id })).some((r) => typeof r === 'object' && r.ok);
+    }
+    expect(await feeds()).toEqual([PAUSED, PAUSED]);
+    const after = stateFiles();
+    await new Promise((r) => setTimeout(r, 1500));
+    expect([stateFiles(), await feeds()]).toEqual([after, [PAUSED, PAUSED]]);
+    // The state of each of them is there, and what one of them did when it still could is in it.
+    const states = Object.values(after).map((x) => JSON.parse(x) as OnDisk & { line?: [string, number][] });
+    expect(new Set(states.flatMap((x) => (x.line ? [x.line[x.line.length - 1][0]] : []))).size).toBe(2);
+    if (cancelled) expect(states.some((x) => !x.account.orders.some((o) => o.id === id))).toBe(true);
+    await stop('SIGTERM');
+    expect(stateFiles()).toMatchObject(after);
+    expect(output).not.toMatch(/Crash|Fatal/);
+  } finally {
+    const gone = new Promise((r) => first.once('exit', r));
+    first.kill('SIGTERM');
+    await gone;
+  }
+  for (let run = 0; run < 2; run++) {
+    expect((await start(SIM_ON)).feed).toBe('PAUSED · waiting for its owner');
+    await stop('SIGTERM');
+  }
+});
+
 it('a bot that can\'t save when it stops says so, and never that it did', async () => {
   account();
   await start(MESSAGES);

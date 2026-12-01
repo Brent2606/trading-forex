@@ -148,15 +148,26 @@ describe('Dutch translation', () => {
         `Could not save state: neonfx-state.json was changed by something else while the bot was running, so nothing is traded or saved. neonfx-state.json: saved 2026-12-01T10:00:00.000Z, ${figures}, 8 strategies, 12 earlier ones, 2 lessons, 1 benched for good, 24 rules on the leaderboard, 5000 tested; neonfx-state.good.json can't be used (it was changed after the bot saved it), but the account in it is valid: ${figures}. Not the same in each: account, autopilot, equity, lab. Kept as a.json, b.json. Stop the bot, move each file that should not be used to another folder, and start it again`,
       ),
     ).toBe(
-      'Status opslaan mislukt: neonfx-state.json is door iets anders gewijzigd terwijl de bot draaide, dus er wordt niet gehandeld en niets opgeslagen. neonfx-state.json: opgeslagen 2026-12-01T10:00:00.000Z, saldo 9924.01, 9 gesloten trades, 1 open posities, 0 wachtende orders, volgend nummer 1019, 8 strategieën, 12 eerdere, 2 lessen, 1 voorgoed op de bank, 24 regels op de ranglijst, 5000 getest; neonfx-state.good.json is onbruikbaar (het is gewijzigd nadat de bot het had opgeslagen), maar de rekening erin klopt wel: saldo 9924.01, 9 gesloten trades, 1 open posities, 0 wachtende orders, volgend nummer 1019. Niet overal gelijk: rekening, autopilot, vermogensverloop, lab. Bewaard als a.json, b.json. Stop de bot, verplaats elk bestand dat niet gebruikt moet worden naar een andere map en start hem opnieuw',
+      'Status opslaan mislukt: neonfx-state.json is door iets anders toegevoegd of gewijzigd terwijl de bot draaide, dus er wordt niet gehandeld en niets opgeslagen. neonfx-state.json: opgeslagen 2026-12-01T10:00:00.000Z, saldo 9924.01, 9 gesloten trades, 1 open posities, 0 wachtende orders, volgend nummer 1019, 8 strategieën, 12 eerdere, 2 lessen, 1 voorgoed op de bank, 24 regels op de ranglijst, 5000 getest; neonfx-state.good.json is onbruikbaar (het is gewijzigd nadat de bot het had opgeslagen), maar de rekening erin klopt wel: saldo 9924.01, 9 gesloten trades, 1 open posities, 0 wachtende orders, volgend nummer 1019. Niet overal gelijk: rekening, autopilot, vermogensverloop, lab. Bewaard als a.json, b.json. Stop de bot, verplaats elk bestand dat niet gebruikt moet worden naar een andere map en start hem opnieuw',
     );
     expect(
       tr('NEONFX bot stopped (SIGTERM). Nothing was saved: the bot was waiting for its owner. neonfx-state.json was changed by something else while the bot was running, so nothing is traded or saved. What this bot had not saved yet could not be kept either: ENOSPC: no space left'),
     ).toBe(
-      'NEONFX-bot gestopt (SIGTERM). Er is niets opgeslagen: de bot wachtte op zijn eigenaar. neonfx-state.json is door iets anders gewijzigd terwijl de bot draaide, dus er wordt niet gehandeld en niets opgeslagen. Ook wat deze bot nog niet had opgeslagen, kon niet worden bewaard: ENOSPC: no space left',
+      'NEONFX-bot gestopt (SIGTERM). Er is niets opgeslagen: de bot wachtte op zijn eigenaar. neonfx-state.json is door iets anders toegevoegd of gewijzigd terwijl de bot draaide, dus er wordt niet gehandeld en niets opgeslagen. Ook wat deze bot nog niet had opgeslagen, kon niet worden bewaard: ENOSPC: no space left',
     );
     for (const part of ['leaderboard', 'equity history', 'daily report']) expect(tr(`not saved, because it could not be loaded again: the ${part} in it is not valid`)).toMatch(/^niet opgeslagen, want .+: (de|het) \S+ erin klopt niet$/);
     for (const why of ['it was not saved by this version of the bot', 'the links to the practice trades in it are not valid']) expect(tr(why)).not.toMatch(/\b(it|the|was|valid)\b/);
+    expect(tr("NEONFX · The good copy can't be renewed: EISDIR: illegal operation")).toBe('NEONFX · De goede kopie kan niet worden vernieuwd: EISDIR: illegal operation');
+    expect(tr("The saved state is missing. The good copy can't be renewed: EACCES")).toBe('De bewaarde status ontbreekt. De goede kopie kan niet worden vernieuwd: EACCES');
+    for (const [what, nl] of [
+      ['neonfx-state.good.json.0123456789abcdef.tmp was changed by something else while the bot was running', 'neonfx-state.good.json.0123456789abcdef.tmp is door iets anders toegevoegd of gewijzigd terwijl de bot draaide'],
+      ['neonfx-state.json does not hold what was written to it', 'in neonfx-state.json staat niet wat is weggeschreven'],
+    ]) {
+      expect(tr(`${what}, so nothing is traded or saved. neonfx-state.json.0123456789abcdef.tmp: saved 2026-12-01T10:00:00.000Z, ${figures}. Kept as a.json. Stop the bot, move each file that should not be used to another folder, and start it again`)).toMatch(
+        new RegExp(`^${nl}, dus er wordt niet gehandeld en niets opgeslagen\\. neonfx-state\\.json\\.0123456789abcdef\\.tmp: opgeslagen 2026-12-01T10:00:00\\.000Z, saldo 9924\\.01, .+ Bewaard als a\\.json\\. Stop de bot, verplaats`),
+      );
+      expect(tr(`${what}, so nothing is traded or saved. What this bot had not saved yet could not be kept either: ENOSPC`)).toBe(`${nl}, dus er wordt niet gehandeld en niets opgeslagen. Ook wat deze bot nog niet had opgeslagen, kon niet worden bewaard: ENOSPC`);
+    }
     expect(tr(ON_HOLD)).toBe('De bot staat op pauze: het is niet duidelijk welke bewaarde rekening de juiste is, dus hij wacht op zijn eigenaar');
     expect(tr('NEONFX bot stopped (SIGTERM). Nothing was saved: the bot was waiting for its owner.')).toBe('NEONFX-bot gestopt (SIGTERM). Er is niets opgeslagen: de bot wachtte op zijn eigenaar.');
     expect(tr('NEONFX bot stopped (SIGTERM). Equity $9,924.01. State NOT saved: the file is empty')).toBe('NEONFX-bot gestopt (SIGTERM). Equity $9,924.01. Toestand NIET opgeslagen: het bestand is leeg');
