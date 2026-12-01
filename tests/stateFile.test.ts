@@ -12,7 +12,9 @@ import { FakeMarket } from './helpers';
 
 /**
  * The disk as the bot sees it. `steps` counts its writes, syncs and renames. At step `cutAt` the
- * power goes out: that write stops halfway, and nothing after it reaches the disk.
+ * power goes out: that write stops halfway, and nothing after it reaches the disk. A sync is
+ * counted and not done: that takes most of the time and changes nothing here. The tests of the
+ * real bot (botStart) do it.
  */
 const disk = vi.hoisted(() => ({ steps: 0, cutAt: Infinity, renamed: null as ((to: string) => void) | null }));
 vi.mock('node:fs', async (original) => {
@@ -29,7 +31,7 @@ vi.mock('node:fs', async (original) => {
       const half = typeof d === 'string' ? d.slice(0, d.length / 2) : Buffer.from(d.buffer, d.byteOffset, d.byteLength >> 1);
       step(() => fs.writeFileSync(f, half), () => fs.writeFileSync(f, d));
     },
-    fsyncSync: (fd: number) => step(() => {}, () => fs.fsyncSync(fd)),
+    fsyncSync: () => step(() => {}, () => {}),
     renameSync: (a: Fs.PathLike, b: Fs.PathLike) => {
       step(() => {}, () => fs.renameSync(a, b));
       disk.renamed?.(String(b));
@@ -370,11 +372,12 @@ describe('when the state file is gone', () => {
     ['the file is newer than the copy', () => (put(file, traded(start), 2), put(copyFile(), start, 1)), traded(start), 'none'],
   ];
   it.each(begins)('%s: the power can go out at any step, and the newest account is never lost', (_name, begin, newest, keeps) => {
-    const ways = [newest, traded(newest, 1), traded(traded(newest, 1), 1), traded(traded(traded(newest, 1), 1), 1)].map((a) => JSON.stringify(a));
+    const ways = [newest, traded(newest, 1), traded(traded(newest, 1), 1)].map((a) => JSON.stringify(a));
     const run = () => {
       const s = open();
       let a = s.load().data.account as AccountState;
-      for (let k = 0; k < 3; k++) {
+      // The second one also renews the copy.
+      for (let k = 0; k < 2; k++) {
         a = traded(a, 1);
         if (!s.save({ account: a })) throw new Error(s.error);
         clock += 3_600_000;
@@ -386,7 +389,7 @@ describe('when the state file is gone', () => {
     disk.steps = 0;
     run();
     const total = disk.steps;
-    expect(total).toBeGreaterThan(12);
+    expect([total > 8, names().includes('neonfx-state.good.json')]).toEqual([true, true]);
     for (let cut = 1; cut <= total; cut++) {
       for (const n of names()) rmSync(join(dir, n));
       clock = begun;
