@@ -569,7 +569,6 @@ async function main(): Promise<void> {
   // ---- persistence
   let saveError = stateFile.error;
   function persist(): void {
-    if (hold) return;
     const data: Saved = {
       version: 1,
       account: engine.state,

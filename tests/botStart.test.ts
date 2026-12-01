@@ -293,6 +293,15 @@ it('a bot with two accounts that contradict each other waits for its owner, and 
   expect(trades(onDisk())).toEqual(trades(two));
 });
 
+it('a bot that can\'t save when it stops says so, and never that it did', async () => {
+  account();
+  await start(MESSAGES);
+  mkdirSync(path('neonfx-state.json.tmp')); // the first step of a write now fails
+  await stop('SIGTERM');
+  expect(output).toMatch(/^SENT NEONFX bot stopped \(SIGTERM\)\. Equity .+\. State NOT saved: EISDIR/m);
+  expect(output).not.toContain('State saved');
+});
+
 it('a bot with nothing saved says that this is a new start', async () => {
   expect((await start({})).account).toMatchObject({ balance: DEFAULT_SETTINGS.startBalance, trades: 0 });
   expect(output).toContain('No saved state: this is a new start');

@@ -220,9 +220,9 @@ describe('when the state file is gone', () => {
       clock += 3_600_000;
       expect([s.save({ account: account(5) }), existsSync(file), text(copyFile()) === copy]).toEqual([false, false, true]);
     }
+    rmdirSync(`${file}.tmp`);
     const again = open();
     expect(balance(again.load().data)).toBe(1234);
-    rmdirSync(`${file}.tmp`);
     expect(again.save({ account: { ...account(), balance: NaN } })).toBe(false);
     clock += 3_599_000;
     expect([again.save({ account: account(6) }), text(copyFile()) === copy]).toEqual([true, true]);
@@ -303,6 +303,20 @@ describe('when the state file is gone', () => {
         expect(balance(open().load().data)).toBe(77);
         for (const was of [content, bad]) if (was !== null) expect(kept('unreadable').map((n) => text(join(dir, n)))).toContain(was);
       }
+    }
+  });
+
+  it('waits for its owner when any file can\'t be read, also next to a good one', () => {
+    for (const locked of ['neonfx-state.json', 'neonfx-state.good.json', 'neonfx-state.json.tmp', 'neonfx-state.good.json.tmp']) {
+      for (const n of names()) rmSync(join(dir, n), { recursive: true });
+      for (const n of ['neonfx-state.json', 'neonfx-state.good.json']) if (n !== locked) writeFileSync(join(dir, n), JSON.stringify({ account: account(50) }));
+      mkdirSync(join(dir, locked));
+      const good = names().filter((n) => n !== locked);
+      const s = open();
+      const got = s.load();
+      expect([locked, got.from, balance(got.data), got.problem.includes(`${locked} can't be read (EISDIR`)]).toEqual([locked, 'unclear', 50, true]);
+      expect([s.save({ account: account(5) }), ...good.map((n) => text(join(dir, n)))]).toEqual([false, ...good.map(() => JSON.stringify({ account: account(50) }))]);
+      expect(kept('original')).toHaveLength(good.length);
     }
   });
 
@@ -573,6 +587,21 @@ describe('when the state file and its copy are both valid', () => {
       clock += 3_600_000;
       expect([s.save({ account: traded(traded(base)) }), text(join(dir, aside))]).toEqual([true, cut]);
       expect(open().load()).toMatchObject({ from: 'file', data: { account: traded(traded(base)) } });
+    }
+  });
+
+  it('a time that can not be one is not a time, and breaks nothing', () => {
+    for (const savedAt of [1e300, 9e15, 8.7e15, -5, 0, 1.5, '2026', null, {}, [T2]]) {
+      for (const n of names()) rmSync(join(dir, n));
+      writeFileSync(file, JSON.stringify({ account: base, savedAt }));
+      put(copyFile(), newer, T1);
+      const s = open();
+      // The account itself tells which one is newer, and what is saved next has a real time again.
+      expect([savedAt, s.load().from, s.save({ account: traded(newer) })]).toEqual([savedAt, 'copy', true]);
+      expect((JSON.parse(text(file)) as State).savedAt).toBe(clock);
+      expect(open().load()).toMatchObject({ from: 'file', data: { account: traded(newer) } });
+      writeFileSync(copyFile(), JSON.stringify({ account: traded(base, 99), savedAt }));
+      expect(open().load().problem).toMatch(/neonfx-state\.good\.json: saved 20\d\d-/); // the time of the file itself
     }
   });
 

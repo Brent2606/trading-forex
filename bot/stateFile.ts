@@ -29,8 +29,11 @@ type Content<T> = Usable<T> | { kind: 'missing'; source: string } | { kind: 'dam
 
 const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** When a state was saved, by its own account (NaN when it does not say). The time of a file can be anything. */
-const savedAt = (data: Stored) => (Number.isSafeInteger(data.savedAt) && data.savedAt! > 0 ? data.savedAt! : NaN);
+/**
+ * When a state was saved, by what it says itself. The time of its file can be anything, for
+ * instance after a backup was put back. NaN without a time, or with one that no date can have.
+ */
+const savedAt = ({ savedAt: t }: Stored) => (typeof t === 'number' && Number.isInteger(t) && t > 0 && t < 8e15 ? t : NaN);
 
 /** Whether nothing of `b` is lost when `a` is used: it holds its whole account, and no time says that `b` is newer. */
 function replaces<T extends Stored>(a: Usable<T>, b: Usable<T>): boolean {
@@ -87,9 +90,8 @@ export class StateFile<T extends Stored> {
     const states = found.filter((f): f is Usable<T> => f.kind === 'state');
     this.newest = Math.max(0, ...states.map((f) => savedAt(f.data)).filter((t) => t > 0));
     const best = states.find((a) => states.every((b) => replaces(a, b)));
-    // What can't be read may be fine, and newer. Only an unfinished write next to a state does not matter.
-    const locked = found.some((f, k) => f.kind === 'unreadable' && (k < 2 || !states.length));
-    if (locked || (states.length && !best)) return this.hold(found, states);
+    // What can't be read may be fine, and newer.
+    if (found.some((f) => f.kind === 'unreadable') || (states.length && !best)) return this.hold(found, states);
 
     const [main, ...others] = found;
     const damaged = (list: readonly Content<T>[]) => list.flatMap((f) => (f.kind === 'damaged' ? [`${basename(f.source)} can't be used (${f.why}); it is kept as ${this.setAside(f.source)}`] : []));
