@@ -127,7 +127,10 @@ export interface BotStatus {
     provisional?: boolean;
     /** Rules still waiting for a new score after a change of prices. */
     retest?: number;
-    /** Rules on the leaderboard that passed the checks on the validation data, and those that also passed the extra check. */
+    /**
+     * Rules on the leaderboard that passed the checks on the validation data, and those that also
+     * passed the extra check. Missing while no score may decide anything.
+     */
     validated?: number;
     robust?: number;
     /** What the results say after so many tries (see evidenceOf). */

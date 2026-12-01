@@ -261,7 +261,7 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
       s.autopilot.lessons
         .map((l) => `<li><span class="badge ${escapeHtml(l.status)}">${escapeHtml(l.status)}</span> ${escapeHtml(l.lesson)}<span class="dim">${escapeHtml(l.detail)}</span>${l.status === 'active' && l.check && !l.check.current ? '<span class="dim">Will be checked again on the prices and costs of now</span>' : ''}</li>`)
         .join('') || '<li class="dim">No lessons yet</li>';
-    $('bot-lab').innerHTML =
+    $('bot-board').innerHTML =
       `<thead><tr><th>Strategy</th><th class="r">Train</th><th class="r">Valid</th><th class="r" title="${EXTRA_CHECK}">Extra check</th><th class="r" title="How far the extra check lies above zero, in standard errors">t</th><th class="r">Pairs +</th><th></th></tr></thead><tbody>` +
       (s.lab.best
         .map(
@@ -269,7 +269,7 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
             `<tr><td class="desc">${escapeHtml(e.strategy)}${e.why ? `<span class="dim" style="display:block">${escapeHtml(e.why)}</span>` : ''}</td><td class="r">${e.trainR.toFixed(2)}R</td><td class="r">${e.validR.toFixed(2)}R</td><td class="r">${e.holdoutR.toFixed(2)}R</td><td class="r">${e.holdoutT?.toFixed(1) ?? '—'}</td><td class="r">${escapeHtml(e.pairsPositive)}</td><td>${e.robust ? '<span class="badge robust">robust</span>' : ''}</td></tr>`,
         )
         .join('') || '<tr><td colspan="7" class="dim">No candidates yet</td></tr>') +
-      (s.lab.evidence ? `<tr><td colspan="7" class="dim">${escapeHtml(evidenceText(s.lab.evidence))}</td></tr>` : '') +
+      (s.lab.evidence ? `<tr><td colspan="7" class="dim desc">${escapeHtml(evidenceText(s.lab.evidence))}</td></tr>` : '') +
       '</tbody>';
     const log = $('bot-log');
     const text = s.log.slice().reverse().join('\n');

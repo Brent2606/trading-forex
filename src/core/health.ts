@@ -110,10 +110,11 @@ function lab({ lab: l }: HealthInput): [HealthState, string] {
   return l.perMinute > 0 ? ['ok', `Searching: ${l.perMinute} rules per minute`] : ['warn', 'The search is on, but no rule was tested in the last minute'];
 }
 
-function autopilot({ autopilot: a, account: c }: HealthInput): [HealthState, string] {
+function autopilot({ autopilot: a, account: c, prices: p }: HealthInput): [HealthState, string] {
   const strategies = `${a.active} active, ${a.probation} on probation`;
   if (!a.enabled) return ['warn', `Auto-trading is off (${strategies})`];
   if (c.locked) return ['warn', `The risk guard has locked trading for today: ${c.locked}`];
+  if (p.closedReason) return ['warn', `Auto-trading is on, but waits for prices (${strategies})`];
   return a.active + a.probation > 0 ? ['ok', `Auto-trading is on: ${strategies}`] : ['unknown', 'Auto-trading is on, but there is no strategy yet'];
 }
 

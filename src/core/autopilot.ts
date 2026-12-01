@@ -492,9 +492,10 @@ export class Autopilot {
     if (twin) return `The same bet as ${twin.desc}`;
     if (!this.fits(e.genome, live.map((d) => d.genome))) return 'Its family already has its share of the places';
     if (live.length < this.config.maxDeployments) return 'A place is free: it is among the next to be chosen';
-    if (!this.swapBar) return 'All places are taken, and no strategy can make room now';
+    if (this.deps.now() - this.state.lastSwap < SWAP_EVERY) return 'All places are taken. At most one strategy is replaced every ten minutes';
+    if (!this.swapBar) return this.swapLook ? `All places are taken. ${this.swapLook.reason}` : 'All places are taken';
     return e.score >= this.swapBar.needed
-      ? `Strong enough to replace ${this.swapBar.desc}; at most one is replaced every ten minutes`
+      ? `Its score is high enough to replace ${this.swapBar.desc}, but the rules above it come first`
       : `All places are taken: it takes a score of ${this.swapBar.needed.toFixed(2)} to replace ${this.swapBar.desc}`;
   }
 

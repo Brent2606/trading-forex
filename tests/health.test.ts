@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EXTRA_CHECK, evidenceOf, evidenceText, luckBar, tValue } from '../src/core/evidence';
 import { healthChecks, worst, type HealthInput, type HealthItem, type HealthState } from '../src/core/health';
@@ -69,6 +70,7 @@ describe('the checks of the bot on itself', () => {
     ['the search stands still', 'lab', 'warn', { lab: { perMinute: 0 } }, /no rule was tested/],
     ['the speed of the search is not a number', 'lab', 'warn', { lab: { perMinute: NaN } }, /no rule was tested/],
     ['auto-trading is off', 'autopilot', 'warn', { autopilot: { enabled: false } }, /off \(2 active, 3 on probation\)/],
+    ['trading waits for prices, so the autopilot waits too', 'autopilot', 'warn', { prices: { open: false, closedReason: 'No connection with cTrader: trading waits until prices return' } }, /waits for prices \(2 active/],
     ['trading is locked for today', 'autopilot', 'warn', { account: { locked: 'daily loss' } }, /locked trading for today: daily loss/],
     ['there is no strategy', 'autopilot', 'unknown', { autopilot: { active: 0, probation: 0 } }, /no strategy yet/],
     ['a position has no price', 'account', 'fail', { account: { unpriced: ['EURUSD', 'USDJPY'] } }, /EURUSD, USDJPY/],
@@ -173,4 +175,14 @@ describe('how much the results of the lab say', () => {
     expect(evidenceOf(board, 5000)).toMatchObject({ best: expect.closeTo(5, 10), above: 2 });
     expect(evidenceOf(board, 1e9).above).toBe(0);
   });
+});
+
+it('every part of the page has a name of its own', () => {
+  // With one name twice the second part stays empty: the leaderboard in the bot tab was never shown.
+  const names = [...readFileSync('index.html', 'utf8').matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]);
+  expect(names.filter((n, i) => names.indexOf(n) !== i)).toEqual([]);
+  // What the bot tab fills in is there.
+  const used = [...readFileSync('src/ui/botPanel.ts', 'utf8').matchAll(/\$(?:<\w+>)?\('([\w-]+)'\)/g)].map((m) => m[1]);
+  expect(used).toContain('bot-board');
+  expect(used.filter((n) => !names.includes(n) && n !== 'cnt-bot')).toEqual([]);
 });

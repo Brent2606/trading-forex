@@ -1024,8 +1024,7 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
         generation: lab?.stats?.generation ?? 0,
         tested: lab?.stats?.tested ?? 0,
         perMinute: lab?.rate ?? 0,
-        validated: hof.filter((e) => e.validated).length,
-        robust: hof.filter((e) => e.robust).length,
+        ...(lab?.scoresOn() === undefined ? {} : { validated: hof.filter((e) => e.validated).length, robust: hof.filter((e) => e.robust).length }),
         evidence: evidenceOf(hof, stats?.tested ?? 0),
         best: hof.slice(0, 12).map((e) => ({
           strategy: e.desc,

@@ -289,13 +289,25 @@ describe('what the dashboard can say about swaps and candidates', () => {
     expect(ap.whyNot(scoreOf(ema, 3))).toBe('');
     expect(ap.whyNot(scoreOf(rule('ema-cross', { fast: 10, slow: 52 }), 9))).toMatch(/^The same bet as EMA 10\/50/);
     expect(ap.whyNot(scoreOf(macd, 2.3))).toMatch(/^All places are taken: it takes a score of 2\.60 to replace Donchian 20/);
-    expect(ap.whyNot(scoreOf(macd, 2.6))).toMatch(/^Strong enough to replace Donchian 20/);
+    expect(ap.whyNot(scoreOf(macd, 2.6))).toMatch(/^Its score is high enough to replace Donchian 20 .*, but the rules above it come first$/);
     const poor = segmentStats([1, -1, -1]);
     expect(ap.whyNot(scoreOf(macd, 2.6, { val: poor, validated: false }))).toBe('Not validated: no profit on the validation data; 3 validation trades (needs 40); profit factor 0.50 (needs 1.10)');
     ap.config.mode = 'strict';
     expect(ap.whyNot(scoreOf(macd, 2.6, { hold: poor, robust: false }))).toContain('Strict mode also asks for the last check: no profit on the last part of the data');
     ap.state.blacklist.push(genomeId(macd));
     expect(ap.whyNot(scoreOf(macd, 9))).toBe('Benched before, on its own results');
+  });
+
+  it('says the real reason when all places are taken, also right after a swap', () => {
+    const { ap, m } = setup();
+    ap.sync([scoreOf(donchian, 1)]);
+    expect(ap.whyNot(scoreOf(macd, 9))).toBe('All places are taken');
+    m.t += 11 * 60_000;
+    ap.sync([scoreOf(ema, 5)], Infinity, [scoreOf(donchian, 1)]);
+    expect(ap.whyNot(scoreOf(macd, 9))).toBe('All places are taken. At most one strategy is replaced every ten minutes');
+    m.t += 11 * 60_000;
+    ap.sync([scoreOf(macd, 9)], Infinity, [without(ema, -Infinity, 2)]);
+    expect(ap.whyNot(scoreOf(macd, 9))).toBe('All places are taken. 1 strategies on probation have too few trades in history for a fair comparison');
   });
 
   it('names exactly the checks that a rule did not pass', () => {
