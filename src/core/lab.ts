@@ -1,6 +1,6 @@
 import { runBacktest } from './backtest';
 import type { Candle } from './candles';
-import { dataIdentity } from './dataId';
+import { dataIdentity, scoreIdentity } from './dataId';
 import {
   computeFeatures,
   contextAt,
@@ -17,6 +17,7 @@ import {
   type TradeContext,
 } from './genome';
 import { Rng } from './rng';
+import { sameSettings, STANDARD_SCORE, type ScoreSettings } from './scoreSettings';
 
 /**
  * STRATEGY LAB
@@ -73,9 +74,9 @@ export interface Evaluation {
   validated: boolean;
   robust: boolean;
   at: number;
-  /** The data version this was scored on, or -1 when the score is from other data and void. */
+  /** The data version this was scored on, or -1 when the score is void: other data or settings. */
   dataVersion: number;
-  /** The prices this was scored on (see dataIdentity). */
+  /** The prices and settings this was scored with (see scoreIdentity). */
   dataId?: string;
 }
 
@@ -87,34 +88,37 @@ export interface LabStats {
   dataKind: 'sim' | 'real';
   dataLabel: string;
   bars: number;
+  /** Goes up with every change of the prices or the score settings. */
   dataVersion: number;
-  /** Identity of the prices in use (see dataIdentity). */
+  /** Identity of the prices and the score settings in use, together (see scoreIdentity). */
   dataId: string;
   /** Start of the newest closed bar in use (UTC ms), 0 without data. */
   lastBar: number;
   /** The data only stands in until the broker's long history is loaded. */
   provisional: boolean;
-  /** Rules still waiting for a new score after a change of data. */
+  /** Rules still waiting for a new score after a change of data or score settings. */
   retest: number;
 }
 
 /**
- * The data a score was made on. Scores of the lab carry the identity of their prices (see
- * dataIdentity). A score without one, as in a test that does not name its data, is known only
- * by its data version. Two scores can be compared only when this is the same for both.
+ * What a score was made on and with. Scores of the lab carry the identity of their prices and
+ * score settings (see scoreIdentity). A score without one, as in a test that does not name its
+ * data, is known only by its data version. Two scores can be compared only when this is the
+ * same for both.
  */
 export function dataOf(e: Pick<Evaluation, 'dataId' | 'dataVersion'>): string {
   return e.dataId ?? `data version ${e.dataVersion}`;
 }
 
 /**
- * The leaderboard rules that may decide anything: scored on the data in use, with nothing left
- * to re-test, and not on stand-in data. Empty otherwise, so an old or temporary score never
- * picks a strategy. The same holds for any other list of the lab's scores, such as watched().
+ * The leaderboard rules that may decide anything: scored on the data and with the settings in
+ * use, with nothing left to re-test, and not on stand-in data. Empty otherwise, so an old or
+ * temporary score never picks a strategy. The same holds for any other list of the lab's
+ * scores, such as watched().
  */
 export function usableBoard(hof: readonly Evaluation[], stats: LabStats | null): Evaluation[] {
   if (!stats || stats.provisional || stats.retest > 0) return [];
-  return hof.filter((e) => e.dataVersion === stats.dataVersion);
+  return hof.filter((e) => e.dataVersion === stats.dataVersion && (e.dataId === undefined || e.dataId === stats.dataId));
 }
 
 export interface LabConfig {
@@ -127,18 +131,32 @@ export interface LabConfig {
    * (default on). Off gives the plain SQN ranking, kept for comparison.
    */
   cautious?: boolean;
+  /** Other values than the standard ones for the remaining score settings (see ScoreSettings). */
+  score?: Partial<Omit<ScoreSettings, 'commissionPerLot' | 'minTrades' | 'cautious'>>;
 }
 
 export const DEFAULT_LAB: LabConfig = { popSize: 24, hofSize: 12, commissionPerLot: 3.5, minTrades: 30, cautious: true };
 
 /**
- * A strategy needs this many validation trades before it can be validated or ranked. On
- * 2.8 years of real hourly data, strategies picked with 40+ validation trades held up clearly
- * better on the unseen holdout than those picked with 20, and they trade more often.
+ * Everything a rule is scored with, apart from the data. All code that scores takes its values
+ * from here. The lab compares them with the ones its scores were made with (checkSettings), so
+ * it does not matter where or how one of them was changed.
  */
-export const MIN_VAL_TRADES = 40;
+export function scoreSettings(cfg: Pick<LabConfig, 'commissionPerLot' | 'minTrades' | 'cautious' | 'score'>): ScoreSettings {
+  return Object.freeze({
+    ...STANDARD_SCORE,
+    stopSlipAtr: LAB_STOP_SLIP_ATR,
+    ...cfg.score,
+    commissionPerLot: cfg.commissionPerLot,
+    minTrades: cfg.minTrades,
+    cautious: cfg.cautious !== false,
+  });
+}
+
+/** A strategy needs this many validation trades before it can be validated or ranked. */
+export const MIN_VAL_TRADES = STANDARD_SCORE.minValTrades;
 /** Trades that count towards the ranking's sample-size factor (the plain SQN stops at 100). */
-export const RANK_TRADES_CAP = 400;
+export const RANK_TRADES_CAP = STANDARD_SCORE.rankTradesCap;
 
 export function convFn(c: QuoteConv): (p: number) => number {
   if (c.kind === 'inverse') return (p) => 1 / p;
@@ -149,7 +167,7 @@ export function convFn(c: QuoteConv): (p: number) => number {
   return () => 1;
 }
 
-export function segmentStats(rs: readonly number[]): SegmentStats {
+export function segmentStats(rs: readonly number[], sqnTradesCap = STANDARD_SCORE.sqnTradesCap): SegmentStats {
   const n = rs.length;
   if (n === 0) return { n: 0, meanR: 0, sdR: 0, sqn: 0, pf: NaN, netR: 0, winRate: 0 };
   let sum = 0;
@@ -169,7 +187,7 @@ export function segmentStats(rs: readonly number[]): SegmentStats {
     n,
     meanR: mean,
     sdR: sd,
-    sqn: sd > 0 ? (mean / sd) * Math.sqrt(Math.min(n, 100)) : 0,
+    sqn: sd > 0 ? (mean / sd) * Math.sqrt(Math.min(n, sqnTradesCap)) : 0,
     pf: loss > 0 ? win / loss : win > 0 ? Infinity : NaN,
     netR: sum,
     winRate: wins / n,
@@ -177,19 +195,19 @@ export function segmentStats(rs: readonly number[]): SegmentStats {
 }
 
 /**
- * SQN for ranking: the sample plus one hypothetical full loss (−1R), with the sample-size
- * factor running up to RANK_TRADES_CAP trades.
+ * SQN for ranking: the sample plus one hypothetical full loss (−1R, see assumedLossR), with the
+ * sample-size factor running up to RANK_TRADES_CAP trades.
  *
  * A handful of trades that never lost has almost no spread, so its plain SQN explodes (ten
  * wins of 0.29R score 200) and the search drifts to "wide stop, tiny target" rules whose rare
  * big loss is simply not in the sample yet. Assuming the next trade is a full loss keeps those
  * honest while barely moving a strategy that already has losses on record.
  */
-export function cautiousSqn(rs: readonly number[]): number {
+export function cautiousSqn(rs: readonly number[], set: Pick<ScoreSettings, 'assumedLossR' | 'rankTradesCap'> = STANDARD_SCORE): number {
   if (!rs.length) return 0;
-  const s = segmentStats([...rs, -1]);
+  const s = segmentStats([...rs, -set.assumedLossR]);
   // More trades are more evidence (and more activity): let them count up to RANK_TRADES_CAP.
-  return s.sdR > 0 ? (s.meanR / s.sdR) * Math.sqrt(Math.min(s.n, RANK_TRADES_CAP)) : 0;
+  return s.sdR > 0 ? (s.meanR / s.sdR) * Math.sqrt(Math.min(s.n, set.rankTradesCap)) : 0;
 }
 
 /**
@@ -203,10 +221,11 @@ export function gates(
   hold: SegmentStats,
   breadth = NaN,
   breadthN = 0,
+  s: Omit<ScoreSettings, 'commissionPerLot' | 'stopSlipAtr' | 'cautious' | 'minTrades'> = STANDARD_SCORE,
 ): { validated: boolean; robust: boolean } {
-  const validated = train.meanR > 0 && val.meanR > 0 && val.n >= MIN_VAL_TRADES && val.pf >= 1.1;
-  const broad = breadthN < 3 || breadth >= 0.6;
-  const robust = validated && hold.meanR > 0 && hold.n >= 20 && val.sqn >= 1 && train.sqn >= 1 && broad;
+  const validated = train.meanR > 0 && val.meanR > 0 && val.n >= s.minValTrades && val.pf >= s.minProfitFactor;
+  const broad = breadthN < s.minPairs || breadth >= s.minPairShare;
+  const robust = validated && hold.meanR > 0 && hold.n >= s.minHoldTrades && val.sqn >= s.minSqn && train.sqn >= s.minSqn && broad;
   return { validated, robust };
 }
 
@@ -231,46 +250,51 @@ export interface SegmentedR {
   perSet: { oosSum: number; oosN: number }[];
 }
 
-/** Runs the genome on every dataset and splits trade R-multiples into the three segments. */
 /**
  * Stop slippage used by the lab, in ATR multiples. Calibrated so that random strategies on
  * random (simulated) prices break even before costs instead of showing a false edge.
  */
 export let LAB_STOP_SLIP_ATR = 0.2;
+/** A lab that is running notices this by itself: its scores are void from then on. */
 export function setLabStopSlip(v: number): void {
   LAB_STOP_SLIP_ATR = v;
 }
 
-export function genomeR(g: Genome, datasets: readonly Dataset[], commissionPerLot: number, extra?: ExtraFilter): SegmentedR {
+/**
+ * Runs the genome on every dataset and splits trade R-multiples into the three segments. With
+ * only a commission, all other settings are the standard ones.
+ */
+export function genomeR(g: Genome, datasets: readonly Dataset[], settings: ScoreSettings | number, extra?: ExtraFilter): SegmentedR {
+  const s = typeof settings === 'number' ? scoreSettings({ ...DEFAULT_LAB, commissionPerLot: settings }) : settings;
   const out: SegmentedR = { train: [], val: [], hold: [], perSet: [] };
   const strategy = strategyById(g.strategy);
   if (!strategy) return out;
   for (const ds of datasets) {
     const c = ds.candles;
     const n = c.length;
-    if (n < 300) continue;
+    if (n < s.minBars) continue;
     const f = featuresFor(c);
-    const b1 = Math.floor(n * 0.6);
-    const b2 = Math.floor(n * 0.8);
+    const b1 = Math.floor(n * s.trainEnd);
+    const b2 = Math.floor(n * s.valEnd);
     const r = runBacktest({
       candles: c,
       strategy,
       params: g.params,
       pip: ds.pip,
       spreadPips: ds.spreadPips,
-      commissionPerLot,
-      startBalance: 100_000,
-      riskPct: 0.5,
-      fixedLots: 0.1,
+      commissionPerLot: s.commissionPerLot,
+      startBalance: s.startBalance,
+      riskPct: s.riskPct,
+      fixedLots: s.fixedLots,
       slAtr: g.slAtr,
       tpAtr: g.tpAtr,
       exitOnOpposite: g.exitOnOpposite,
-      allowLong: true,
-      allowShort: true,
+      allowLong: s.allowLong,
+      allowShort: s.allowShort,
       trendFilter: g.trend,
-      leverage: 500,
+      leverage: s.leverage,
       quoteToUsd: convFn(ds.conv),
-      stopSlipAtr: LAB_STOP_SLIP_ATR,
+      stopSlipAtr: s.stopSlipAtr,
       allowEntry: (i, side) => entryAllowed(g, f, i) && (!extra || extra(contextAt(f, c, i, side))),
     });
     const set = { oosSum: 0, oosN: 0 };
@@ -292,18 +316,22 @@ export function genomeR(g: Genome, datasets: readonly Dataset[], commissionPerLo
 }
 
 export function evaluateGenome(g: Genome, datasets: readonly Dataset[], cfg: LabConfig, dataVersion = 0): Evaluation {
-  const seg = genomeR(g, datasets, cfg.commissionPerLot);
-  const train = segmentStats(seg.train);
-  const val = segmentStats(seg.val);
-  const hold = segmentStats(seg.hold);
-  const penalty = train.n < cfg.minTrades ? (cfg.minTrades - train.n) * 0.08 : 0;
-  const cautious = cfg.cautious !== false;
-  const tSqn = cautious ? cautiousSqn(seg.train) : train.sqn;
-  const vSqn = cautious ? cautiousSqn(seg.val) : val.sqn;
+  return scoreGenome(g, datasets, scoreSettings(cfg), dataVersion);
+}
+
+/** Scores a rule on the data, with these settings and nothing else. */
+export function scoreGenome(g: Genome, datasets: readonly Dataset[], s: ScoreSettings, dataVersion = 0): Evaluation {
+  const seg = genomeR(g, datasets, s);
+  const train = segmentStats(seg.train, s.sqnTradesCap);
+  const val = segmentStats(seg.val, s.sqnTradesCap);
+  const hold = segmentStats(seg.hold, s.sqnTradesCap);
+  const penalty = train.n < s.minTrades ? (s.minTrades - train.n) * s.missingTradePenalty : 0;
+  const tSqn = s.cautious ? cautiousSqn(seg.train, s) : train.sqn;
+  const vSqn = s.cautious ? cautiousSqn(seg.val, s) : val.sqn;
   const fitness = tSqn - penalty;
   // Only strategies that can be validated are ranked, so the leaderboard holds deployable ones.
-  const score = train.n < 20 || val.n < (cautious ? MIN_VAL_TRADES : 10) ? -Infinity : Math.min(tSqn, vSqn);
-  const counted = seg.perSet.filter((p) => p.oosN >= 3);
+  const score = train.n < s.minTrainTrades || val.n < (s.cautious ? s.minValTrades : s.plainMinValTrades) ? -Infinity : Math.min(tSqn, vSqn);
+  const counted = seg.perSet.filter((p) => p.oosN >= s.minPairTrades);
   const breadthN = counted.length;
   const breadth = breadthN ? counted.filter((p) => p.oosSum > 0).length / breadthN : NaN;
   return {
@@ -317,7 +345,7 @@ export function evaluateGenome(g: Genome, datasets: readonly Dataset[], cfg: Lab
     score,
     breadth,
     breadthN,
-    ...gates(train, val, hold, breadth, breadthN),
+    ...gates(train, val, hold, breadth, breadthN, s),
     at: Date.now(),
     dataVersion,
   };
@@ -341,6 +369,7 @@ const voided = (list: readonly Evaluation[]): Evaluation[] => {
 };
 
 export class Lab {
+  /** This lab's own copy. Use configure() to change it: checkSettings() would also notice. */
   readonly cfg: LabConfig;
   stats: LabStats = {
     generation: 0,
@@ -359,6 +388,10 @@ export class Lab {
   readonly blacklist = new Set<string>();
   private readonly rng: Rng;
   private datasets: Dataset[] = [];
+  /** What the scores of now are made with: part of stats.dataId. */
+  private settings: ScoreSettings;
+  /** The data as it was handed over (with the series that are too short), and where it is from. */
+  private given: { datasets: readonly Dataset[]; source: string } | null = null;
   private pop: Evaluation[] = [];
   private queue: Genome[] = [];
   /** The leaderboard: only rules scored on the data in use. */
@@ -380,35 +413,56 @@ export class Lab {
 
   constructor(seed: number, cfg: LabConfig = DEFAULT_LAB) {
     this.rng = new Rng(seed);
-    this.cfg = cfg;
+    this.cfg = { ...cfg };
+    this.settings = scoreSettings(this.cfg);
+  }
+
+  /** The settings the scores of now are made with. */
+  scoreSettings(): ScoreSettings {
+    this.checkSettings();
+    return this.settings;
+  }
+
+  /** Changes settings of a lab that may be running. Returns true when that makes its scores void. */
+  configure(changes: Partial<LabConfig>): boolean {
+    Object.assign(this.cfg, changes);
+    return this.checkSettings();
   }
 
   /**
-   * Gives the lab its prices. Returns false when it already has exactly these, so its scores
-   * stay valid. Otherwise every score is void, and step() first scores all rules the search
-   * builds on (the leaderboard and the population) again.
+   * Compares the score settings with the ones the scores of now were made with. When one
+   * differs, every score is void, as with other prices: step() first makes them again.
+   *
+   * Everything that hands out scores, makes one or takes new data calls this first. So a change
+   * is noticed whichever way it came: configure(), setLabStopSlip() or an edit of `cfg`.
+   */
+  checkSettings(): boolean {
+    const now = scoreSettings(this.cfg);
+    if (sameSettings(now, this.settings)) return false;
+    this.settings = now;
+    if (this.given) this.load(this.given.datasets, this.given.source, this.stats.provisional);
+    this.countRetests();
+    return true;
+  }
+
+  /**
+   * Gives the lab its prices. Returns false when it already has exactly these and scores with
+   * the same settings, so its scores stay valid. Otherwise every score is void, and step()
+   * first scores all rules the search builds on (the leaderboard and the population) again.
    *
    * Provisional prices only stand in until the real ones are there. Rules found on them become
    * candidates to test on the real data, but they never replace a saved rule.
    */
   setData(datasets: Dataset[], kind: 'sim' | 'real', label: string, source = `${kind}: ${label}`, provisional = false): boolean {
-    const usable = datasets.filter((d) => d.candles.length >= 300);
-    const identity = dataIdentity(source, usable);
-    const changed = identity.id !== this.stats.dataId;
+    const otherSettings = this.checkSettings();
     /** The scores of this moment were made on stand-in prices. */
     const standIn = this.stats.provisional;
     if (provisional && !standIn) this.kept = this.hof();
     this.stats.provisional = provisional;
     this.stats.dataKind = kind;
     this.stats.dataLabel = label;
-    if (changed) {
-      this.datasets = usable;
-      this.stats.bars = identity.bars;
-      this.stats.lastBar = identity.lastBar;
-      this.stats.dataId = identity.id;
-      this.stats.dataVersion++;
-      this.voidScores(standIn);
-    }
+    this.given = { datasets: [...datasets], source };
+    const changed = this.load(datasets, source, standIn) || otherSettings;
     if (!provisional && this.kept.length) {
       // The real data is there: the rules from before the stand-in prices wait for their re-test.
       const scored = new Set(this.hofList.map((e) => e.id));
@@ -420,7 +474,25 @@ export class Lab {
   }
 
   /**
-   * Scores on other prices don't compare: nothing may be ranked, chosen or bred by them.
+   * Puts data to use with the settings of now. Returns false when neither has changed, so the
+   * scores stay valid. Otherwise they are void, and the lab has a new identity and version.
+   */
+  private load(datasets: readonly Dataset[], source: string, standIn: boolean): boolean {
+    const usable = datasets.filter((d) => d.candles.length >= this.settings.minBars);
+    const identity = scoreIdentity(dataIdentity(source, usable), this.settings);
+    if (identity.id === this.stats.dataId) return false;
+    this.datasets = usable;
+    this.stats.bars = identity.bars;
+    this.stats.lastBar = identity.lastBar;
+    this.stats.dataId = identity.id;
+    this.stats.dataVersion++;
+    this.voidScores(standIn);
+    return true;
+  }
+
+  /**
+   * Scores on other prices, or made with other settings, don't compare: nothing may be ranked,
+   * chosen or bred by them.
    *
    * With `standIn` the scores were made on stand-in prices. A rule found there is only a
    * candidate: it waits with the population for a score on the next prices and is never listed
@@ -466,6 +538,7 @@ export class Lab {
 
   /** The watched rules that have a score on the data in use (all of them once nothing waits). */
   watched(): Evaluation[] {
+    this.checkSettings();
     return this.watchList.flatMap((w) => this.watchScores.get(w.id) ?? []);
   }
 
@@ -497,6 +570,7 @@ export class Lab {
 
   /** The leaderboard, followed by the rules that still wait for a new score (dataVersion -1). */
   hof(): Evaluation[] {
+    this.checkSettings();
     return [...this.hofList, ...this.stale];
   }
 
@@ -511,6 +585,7 @@ export class Lab {
 
   /** The rules the next round may be bred from: all scored on the data in use. */
   parents(): Evaluation[] {
+    this.checkSettings();
     return [...this.elite(), ...this.hofList];
   }
 
@@ -529,6 +604,7 @@ export class Lab {
 
   /** Scores one rule: first those waiting for a new score, then new candidates. Returns null without data. */
   step(): Evaluation | null {
+    this.checkSettings();
     if (!this.datasets.length) return null;
     const again = this.retestNext();
     if (again) return again;
@@ -543,7 +619,7 @@ export class Lab {
   }
 
   private score(g: Genome): Evaluation {
-    return { ...evaluateGenome(g, this.datasets, this.cfg, this.stats.dataVersion), dataId: this.stats.dataId };
+    return { ...scoreGenome(g, this.datasets, this.settings, this.stats.dataVersion), dataId: this.stats.dataId };
   }
 
   /** Scores one waiting rule on the data in use. A re-test is not a new attempt, so it isn't counted as one. */
@@ -645,7 +721,7 @@ export class Lab {
 export function checkLessonOnHistory(
   genomes: readonly Genome[],
   datasets: readonly Dataset[],
-  commissionPerLot: number,
+  settings: ScoreSettings | number,
   blocks: (ctx: TradeContext) => boolean,
 ): { before: number; after: number; removed: number } {
   // before - after = the total R of the trades the lesson would have vetoed.
@@ -654,8 +730,8 @@ export function checkLessonOnHistory(
   let nBefore = 0;
   let nAfter = 0;
   for (const g of genomes) {
-    const a = genomeR(g, datasets, commissionPerLot);
-    const b = genomeR(g, datasets, commissionPerLot, (ctx) => !blocks(ctx));
+    const a = genomeR(g, datasets, settings);
+    const b = genomeR(g, datasets, settings, (ctx) => !blocks(ctx));
     for (const r of [...a.val, ...a.hold]) {
       before += r;
       nBefore++;
@@ -672,11 +748,11 @@ export function checkLessonOnHistory(
 export function validateLessonOnHistory(
   genomes: readonly Genome[],
   datasets: readonly Dataset[],
-  commissionPerLot: number,
+  settings: ScoreSettings | number,
   blocks: (ctx: TradeContext) => boolean,
 ): { ok: boolean; detail: string } {
   if (!genomes.length || !datasets.length) return { ok: false, detail: 'No strategies or history to check against' };
-  const { before, after, removed } = checkLessonOnHistory(genomes, datasets, commissionPerLot, blocks);
+  const { before, after, removed } = checkLessonOnHistory(genomes, datasets, settings, blocks);
   const vetoed = before - after;
   if (removed < 10) return { ok: false, detail: `History has only ${removed} such trades: not enough to confirm` };
   return vetoed < 0

@@ -353,19 +353,33 @@ async function main(): Promise<void> {
       pending.delete(m.req);
     }
   });
+  let labCommission = engine.state.settings.commissionPerLot;
   labIn({
     type: 'init',
     seed: randomSeed(),
-    commission: engine.state.settings.commissionPerLot,
+    commission: labCommission,
     hof: saved.lab?.hof ?? [],
     stats: saved.lab?.stats ?? {},
     blacklist: apState.blacklist,
     // A leaderboard three times the number of strategies, so there is always a choice.
     hofSize: Math.max(12, apState.config.maxDeployments * 3),
   });
+  /**
+   * The lab scores with the account's commission. When that has changed, its scores are void at
+   * once and are made again. Called where it is changed and before the autopilot looks at a
+   * score, so another way to change it can't be missed.
+   */
+  const syncLabSettings = () => {
+    const commission = engine.state.settings.commissionPerLot;
+    if (Object.is(commission, labCommission)) return;
+    const before = labCommission;
+    labCommission = commission;
+    labIn({ type: 'settings', commission });
+    log(`LAB commission changed from ${before} to ${commission} per lot per side: ${labStats?.retest ?? 0} rules to re-test first`);
+  };
   let dataLabel = '';
-  // The lab compares the prices themselves (see dataIdentity), so this can run as often as needed:
-  // the same prices change nothing, and new ones always get through.
+  // The lab compares the prices and settings themselves (see scoreIdentity), so this can run as
+  // often as needed: the same prices change nothing, and new ones always get through.
   const refreshData = () => {
     const d = chooseLabData({ tf: apState.config.tf, universe: apState.config.universe, mid: market.mid, market, ctrader, files: () => realDatasets(market.mid) });
     const before = labStats?.dataId;
@@ -513,8 +527,9 @@ async function main(): Promise<void> {
       apState.config.enabled = true;
       log('Autopilot was off; switched back ON (auto-trading is locked on)', 'warn');
     }
+    syncLabSettings();
     // The lab keeps a score on the data in use for every strategy that trades, so a candidate
-    // is only ever compared with it on the same prices.
+    // is only ever compared with it on the same prices and settings.
     const trading = autopilot.liveDeployments();
     const key = trading.map((d) => d.id).join(' ');
     if (key !== watching) {
@@ -774,6 +789,7 @@ ${s.marketOpen ? '' : '<div style="color:#ffc23d">FX market closed for the weeke
         engine.state.guard = { ...op.guard };
         engine.state.settings.leverage = op.leverage;
         engine.state.settings.commissionPerLot = op.commissionPerLot;
+        syncLabSettings();
         log(`Risk settings changed from the terminal: guard ${op.guard.enabled ? 'ON' : 'OFF'}, max risk ${op.guard.maxRiskPct}%, daily limit ${op.guard.dailyLossPct}%, max ${op.guard.maxPositions} positions, leverage 1:${op.leverage}`);
         out = { ok: true };
         break;

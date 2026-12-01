@@ -146,7 +146,13 @@ export function initAutopilotPanel(app: App, ap: Autopilot, lab: LabClient): Aut
     render();
   });
 
+  /** The lab scores with the account's commission: it hears of a change before any score is used. */
+  function syncSettings(): void {
+    lab.setCommission(app.engine.state.settings.commissionPerLot);
+  }
+
   function currentHof(): Evaluation[] {
+    syncSettings();
     return usableBoard(lab.hof, lab.stats);
   }
 
@@ -319,6 +325,7 @@ export function initAutopilotPanel(app: App, ap: Autopilot, lab: LabClient): Aut
   return {
     render,
     tick: () => {
+      syncSettings();
       // New bars arrive over time: give the lab fresh history every 30 minutes.
       if (cfg().labData === 'sim' && Date.now() - lastDataRefresh > 30 * 60_000) refreshData();
       if (app.prefs.tab === 'autopilot') renderDeployments();
