@@ -51,19 +51,26 @@ export function choosePrices(env: Settings, storedTokens: boolean): PriceChoice 
 /** Why there are no prices without a broker and without the simulator. */
 export const NO_BROKER = 'The bot is paused: no broker is set up. Set one up, or allow made-up prices with NEONFX_SIMULATOR=on';
 
+/** Why there are no prices while the owner has to choose a saved account (see StateFile). */
+export const ON_HOLD = 'The bot is paused: it is not clear which saved account is the right one, so it waits for its owner';
+
 /**
  * The bot's one price source. Everything asks this object, so what is behind it can come later.
  *
  * Until something is, the bot is paused: no prices, no trades, and open positions wait. With a
  * broker that lasts until it is connected. Without one it lasts until the bot is started with
- * other settings (see choosePrices). It never falls back on the simulator by itself.
+ * other settings (see choosePrices). It never falls back on the simulator by itself. On hold it
+ * has no prices at all, because they would open and close trades in the wrong account.
  */
 export class PriceFeed implements BotMarket {
   private source: BotMarket | null = null;
   /** The broker that the bot waits for while there is no source ('' when none is set up). */
   waitingFor = '';
+  /** The owner has to choose an account first: until the bot is started again, no source is used. */
+  hold = false;
 
   use(source: BotMarket): void {
+    if (this.hold) return;
     this.source = source;
     this.waitingFor = '';
   }
@@ -77,6 +84,7 @@ export class PriceFeed implements BotMarket {
   }
 
   get label(): string {
+    if (this.hold) return 'PAUSED · waiting for its owner';
     return this.source?.label ?? (this.waitingFor ? `PAUSED · waiting for ${this.waitingFor}` : 'PAUSED · no broker is set up');
   }
 
@@ -104,6 +112,7 @@ export class PriceFeed implements BotMarket {
   }
 
   closedReason(): string | null {
+    if (this.hold) return ON_HOLD;
     if (!this.source) return this.waitingFor ? `The bot is paused: it waits for ${this.waitingFor}` : NO_BROKER;
     return this.source.closedReason?.() ?? null;
   }

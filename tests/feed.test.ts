@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { addPrice, buildSeries, MAX_BARS, mergeBars, repairSeries } from '../bot/bars';
 import { CTraderMarket, PT, type Tokens } from '../bot/ctrader';
-import { BrokerLink, choosePrices, NO_BROKER, PriceFeed, RETRY_AFTER, researchRetry, simulatorAllowed, type BotMarket } from '../bot/feed';
+import { BrokerLink, choosePrices, NO_BROKER, ON_HOLD, PriceFeed, RETRY_AFTER, researchRetry, simulatorAllowed, type BotMarket } from '../bot/feed';
 import { OandaMarket, type OandaClient } from '../bot/oanda';
 import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, TradingEngine } from '../src/core/account';
 import type { Candle } from '../src/core/candles';
@@ -63,6 +63,21 @@ describe('where the prices come from', () => {
 });
 
 // ------------------------------------------------------------------ no broker yet
+
+describe('while its owner has to choose an account', () => {
+  it('there is never a price, whatever source is offered', () => {
+    const feed = new PriceFeed();
+    feed.hold = true;
+    const source: BotMarket = { time: 1, label: 'broker', real: true, lastPrice: 1, quote: () => ({ symbol: 'EURUSD', bid: 1, ask: 1, mid: 1, spread: 0, t: 1 }), mid: () => 1, series: () => [], isOpen: () => true, advanceTo: (_n, f) => f?.() };
+    feed.use(source);
+    let steps = 0;
+    feed.advanceTo(Date.now(), () => steps++);
+    expect([feed.ready, feed.real, feed.isOpen(), feed.quote('EURUSD'), feed.mid('EURUSD'), steps]).toEqual([false, false, false, undefined, undefined, 0]);
+    expect([feed.label, feed.closedReason()]).toEqual(['PAUSED · waiting for its owner', ON_HOLD]);
+    feed.waitingFor = 'cTrader';
+    expect([feed.label, feed.closedReason()]).toEqual(['PAUSED · waiting for its owner', ON_HOLD]);
+  });
+});
 
 describe('without a broker and without the simulator', () => {
   it('there is no price, and the reason says what to do', () => {

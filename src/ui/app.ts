@@ -962,6 +962,7 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
       now,
       broker: null,
       simulator: true,
+      hold: false,
       prices: { last: market.time, open: market.isOpen(), closedReason: null },
       lab: {
         running: lab?.running ?? false,

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { soon, StateFile } from '../bot/stateFile';
-import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, parseState, TradingEngine, type AccountState } from '../src/core/account';
+import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, parseState, TradingEngine, type AccountState, type ClosedTrade } from '../src/core/account';
 import { load, loadValid, save } from '../src/core/storage';
 import { FakeMarket } from './helpers';
 
@@ -40,6 +40,7 @@ afterEach(() => Object.assign(disk, { steps: 0, cutAt: Infinity, renamed: null }
 
 interface State {
   account: unknown;
+  savedAt?: number;
 }
 let dir = '';
 let file = '';
@@ -54,6 +55,11 @@ afterEach(() => rmSync(dir, { recursive: true, force: true }));
 const check = (d: Partial<State>) => (parseState(d.account) ? '' : 'the account is not valid');
 const open = (every = 3_600_000) => new StateFile<State>(file, check, every, () => clock);
 const account = (balance = 9_924.01): AccountState => ({ ...freshState(), balance });
+/** The same account later: after one more trade with this result. */
+function traded(a: AccountState, net = 10): AccountState {
+  const trade: ClosedTrade = { id: a.nextId + 1, positionId: a.nextId, symbol: 'EURUSD', side: 'buy', units: 1000, entry: 1.1, exit: 1.2, openTime: 1, closeTime: 2, pips: 1, gross: net, commission: 0, net, reason: 'tp', r: 1, mfe: 1, mae: 0 };
+  return { ...a, balance: a.balance + net, nextId: a.nextId + 2, history: [...a.history, trade] };
+}
 const names = () => readdirSync(dir).sort();
 const kept = (what: string) => names().filter((n) => n.includes(what));
 const balance = (d: Partial<State>) => (d.account as AccountState | undefined)?.balance;
@@ -115,10 +121,14 @@ describe('the state file', () => {
     expect(kept('unreadable')).toHaveLength(2);
   });
 
-  it('does not start when a file that can\'t be read can\'t be kept either', () => {
+  it('waits for its owner when a file is there but can\'t be read, and saves nothing', () => {
     mkdirSync(file); // reading this fails, and not because it is missing
-    expect(() => open().load()).toThrow();
-    expect(existsSync(file)).toBe(true);
+    const s = open();
+    const got = s.load();
+    expect([got.data, got.from]).toEqual([{}, 'unclear']);
+    expect(got.problem).toContain("neonfx-state.json can't be read (EISDIR");
+    expect([s.save({ account: account() }), s.error]).toEqual([false, got.problem]);
+    expect(names()).toEqual(['neonfx-state.json']);
   });
 
   it('never writes a state that could not be loaded again, and says why', () => {
@@ -170,16 +180,21 @@ describe('when the state file is gone', () => {
     const s = open();
     s.save({ account: account(1234) });
     rmSync(file);
-    utimesSync(s.copy, new Date('2026-11-30T18:00:00Z'), new Date('2026-11-30T18:00:00Z'));
+    // When the file itself was last changed says nothing: a backup that is put back can have any time.
+    utimesSync(s.copy, new Date('2020-01-01T00:00:00Z'), new Date('2020-01-01T00:00:00Z'));
     return text(s.copy);
   }
+  /** The good copy, and how it is kept before anything else happens. */
+  const KEPT = expect.stringMatching(/^neonfx-state\.good\.original-[0-9a-f]{12}\.json$/);
 
   it('goes on with the good copy, says so with its time, and changes nothing on disk yet', () => {
     const copy = lost();
     const got = open().load();
     expect([got.from, balance(got.data)]).toEqual(['copy', 1234]);
-    expect(got.problem).toBe('The saved state is missing. Restored from neonfx-state.good.json of 2026-11-30T18:00:00.000Z: what happened after that is not in it');
-    expect([names(), text(copyFile())]).toEqual([['neonfx-state.good.json'], copy]);
+    expect(got.problem).toBe(
+      `The saved state is missing. Restored from neonfx-state.good.json of 2026-12-01T00:00:00.000Z, kept as ${join(dir, kept('original')[0])}: what happened after that is not in it`,
+    );
+    expect([names(), text(copyFile()), text(join(dir, kept('original')[0]))]).toEqual([['neonfx-state.good.json', KEPT], copy, copy]);
   });
 
   it('comes back with the same account after each restart, saved or not', () => {
@@ -187,12 +202,13 @@ describe('when the state file is gone', () => {
     for (let k = 0; k < 3; k++) {
       clock += 30_000;
       expect(open().load()).toMatchObject({ from: 'copy', data: { account: { balance: 1234 } } });
-      expect([names(), text(copyFile())]).toEqual([['neonfx-state.good.json'], copy]);
+      expect([names(), text(copyFile())]).toEqual([['neonfx-state.good.json', KEPT], copy]);
     }
     const s = open();
     const { data } = s.load();
-    expect(s.save({ account: { ...(data.account as AccountState), balance: 1240 } })).toBe(true);
+    expect(s.save({ account: traded(data.account as AccountState, 6) })).toBe(true);
     for (let k = 0; k < 2; k++) expect(open().load()).toMatchObject({ from: 'file', problem: '', data: { account: { balance: 1240 } } });
+    expect(text(join(dir, kept('original')[0]))).toBe(copy);
   });
 
   it('leaves the copy alone until the restored state has been saved, and for the first hour', () => {
@@ -242,26 +258,31 @@ describe('when the state file is gone', () => {
   it('is never a silent new start when something was kept here before', () => {
     lost();
     writeFileSync(file, 'broken');
-    writeFileSync(`${file}.tmp`, JSON.stringify({ account: account(77) }));
     expect(open().load().from).toBe('copy');
-    for (const n of ['neonfx-state.json', 'neonfx-state.good.json', 'neonfx-state.json.tmp']) rmSync(join(dir, n));
+    for (const n of ['neonfx-state.json', 'neonfx-state.good.json']) rmSync(join(dir, n));
     // Files of something else say nothing about the account.
     for (const n of ['neonfx.log', 'neonfx-state.txt', 'other-0123456789ab.json']) writeFileSync(join(dir, n), '');
     const was = names();
     for (let k = 0; k < 2; k++) {
       const got = open().load();
       expect([got.data, got.from]).toEqual([{}, 'new']);
-      expect(got.problem).toBe(`The saved state is missing. There is no good copy, so this is a new start. Kept here: ${[...kept('unused'), ...kept('unreadable')].sort().join(', ')}`);
-      expect([kept('unused').length, kept('unreadable').length, names()]).toEqual([1, 1, was]);
+      expect(got.problem).toBe(`The saved state is missing. There is no good copy, so this is a new start. Kept here: ${[...kept('original'), ...kept('unreadable')].sort().join(', ')}`);
+      expect([kept('original').length, kept('unreadable').length, names()]).toEqual([1, 1, was]);
     }
-    for (const n of [...kept('unused'), ...kept('unreadable')]) rmSync(join(dir, n));
+    for (const n of [...kept('original'), ...kept('unreadable')]) rmSync(join(dir, n));
     expect(open().load()).toEqual({ data: {}, from: 'new', problem: '' });
   });
 
-  it('does not start when the copy is there but can\'t be read: it may be fine', () => {
-    mkdirSync(copyFile());
-    expect(() => open().load()).toThrow(/neonfx-state\.good\.json/);
-    expect(names()).toEqual(['neonfx-state.good.json']);
+  it('waits for its owner when the copy is there but can\'t be read: it may be fine, or newer', () => {
+    for (const main of [null, 'broken', JSON.stringify({ account: account(50) })]) {
+      for (const n of names()) rmSync(join(dir, n), { recursive: true });
+      if (main !== null) writeFileSync(file, main);
+      mkdirSync(copyFile());
+      const s = open();
+      const got = s.load();
+      expect([got.from, got.problem.includes("neonfx-state.good.json can't be read (EISDIR")]).toEqual(['unclear', true]);
+      expect([s.save({ account: account(5) }), names().includes('neonfx-state.json'), main === null || text(file) === main]).toEqual([false, main !== null, true]);
+    }
   });
 
   it.each([
@@ -285,70 +306,76 @@ describe('when the state file is gone', () => {
     }
   });
 
-  it('prefers the good copy, and never uses a write that was cut off', () => {
-    lost();
-    writeFileSync(`${file}.tmp`, JSON.stringify({ account: account(77) }));
-    expect(balance(open().load().data)).toBe(1234);
-    rmSync(copyFile());
-    writeFileSync(`${file}.tmp`, JSON.stringify({ account: account(77) }).slice(0, -1));
-    const got = open().load();
-    expect([got.from, got.problem]).toEqual(['new', expect.stringContaining("neonfx-state.json.tmp can't be used")]);
-    expect(kept('unreadable')).toHaveLength(1);
+  it('never uses a write that was cut off, and keeps it', () => {
+    const copy = lost();
+    const cut = JSON.stringify({ account: traded(account(1234)) }).slice(0, -1);
+    writeFileSync(`${file}.tmp`, cut);
+    for (const from of ['copy', 'new']) {
+      const got = open().load();
+      expect([got.from, got.problem]).toEqual([from, expect.stringContaining("neonfx-state.json.tmp can't be used")]);
+      expect([text(join(dir, kept('unreadable')[0])), kept('unreadable').length]).toEqual([cut, 1]);
+      if (from === 'copy') expect([balance(got.data), text(copyFile())]).toEqual([1234, copy]);
+      for (const n of [...kept('original'), 'neonfx-state.good.json']) rmSync(join(dir, n), { force: true });
+    }
   });
 
   it('keeps a finished write that it does not use: the next write would go over it', () => {
     for (const damaged of [false, true]) {
       for (const n of names()) rmSync(join(dir, n));
-      lost();
+      const old = account(1234);
+      const s = open();
+      s.save({ account: traded(traded(old)) });
+      rmSync(file);
       if (damaged) writeFileSync(file, 'broken');
-      // Both can hold trades that the copy does not have. One that was cut off holds nothing.
-      const left = [`${file}.tmp`, `${copyFile()}.tmp`].map((f, k) => [f, JSON.stringify({ account: account(77 + k) })]);
+      const left = [old, traded(old)].map((a, k) => [[`${file}.tmp`, `${copyFile()}.tmp`][k], JSON.stringify({ account: a })]);
       for (const [f, content] of left) writeFileSync(f, content);
       for (let k = 0; k < 2; k++) {
-        const s = open();
-        const got = s.load();
-        expect([got.from, balance(got.data)]).toEqual(['copy', 1234]);
-        expect(kept('unused').map((n) => text(join(dir, n))).sort()).toEqual(left.map(([, content]) => content));
-        for (const n of kept('unused')) expect(got.problem).toContain(n);
-        expect(got.problem).toMatch(/of 2026-11-30T18:00:00\.000Z: what happened after that is not in it\. neonfx-state\.json\.tmp is not used; it is kept as .+\. neonfx-state\.good\.json\.tmp is not used; it is kept as /);
-        if (!k) continue;
-        expect(s.save({ account: account(5) })).toBe(true);
-        expect(kept('unused')).toHaveLength(2);
+        const again = open();
+        const got = again.load();
+        expect([got.from, balance(got.data)]).toEqual(['copy', 1254]);
+        const contents = kept('original').map((n) => text(join(dir, n)));
+        expect([contents.length, ...left.map(([, content]) => contents.includes(content)), contents.includes(text(copyFile()))]).toEqual([3, true, true, true]);
+        expect(got.problem).toMatch(/what happened after that is not in it\. neonfx-state\.json\.tmp is not used; it is kept as .+\. neonfx-state\.good\.json\.tmp is not used; it is kept as /);
+        if (k) expect([again.save({ account: traded(got.data.account as AccountState) }), kept('original').length]).toEqual([true, 3]);
       }
     }
-    for (const n of names()) rmSync(join(dir, n));
-    lost();
-    writeFileSync(`${file}.tmp`, '{"account":');
-    expect([open().load().problem.includes('not used'), kept('unused')]).toEqual([false, []]);
-    // The same when the write of the state itself is the one that is used.
-    for (const n of names()) rmSync(join(dir, n));
-    for (const [k, f] of [`${file}.tmp`, `${copyFile()}.tmp`].entries()) writeFileSync(f, JSON.stringify({ account: account(77 + k) }));
-    expect([balance(open().load().data), kept('unused').map((n) => balance(JSON.parse(text(join(dir, n))) as State))]).toEqual([77, [78]]);
   });
 
-  const begins: [string, () => void][] = [
-    ['the file is gone', () => void lost()],
-    ['the file is damaged', () => (lost(), writeFileSync(file, 'broken'))],
-    ['a newer finished write is left next to the copy', () => (lost(), writeFileSync(`${file}.tmp`, JSON.stringify({ account: account(1237) })))],
-    ['only a finished write is left', () => writeFileSync(`${file}.tmp`, JSON.stringify({ account: account(1234) }))],
-    ['the copy is damaged and a finished write is left', () => (writeFileSync(copyFile(), 'broken'), writeFileSync(`${file}.tmp`, JSON.stringify({ account: account(1234) })))],
+  const start = account(1234);
+  const put = (f: string, a: AccountState, savedAt: number) => writeFileSync(f, JSON.stringify({ account: a, savedAt }));
+  /** Each beginning, the newest account that is there, and what has to be there for good: everything before a restore. */
+  const begins: [string, () => void, AccountState, 'all' | 'broken' | 'none'][] = [
+    ['the file is gone', () => void lost(), start, 'all'],
+    ['the file is damaged', () => (lost(), writeFileSync(file, 'broken')), start, 'all'],
+    ['the file is older than the copy', () => (put(file, start, 1), put(copyFile(), traded(start), 2)), traded(start), 'all'],
+    ['the file is older than a finished write', () => (put(file, start, 1), put(copyFile(), start, 1), put(`${file}.tmp`, traded(start), 2)), traded(start), 'all'],
+    ['the copy is older than a finished write, and the file is gone', () => (lost(), put(`${file}.tmp`, traded(start), clock + 1)), traded(start), 'all'],
+    ['only a finished write is left', () => put(`${file}.tmp`, start, 1), start, 'all'],
+    ['the copy is damaged and a finished write is left', () => (writeFileSync(copyFile(), 'broken'), put(`${file}.tmp`, start, 1)), start, 'all'],
+    ['the file is good and the copy is damaged', () => (put(file, start, 1), writeFileSync(copyFile(), 'broken')), start, 'broken'],
+    ['the file is newer than the copy', () => (put(file, traded(start), 2), put(copyFile(), start, 1)), traded(start), 'none'],
   ];
-  it.each(begins)('%s: the power can go out at any step of the recovery, and the account is never lost', (_name, begin) => {
+  it.each(begins)('%s: the power can go out at any step, and the newest account is never lost', (_name, begin, newest, keeps) => {
+    const ways = [newest, traded(newest, 1), traded(traded(newest, 1), 1), traded(traded(traded(newest, 1), 1), 1)].map((a) => JSON.stringify(a));
     const run = () => {
       const s = open();
-      const { data } = s.load();
-      for (const add of [1, 2, 3]) {
-        if (!s.save({ account: { ...(data.account as AccountState), balance: 1234 + add } })) throw new Error(s.error);
+      let a = s.load().data.account as AccountState;
+      for (let k = 0; k < 3; k++) {
+        a = traded(a, 1);
+        if (!s.save({ account: a })) throw new Error(s.error);
         clock += 3_600_000;
       }
     };
+    const begun = clock;
     begin();
+    const originals = keeps === 'all' ? names().map((n) => text(join(dir, n))) : keeps === 'broken' ? ['broken'] : [];
     disk.steps = 0;
     run();
     const total = disk.steps;
     expect(total).toBeGreaterThan(12);
     for (let cut = 1; cut <= total; cut++) {
       for (const n of names()) rmSync(join(dir, n));
+      clock = begun;
       begin();
       Object.assign(disk, { steps: 0, cutAt: cut });
       try {
@@ -358,9 +385,215 @@ describe('when the state file is gone', () => {
       }
       expect(disk.steps).toBeGreaterThanOrEqual(cut);
       disk.cutAt = Infinity;
-      const got = open().load();
-      expect([cut, got.from === 'new', [1234, 1235, 1236, 1237].includes(balance(got.data) ?? 0)]).toEqual([cut, false, true]);
+      // Twice: a restart after a restart finds the same.
+      for (const again of [1, 2]) {
+        const got = open().load();
+        expect([cut, again, got.from === 'new' || got.from === 'unclear', ways.includes(JSON.stringify(got.data.account))]).toEqual([cut, again, false, true]);
+      }
+      const there = names().map((n) => text(join(dir, n)));
+      for (const o of originals) expect([cut, there.includes(o)]).toEqual([cut, true]);
     }
+  });
+});
+
+describe('when the state file and its copy are both valid', () => {
+  const copyFile = () => file.replace('.json', '.good.json');
+  const text = (f: string) => readFileSync(f, 'utf8');
+  const put = (f: string, a: AccountState, savedAt?: number) => writeFileSync(f, JSON.stringify({ account: a, ...(savedAt === undefined ? {} : { savedAt }) }));
+  const T1 = Date.UTC(2026, 10, 30, 10);
+  const T2 = Date.UTC(2026, 10, 30, 12);
+  const base = account(1234);
+  const newer = traded(traded(base));
+  /** Every file with its content. */
+  const files = () => Object.fromEntries(names().map((n) => [n, text(join(dir, n))]));
+  const originals = () => kept('original').map((n) => text(join(dir, n)));
+  /** When the files were last changed, the other way round as well: that must make no difference. */
+  const touched = [['2020-01-01', '2030-01-01'], ['2030-01-01', '2020-01-01']];
+
+  it.each(touched)('a newer copy is used, and both are kept as they were (files of %s and %s)', (mainTime, copyTime) => {
+    put(file, base, T1);
+    put(copyFile(), newer, T2);
+    utimesSync(file, new Date(mainTime), new Date(mainTime));
+    utimesSync(copyFile(), new Date(copyTime), new Date(copyTime));
+    const [main, copy] = [text(file), text(copyFile())];
+    for (let k = 0; k < 4; k++) {
+      const got = open().load();
+      expect([got.from, got.data.account]).toEqual(['copy', newer]);
+      expect(got.problem).toMatch(
+        /^The saved state of 2026-11-30T10:00:00\.000Z is older than neonfx-state\.good\.json of 2026-11-30T12:00:00\.000Z; it is kept as .+neonfx-state\.original-.+\.json\. Restored from neonfx-state\.good\.json of 2026-11-30T12:00:00\.000Z, kept as .+neonfx-state\.good\.original-.+\.json: what happened after that is not in it$/,
+      );
+      // Nothing has been overwritten, however often it restarts before the first save.
+      expect([text(file), text(copyFile()), originals().sort(), names().length]).toEqual([main, copy, [main, copy].sort(), 4]);
+    }
+    const s = open();
+    s.load();
+    const next = traded(newer);
+    expect(s.save({ account: next })).toBe(true);
+    for (let k = 0; k < 3; k++) expect(open().load()).toMatchObject({ from: 'file', problem: '', data: { account: next } });
+    expect(originals().sort()).toEqual([main, copy].sort());
+  });
+
+  it.each(touched)('a newer file is used, and only then its copy is replaced (files of %s and %s)', (mainTime, copyTime) => {
+    put(file, newer, T2);
+    put(copyFile(), base, T1);
+    utimesSync(file, new Date(mainTime), new Date(mainTime));
+    utimesSync(copyFile(), new Date(copyTime), new Date(copyTime));
+    const main = text(file);
+    for (let k = 0; k < 4; k++) {
+      expect(open().load()).toMatchObject({ from: 'file', problem: '', data: { account: newer } });
+      expect(files()).toEqual({ 'neonfx-state.json': main, 'neonfx-state.good.json': main });
+    }
+  });
+
+  // What the two accounts are to each other, as [the file's, the copy's].
+  const other = traded(base, 77);
+  const moved: AccountState = { ...base, positions: [{ id: 1000, symbol: 'EURUSD', side: 'buy', units: 1000, entry: 1.1, openTime: 1, sl: 1.09, tp: null, trailPips: null, slPips: null, tpPips: null, trailed: false, openCommission: 0, initialRisk: null, mfe: 0, mae: 0, fromOrder: null }] };
+  const pairs: [string, AccountState, AccountState][] = [
+    ['the same', base, base],
+    ['the same trades, and a stop that was moved', moved, { ...moved, positions: [{ ...moved.positions[0], sl: 1.095 }] }],
+    ['more in the file', newer, base],
+    ['more in the copy', base, newer],
+    ['each went its own way', newer, traded(other, 1)],
+    ['another balance with the same trades', newer, { ...newer, balance: newer.balance + 1 }],
+    ['a new account in the file', freshState(), { ...newer, balance: 10_020 }],
+    ['a new account in the copy', { ...newer, balance: 10_020 }, freshState()],
+    ['another start balance', newer, { ...newer, settings: { ...newer.settings, startBalance: 5000 } }],
+  ];
+  const times: [string, number | undefined, number | undefined][] = [
+    ['the file is newer', T2, T1],
+    ['the copy is newer', T1, T2],
+    ['both have the same time', T1, T1],
+    ['there are no times', undefined, undefined],
+    ['only the file has a time', T1, undefined],
+    ['the time of the copy is not a time', T1, NaN],
+  ];
+  /** Which one is used: only when it holds everything of the other one and no time speaks against it. */
+  const used: Record<string, string> = {
+    'the same': 'file copy file file file file',
+    'the same trades, and a stop that was moved': 'file copy unclear unclear unclear unclear',
+    'more in the file': 'file unclear file file file file',
+    'more in the copy': 'unclear copy copy copy copy copy',
+    'each went its own way': 'unclear unclear unclear unclear unclear unclear',
+    'another balance with the same trades': 'unclear unclear unclear unclear unclear unclear',
+    'a new account in the file': 'unclear copy copy copy copy copy',
+    'a new account in the copy': 'file unclear file file file file',
+    'another start balance': 'unclear unclear unclear unclear unclear unclear',
+  };
+  const all = pairs.flatMap(([what, a, b]) => times.map(([when, ta, tb], k) => [what, when, used[what].split(' ')[k], a, b, ta, tb] as const));
+  it.each(all)('%s, %s: %s', (_what, _when, expected, inFile, inCopy, fileTime, copyTime) => {
+    put(file, inFile, fileTime);
+    put(copyFile(), inCopy, copyTime);
+    const before = files();
+    const s = open();
+    const got = s.load();
+    expect(got.from).toBe(expected);
+    if (expected !== 'unclear') expect(got.data.account).toEqual(expected === 'file' ? inFile : inCopy);
+    if (expected === 'file') return expect([got.problem, text(file)]).toEqual(['', before['neonfx-state.json']]);
+    // Anything else leaves both as they are, and keeps them first.
+    expect(files()).toMatchObject(before);
+    expect(originals().sort()).toEqual([...new Set(Object.values(before))].sort());
+    if (expected === 'unclear') expect([s.save({ account: traded(base) }), files()]).toEqual([false, { ...before, ...Object.fromEntries(kept('original').map((n) => [n, text(join(dir, n))])) }]);
+  });
+
+  it('two accounts that went their own way: it waits, saves nothing, says what to do, and goes on with the one that is left', () => {
+    for (const choice of ['file', 'copy'] as const) {
+      for (const n of names()) rmSync(join(dir, n));
+      put(file, newer, T1);
+      put(copyFile(), traded(other, 1), T2);
+      const before = files();
+      for (let k = 0; k < 3; k++) {
+        const s = open(0);
+        const got = s.load();
+        expect(got).toMatchObject({ from: 'unclear', problem: s.error });
+        expect(got.problem).toBe(
+          'It is not clear which saved account is the right one, so nothing is traded or saved. ' +
+            'neonfx-state.json: saved 2026-11-30T10:00:00.000Z, balance 1254.00, 2 closed trades, 0 open positions, 0 waiting orders, next number 1005; ' +
+            'neonfx-state.good.json: saved 2026-11-30T12:00:00.000Z, balance 1312.00, 2 closed trades, 0 open positions, 0 waiting orders, next number 1005. ' +
+            `Kept as ${kept('original').sort((a, b) => a.length - b.length).join(', ')}. ` +
+            'Stop the bot, move each file that should not be used to another folder, and start it again',
+        );
+        for (let n = 0; n < 5; n++) {
+          clock += 3_600_000;
+          expect([s.save({ account: traded(newer) }), s.savedAt, s.error]).toEqual([false, 0, got.problem]);
+        }
+        expect(files()).toMatchObject(before);
+        expect([names().length, originals().sort()]).toEqual([4, Object.values(before).sort()]);
+      }
+      // The owner moves one of them away.
+      rmSync(choice === 'file' ? copyFile() : file);
+      const s = open();
+      const got = s.load();
+      expect([got.from, got.data.account]).toEqual([choice, choice === 'file' ? newer : traded(other, 1)]);
+      expect(s.save({ account: traded(got.data.account as AccountState) })).toBe(true);
+      expect(open().load()).toMatchObject({ from: 'file', problem: '' });
+      // Also the one that was moved away is still kept.
+      expect(Object.values(before).every((x) => originals().includes(x))).toBe(true);
+    }
+  });
+
+  it('a finished write that only missed its name counts as well: the newest one is used, or it waits', () => {
+    const write = () => `${file}.tmp`;
+    const cases: [AccountState, number, string][] = [
+      [newer, T2, 'copy'], // the power went out before it got its name
+      [base, T1 - 1, 'file'],
+      [base, T1, 'file'],
+      [newer, T1 - 1, 'unclear'],
+      [{ ...newer, balance: 1 }, T2, 'unclear'],
+    ];
+    for (const [a, savedAt, expected] of cases) {
+      for (const n of names()) rmSync(join(dir, n));
+      put(file, base, T1);
+      put(copyFile(), base, T1);
+      put(write(), a, savedAt);
+      const left = text(write());
+      for (let k = 0; k < 2; k++) {
+        const s = open();
+        const got = s.load();
+        expect([expected, savedAt, got.from, (got.data.account as AccountState).nextId]).toEqual([expected, savedAt, expected, expected === 'copy' ? newer.nextId : base.nextId]);
+        // It is the good copy now, so that the next write can't go over it.
+        if (expected === 'copy') expect([existsSync(write()), text(copyFile())]).toEqual([false, left]);
+        if (expected !== 'file') expect(originals()).toContain(left);
+        if (expected === 'unclear') expect([s.save({ account: a }), text(write())]).toEqual([false, left]);
+      }
+    }
+  });
+
+  it('a damaged copy or write next to a good file is kept before anything goes over it, and that is said', () => {
+    for (const bad of ['neonfx-state.good.json', 'neonfx-state.json.tmp', 'neonfx-state.good.json.tmp']) {
+      for (const n of names()) rmSync(join(dir, n));
+      put(file, base, T1);
+      const cut = JSON.stringify({ account: newer, savedAt: T2 }).slice(0, -2);
+      writeFileSync(join(dir, bad), cut);
+      const s = open();
+      const got = s.load();
+      const [aside, ...more] = kept('unreadable');
+      expect([got.from, got.data.account, more]).toEqual(['file', base, []]);
+      expect([got.problem.startsWith(`${bad} can't be used (`), got.problem.endsWith(`; it is kept as ${join(dir, aside)}`)]).toEqual([true, true]);
+      expect(s.save({ account: traded(base) })).toBe(true);
+      clock += 3_600_000;
+      expect([s.save({ account: traded(traded(base)) }), text(join(dir, aside))]).toEqual([true, cut]);
+      expect(open().load()).toMatchObject({ from: 'file', data: { account: traded(traded(base)) } });
+    }
+  });
+
+  it('the saved time never goes back, so a clock that does can not make the newest account look old', () => {
+    const s = open();
+    let a = moved;
+    s.save({ account: a }); // the copy is of this moment
+    clock -= 86_400_000;
+    for (let k = 0; k < 3; k++) s.save({ account: (a = traded(a)) });
+    for (let run = 0; run < 3; run++) {
+      const again = open();
+      expect(again.load()).toMatchObject({ from: 'file', problem: '', data: { account: a } });
+      clock -= 86_400_000;
+      // Also when nothing got a number: only the time can tell.
+      a = { ...a, positions: a.positions.map((p) => ({ ...p, sl: 1.091 + run / 1000 })) };
+      expect(again.save({ account: a })).toBe(true);
+    }
+    expect(open().load()).toMatchObject({ from: 'file', problem: '', data: { account: a } });
+    const times = [file, copyFile()].map((f) => (JSON.parse(text(f)) as State).savedAt!);
+    expect(times[0]).toBeGreaterThanOrEqual(times[1]);
+    expect(s.savedAt).toBeLessThan(times[0]); // the status shows the clock
   });
 });
 

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
-import { NO_BROKER } from '../bot/feed';
+import { NO_BROKER, ON_HOLD } from '../bot/feed';
 import { detectLang, hasTranslation, setLang, tr, trLines } from '../src/core/i18n';
 import { dateTime } from '../src/core/format';
 
@@ -107,22 +107,39 @@ describe('Dutch translation', () => {
 
   it('tells in plain Dutch where a saved state came from, and why the bot has no prices', () => {
     setLang('nl');
-    expect(tr('NEONFX · The saved state is missing. Restored from neonfx-state.good.json of 2026-12-01T10:00:00.000Z: what happened after that is not in it')).toBe(
-      'NEONFX · De bewaarde status ontbreekt. Hersteld uit neonfx-state.good.json van 2026-12-01T10:00:00.000Z: wat daarna is gebeurd, staat er niet in',
+    expect(tr('NEONFX · The saved state is missing. Restored from neonfx-state.good.json of 2026-12-01T10:00:00.000Z, kept as /app/data/a.json: what happened after that is not in it')).toBe(
+      'NEONFX · De bewaarde status ontbreekt. Hersteld uit neonfx-state.good.json van 2026-12-01T10:00:00.000Z, bewaard als /app/data/a.json: wat daarna is gebeurd, staat er niet in',
     );
     expect(
-      tr("The saved state can't be used (the file is empty); it is kept as /app/data/a.json. neonfx-state.good.json can't be used (it is not a saved state); it is kept as /app/data/b.json. Restored from neonfx-state.json.tmp of 2026-12-01T10:00:00.000Z: what happened after that is not in it"),
+      tr("The saved state can't be used (the file is empty); it is kept as /app/data/a.json. neonfx-state.good.json can't be used (it is not a saved state); it is kept as /app/data/b.json. Restored from neonfx-state.json.tmp of 2026-12-01T10:00:00.000Z, kept as /app/data/c.json: what happened after that is not in it"),
     ).toBe(
-      'De bewaarde status is onbruikbaar (het bestand is leeg) en blijft bewaard als /app/data/a.json. neonfx-state.good.json is onbruikbaar (het is geen bewaarde status) en blijft bewaard als /app/data/b.json. Hersteld uit neonfx-state.json.tmp van 2026-12-01T10:00:00.000Z: wat daarna is gebeurd, staat er niet in',
+      'De bewaarde status is onbruikbaar (het bestand is leeg) en blijft bewaard als /app/data/a.json. neonfx-state.good.json is onbruikbaar (het is geen bewaarde status) en blijft bewaard als /app/data/b.json. Hersteld uit neonfx-state.json.tmp van 2026-12-01T10:00:00.000Z, bewaard als /app/data/c.json: wat daarna is gebeurd, staat er niet in',
     );
     expect(
-      tr('The saved state is missing. Restored from neonfx-state.good.json of 2026-12-01T10:00:00.000Z: what happened after that is not in it. neonfx-state.json.tmp is not used; it is kept as /app/data/c.json. neonfx-state.good.json.tmp is not used; it is kept as /app/data/d.json'),
+      tr('The saved state is missing. Restored from neonfx-state.good.json of 2026-12-01T10:00:00.000Z, kept as /app/data/e.json: what happened after that is not in it. neonfx-state.json.tmp is not used; it is kept as /app/data/c.json. neonfx-state.good.json.tmp is not used; it is kept as /app/data/d.json'),
     ).toBe(
-      'De bewaarde status ontbreekt. Hersteld uit neonfx-state.good.json van 2026-12-01T10:00:00.000Z: wat daarna is gebeurd, staat er niet in. neonfx-state.json.tmp is niet gebruikt en blijft bewaard als /app/data/c.json. neonfx-state.good.json.tmp is niet gebruikt en blijft bewaard als /app/data/d.json',
+      'De bewaarde status ontbreekt. Hersteld uit neonfx-state.good.json van 2026-12-01T10:00:00.000Z, bewaard als /app/data/e.json: wat daarna is gebeurd, staat er niet in. neonfx-state.json.tmp is niet gebruikt en blijft bewaard als /app/data/c.json. neonfx-state.good.json.tmp is niet gebruikt en blijft bewaard als /app/data/d.json',
     );
     expect(tr("The saved state is missing. neonfx-state.good.json can't be used (the account in it is missing or not valid); it is kept as /app/data/b.json. There is no good copy, so this is a new start. Kept here: b.json, c.json")).toBe(
       'De bewaarde status ontbreekt. neonfx-state.good.json is onbruikbaar (de rekening erin ontbreekt of klopt niet) en blijft bewaard als /app/data/b.json. Er is geen goede kopie, dus de bot begint opnieuw. Hier bewaard: b.json, c.json',
     );
+    expect(
+      tr('The saved state of 2026-12-01T10:00:00.000Z is older than neonfx-state.good.json of 2026-12-01T12:00:00.000Z; it is kept as /app/data/a.json. Restored from neonfx-state.good.json of 2026-12-01T12:00:00.000Z, kept as /app/data/b.json: what happened after that is not in it'),
+    ).toBe(
+      'De bewaarde status van 2026-12-01T10:00:00.000Z is ouder dan neonfx-state.good.json van 2026-12-01T12:00:00.000Z en blijft bewaard als /app/data/a.json. Hersteld uit neonfx-state.good.json van 2026-12-01T12:00:00.000Z, bewaard als /app/data/b.json: wat daarna is gebeurd, staat er niet in',
+    );
+    expect(tr("neonfx-state.good.json can't be used (the file is empty); it is kept as /app/data/a.json. neonfx-state.json.tmp can't be used (it is not a saved state); it is kept as /app/data/b.json")).toBe(
+      'neonfx-state.good.json is onbruikbaar (het bestand is leeg) en blijft bewaard als /app/data/a.json. neonfx-state.json.tmp is onbruikbaar (het is geen bewaarde status) en blijft bewaard als /app/data/b.json',
+    );
+    const unclear = (kept: string) =>
+      `It is not clear which saved account is the right one, so nothing is traded or saved. neonfx-state.json: saved 2026-12-01T10:00:00.000Z, balance 9924.01, 9 closed trades, 1 open positions, 0 waiting orders, next number 1019; neonfx-state.good.json can't be read (EACCES: permission denied, open '/app/data/neonfx-state.good.json'); neonfx-state.json.tmp can't be used (the file is empty)${kept}. Stop the bot, move each file that should not be used to another folder, and start it again`;
+    const nl = (kept: string) =>
+      `Het is niet duidelijk welke bewaarde rekening de juiste is, dus er wordt niet gehandeld en niets opgeslagen. neonfx-state.json: opgeslagen 2026-12-01T10:00:00.000Z, saldo 9924.01, 9 gesloten trades, 1 open posities, 0 wachtende orders, volgend nummer 1019; neonfx-state.good.json is niet te lezen (EACCES: permission denied, open '/app/data/neonfx-state.good.json'); neonfx-state.json.tmp is onbruikbaar (het bestand is leeg)${kept}. Stop de bot, verplaats elk bestand dat niet gebruikt moet worden naar een andere map en start hem opnieuw`;
+    expect(tr(`NEONFX · ${unclear('. Kept as a.json, b.json')}`)).toBe(`NEONFX · ${nl('. Bewaard als a.json, b.json')}`);
+    expect(tr(`The state is not saved: ${unclear('')}`)).toBe(`De status wordt niet opgeslagen: ${nl('')}`);
+    expect(tr(ON_HOLD)).toBe('De bot staat op pauze: het is niet duidelijk welke bewaarde rekening de juiste is, dus hij wacht op zijn eigenaar');
+    expect(tr('NEONFX bot stopped (SIGTERM). Nothing was saved: the bot was waiting for its owner.')).toBe('NEONFX-bot gestopt (SIGTERM). Er is niets opgeslagen: de bot wachtte op zijn eigenaar.');
+    expect(tr('NEONFX bot stopped (SIGTERM). Equity $9,924.01. State NOT saved: the file is empty')).toBe('NEONFX-bot gestopt (SIGTERM). Equity $9,924.01. Toestand NIET opgeslagen: het bestand is leeg');
     expect(tr('Could not save state: not saved, because it could not be loaded again: the strategies in it are not valid')).toBe(
       'Status opslaan mislukt: niet opgeslagen, want dit is niet opnieuw te laden: de strategieën erin kloppen niet',
     );

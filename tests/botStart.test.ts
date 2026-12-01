@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -41,6 +41,7 @@ const MESSAGES = { NEONFX_WEBHOOK: 'http://owner.test/' };
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
 
 interface OnDisk {
+  savedAt?: number;
   account: AccountState;
   autopilot: AutopilotState;
 }
@@ -203,6 +204,93 @@ it('a bot whose state file is gone goes on with the account of the good copy, an
   await stop('SIGTERM');
   expect(trades(onDisk())).toEqual(trades(before));
   expect(check(await start({}), 'save').text).not.toMatch(/missing/);
+});
+
+/** The same account a moment later: its open position was closed, with this result. */
+function closed(state: OnDisk, net: number): OnDisk {
+  const next = JSON.parse(JSON.stringify(state)) as OnDisk;
+  const a = next.account;
+  const [p] = a.positions.splice(0, 1);
+  a.history.push({ ...a.history[0], id: a.nextId++, positionId: p.id, symbol: p.symbol, side: p.side, units: p.units, entry: p.entry, openTime: p.openTime, closeTime: p.openTime + 60_000, net });
+  a.balance = Math.round((a.balance + p.openCommission + net) * 100) / 100;
+  return { ...next, savedAt: (state.savedAt ?? 0) + 60_000 };
+}
+const put = (name: string, state: OnDisk) => writeFileSync(path(name), JSON.stringify({ version: 1, market: { t: 0, rates: null }, lab: { hof: [], stats: {} }, ...state }));
+const stateFiles = () => Object.fromEntries(readdirSync(path('')).filter((n) => n.startsWith('neonfx-state')).map((n) => [n, read(n)]));
+
+it('a bot whose state file is older than its copy goes on with the copy, once, and keeps both', async () => {
+  const older = { ...account(), savedAt: Date.UTC(2026, 10, 30, 10) };
+  const newer = closed(older, 12.34);
+  put('neonfx-state.json', older);
+  put('neonfx-state.good.json', newer);
+  const before = stateFiles();
+  for (let run = 0; run < 2; run++) {
+    const s = await start(run ? {} : MESSAGES);
+    // The trade is there once, the position is not open again, and nothing has been written over.
+    expect([s.account.balance, s.account.trades, s.positions, check(s, 'save').state]).toEqual([newer.account.balance, 2, [], 'warn']);
+    expect(check(s, 'save').text).toMatch(/^The saved state of 2026-11-30T10:00:00\.000Z is older than neonfx-state\.good\.json of 2026-11-30T10:01:00\.000Z; it is kept as /);
+    expect(stateFiles()).toMatchObject(before);
+    await stop('SIGKILL');
+  }
+  expect(output).toMatch(/^SENT NEONFX · The saved state of .+ is older than .+ Restored from neonfx-state\.good\.json/m);
+  for (let run = 0; run < 2; run++) {
+    const s = await start({});
+    expect([s.account.balance, s.account.trades, s.positions]).toEqual([newer.account.balance, 2, []]);
+    await stop('SIGTERM');
+    expect(trades(onDisk())).toEqual(trades(newer));
+  }
+  expect(check(await start({}), 'save').text).not.toMatch(/older/);
+  for (const content of Object.values(before)) expect(Object.values(stateFiles())).toContain(content);
+});
+
+it('a bot with two accounts that contradict each other waits for its owner, and touches neither of them', async () => {
+  const start0 = { ...account(), savedAt: Date.UTC(2026, 10, 30, 10) };
+  const [one, two] = [closed(start0, 12.34), closed(start0, -5)];
+  put('neonfx-state.json', one);
+  put('neonfx-state.good.json', two);
+  const before = stateFiles();
+  const everything = { ...SIM_ON, ...CTRADER, ...MESSAGES, NEONFX_OANDA_TRADE: 'on' };
+  for (const env of [everything, SIM_ON]) {
+    output = '';
+    let s = await start(env);
+    await new Promise((r) => setTimeout(r, 1500));
+    s = await status();
+    expect([s.feed, s.marketOpen, s.lastPrice, s.summary?.realPrices]).toEqual(['PAUSED · waiting for its owner', false, 0, false]);
+    expect(s.closedReason).toMatch(/^The bot is paused: it is not clear which saved account is the right one/);
+    expect(['broker', 'prices', 'account', 'save'].map((id) => check(s, id as HealthItem['id']).state)).toEqual(['fail', 'fail', 'fail', 'fail']);
+    expect(check(s, 'save').text).toMatch(/It is not clear which saved account .+ neonfx-state\.json: saved .+; neonfx-state\.good\.json: saved .+ Stop the bot, move each file/);
+    expect(s.health!.items.map((i) => i.text).join()).not.toMatch(/simulated|Saved \d+ \w+ ago/i);
+    expect((await api('/api/market'))[0]).toBe(503);
+    // Nothing can be done by hand either: not with a trade, an order or a setting.
+    const { guard, settings } = one.account;
+    const ops = [
+      { op: 'submit', req: { symbol: 'EURUSD', side: 'buy', units: 1000, type: 'market', slPips: 20 } },
+      { op: 'closeIds', ids: [1, 2, 3] },
+      { op: 'cancelOrder', id: one.account.orders[0].id },
+      { op: 'config', guard: { ...guard, maxPositions: 1 }, leverage: 5, commissionPerLot: settings.commissionPerLot },
+    ];
+    for (const op of ops) expect([op.op, (await api<EngineOpResult>('/api/engine', op))[1]]).toEqual([op.op, { ok: false, error: s.closedReason }]);
+    const was = (await status()).lab.running;
+    expect((await api('/api/control', { lab: !was }))[0]).toBe(200);
+    s = await status();
+    expect([s.lab.running, s.autopilot.deployments]).toEqual([was, []]);
+    await stop('SIGTERM');
+    // No connection was even tried, and the two files are as they were.
+    expect(outside()).toEqual([]);
+    expect(stateFiles()).toMatchObject(before);
+    expect(Object.keys(stateFiles())).toHaveLength(4);
+    expect([existsSync(path('neonfx-market.json.gz')), existsSync(path('ctrader-tokens.json')), /made-up-|Crash|Fatal|State saved/.test(output)]).toEqual([false, false, false]);
+    if (env !== everything) continue;
+    const sent = output.match(/^SENT .+$/gm)!;
+    expect(sent.map((m) => m.slice(0, 60))).toEqual(['SENT NEONFX · It is not clear which saved account is the rig', expect.stringMatching(/^SENT NEONFX bot stopped/)]);
+    expect(sent[1]).toContain('Nothing was saved: the bot was waiting for its owner');
+  }
+  // The owner keeps the copy, so the other one is moved away.
+  renameSync(path('neonfx-state.json'), join(dir, 'not-this-one.json'));
+  const s = await start({});
+  expect([s.account.balance, s.account.trades, s.positions, s.feed]).toEqual([two.account.balance, 2, [], 'PAUSED · no broker is set up']);
+  await stop('SIGTERM');
+  expect(trades(onDisk())).toEqual(trades(two));
 });
 
 it('a bot with nothing saved says that this is a new start', async () => {
