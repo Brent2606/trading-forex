@@ -249,7 +249,7 @@ it('a bot with two accounts that contradict each other waits for its owner, and 
   put('neonfx-state.json', one);
   put('neonfx-state.good.json', two);
   const before = stateFiles();
-  const everything = { ...SIM_ON, ...CTRADER, ...MESSAGES, NEONFX_OANDA_TRADE: 'on' };
+  const everything = { ...SIM_ON, ...CTRADER, ...MESSAGES };
   for (const env of [everything, SIM_ON]) {
     output = '';
     let s = await start(env);
