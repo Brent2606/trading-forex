@@ -75,7 +75,7 @@ The **Autopilot** tab (or `auto on` / `lab on` on the command line) automates ev
   validated strategies (those that also passed the holdout first); *Strict* deploys only
   strategies that passed the holdout. Every strategy starts on
   **probation** at 0.25% risk, is **promoted** to full risk after 15+ live trades with a
-  positive average, scaled by its live results, and is **benched** for good after a
+  positive average, all with the costs of now, scaled by its live results, and is **benched** for good after a
   significantly negative record, 7 losses in a row or a 10R drawdown. An active strategy whose
   live results fall clearly below its historical promise is **demoted** back to probation.
   Near-identical strategies are never deployed together, and one strategy family gets at most
@@ -85,26 +85,33 @@ The **Autopilot** tab (or `auto on` / `lab on` on the command line) automates ev
   minutes). Both are judged on the same prices and with the same score settings: the lab keeps
   a score of now for every strategy that trades, and each strategy remembers what its score was
   made with. Without a score made with the same there is no swap. A missing score is never
-  taken for a bad one: a strategy with too few validation trades for a score is compared on the
-  same measure over the trades it has (at least 10), and otherwise it stays. The candidate has to score higher by at least
+  taken for a bad one: a strategy with too few validation trades for a score stays. The same
+  measure over those few trades would be no fair comparison, because it is cautious: fewer
+  trades alone make it lower. The candidate has to score higher by at least
   0.10 plus a quarter of the size of that strategy's score, whether that score is above, at or
   below zero; a candidate that scores lower or the same never gets in. A swap is one move: the
   strategy leaves only when that candidate takes its place. A candidate that could not be
   deployed there (it is the same bet as another strategy that trades, or its family is full)
   replaces nothing, and the next candidate is looked at. A strategy that comes back later keeps
   its earlier paper trades. What history promised, what a backtest says now and what the paper
-  trades show are kept apart: after a change of costs or other score settings, an active
-  strategy is only demoted on new paper trades and a promise made with the new settings. The
-  limits on bad paper results never depend on a promise. The bot opens a trade only in the
+  trades show are kept apart. After a change of costs or other score settings, only new paper
+  trades count for a promotion or a demotion. After a change of those or of the prices, a
+  strategy is only demoted when its paper results are clearly below both its promise and what a
+  real score says on the prices and settings of now. Without that score it stays as it is. The
+  limits on bad paper results never depend on a promise, and count every paper trade. The bot opens a trade only in the
   first quarter of the new bar, as the backtest does at its start. Portfolio limits:
   max open positions, max positions per currency, no opposite positions on one pair, and the
   risk guard still applies.
 * **Learning from mistakes**: every autopilot trade is journaled with its context (session,
   volatility, trend alignment, spread). When losses cluster in one condition, the learner
   proposes a lesson ("avoid the Asia session"), tests it against history, and adopts it only
-  if history agrees. Lessons expire after 21 days and must prove themselves again. When the
-  prices or the costs have changed since the last check, a lesson is checked again. It stays in
-  force meanwhile, also when history can't tell, and goes only when history clearly disagrees.
+  if history agrees. Lessons expire after 21 days and must prove themselves again. A lesson is
+  only in force while history confirms it on the prices and costs of now. When these have
+  changed, it is checked again. Until then it still blocks trades as a precaution, for a day at
+  most, also over restarts. The log and the dashboard say so, and such a trade counts as
+  skipped and not as a lesson that was applied. It goes when history disagrees, can't tell, or
+  could not be asked in time, for instance while the lab is off. Lessons about the spread go by
+  paper trades alone, because history has no spreads.
 
 **Honest limits.** Testing thousands of variants always produces some that look great by
 luck. On simulated prices there is no real edge, so the live record will bench them: that is
@@ -154,33 +161,58 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   uur oud zolang opslaan lukt).
 * **Herstel:** bij elke start vergelijkt de bot het hoofdbestand, de goede kopie en complete
   opslagen die alleen hun naam nog niet hadden (`….tmp`, bijvoorbeeld na een stroomstoring). Hij
-  gebruikt alleen een bestand dat aantoonbaar **alles** uit de andere bevat en ook het nieuwste is.
-  Alle trades, posities en orders moeten overeenkomen en het saldo moet daarbij kloppen. Voor de
-  tijd telt wat **in** het bestand staat, en die tijd loopt nooit terug. De bestandsdatum telt
-  niet. Meestal gaat hij gewoon verder met het hoofdbestand.
+  gebruikt alleen een bestand dat aantoonbaar **alles** uit de andere bevat: niet alleen de
+  rekening, maar ook de strategieën, lessen, gebankte regels, ranglijst en al het andere.
+  Elke opslag krijgt daarom een volgnummer. Een bestand onthoudt ook met welke eerdere opslagen
+  de bot verder is gegaan (`line`). Zo is zonder klok te zien of het ene bestand uit het andere is
+  ontstaan. Daarnaast moeten alle trades, posities en orders overeenkomen en moet het saldo
+  daarbij kloppen. Een tijdstip bewijst niets, ook niet als het in het bestand staat.
+  Aan het eind staat een controlegetal (`sum`). Klopt dat niet, dan is het bestand buiten de bot
+  om gewijzigd of beschadigd en gebruikt de bot het nooit. Meestal gaat hij gewoon verder met het
+  hoofdbestand. Bestanden zonder volgnummers, van een oudere versie, blijven bruikbaar. Naast een
+  ander bestand moeten ze dan gelijk zijn, of alleen een latere rekening hebben.
   Is een ander bestand nieuwer, of is het hoofdbestand weg of beschadigd, dan bewaart hij eerst
   alle bestanden precies zoals ze waren (`….original-….json`, of `….unreadable-….json` als ze
   onbruikbaar zijn). Daarna gaat hij verder met het nieuwste bestand. Hij meldt dat in het
   logboek, als bericht en bij de controle *Opgeslagen status*. De kopie wordt daarna pas
   vervangen als de herstelde toestand is opgeslagen en teruggelezen, en niet binnen een uur.
   Alleen na een herstart met een goed hoofdbestand kan dat eerder.
-* **Niet duidelijk welke rekening klopt?** Dan wacht de bot op jou. Dat gebeurt bijvoorbeeld als
-  twee rekeningen uit elkaar zijn gelopen, als de tijden elkaar tegenspreken of als een bestand
-  niet te lezen is. Hij maakt geen verbinding met de broker, handelt niet, accepteert geen
-  wijzigingen uit de terminal en slaat niets op. Hij bewaart wel een kopie van elk bestand dat hij
-  kan lezen. In het bericht en bij *Opgeslagen status* staan de tijd en de belangrijkste cijfers
-  van elk bruikbaar bestand. Stop de bot, verplaats elk bestand dat niet gebruikt moet worden naar
+* **Niet duidelijk wat klopt?** Dan wacht de bot op jou (HOLD). Dat gebeurt bijvoorbeeld als:
+  * de rekening gelijk is, maar de strategieën, lessen of ranglijst verschillen en niet te
+    bewijzen is welk bestand het nieuwste is;
+  * twee botstarts vanaf dezelfde opslag elk hun eigen kant op zijn gegaan;
+  * een bestand niet te lezen is;
+  * een beschadigd of gewijzigd bestand nog een geldige rekening bevat en er geen goed bestand
+    met een latere rekening is. Dan begint de bot dus ook geen nieuwe rekening.
+
+  In HOLD gebruikt de bot geen koersen. Hij handelt niet, stuurt geen orders, accepteert geen
+  wijzigingen uit de terminal en overschrijft geen opgeslagen toestand. Begint HOLD bij het
+  starten, dan maakt hij ook geen verbinding met de broker. Hij bewaart wel een kopie van elk
+  bestand dat hij kan lezen. In het bericht en bij *Opgeslagen status* staan de tijd en de
+  belangrijkste cijfers van elk bruikbaar bestand, en wat er verschilt. Stop de bot, verplaats elk bestand dat niet gebruikt moet worden naar
   een andere map en start hem opnieuw. Is een bestand niet te lezen, dan kun je ook eerst dat
   probleem oplossen.
-* **Een nieuwe rekening** begint alleen als geen enkel bestand bruikbaar is. Staan er nog eerder
-  bewaarde bestanden, dan meldt de bot welke.
+* **Een nieuwe rekening** begint alleen als geen enkel bestand bruikbaar is en er ook in een
+  beschadigd bestand geen geldige rekening staat. Staan er nog eerder bewaarde bestanden, dan
+  meldt de bot welke.
+* **Een bestand met de hand aanpassen:** stop de bot, pas het bestand aan en haal de velden `line`
+  en `sum` weg. Verplaats daarna alle andere bestanden `neonfx-state*` naar een andere map. Doe je
+  dat laatste niet, dan weet de bot niet welk bestand klopt en wacht hij op jou.
+* **Terug naar een oudere versie van de bot en daarna weer vooruit:** een oudere versie schrijft
+  geen volgnummers. Verplaats daarom, voordat je weer vooruitgaat, alle bestanden `neonfx-state*`
+  behalve `neonfx-state.json` naar een andere map. Anders wacht de bot op jou. Bij de eerste
+  update staat er alleen een `neonfx-state.json` zonder volgnummers. Dan hoef je niets te doen.
 * **Bewust opnieuw beginnen of een oudere back-up terugzetten:** stop de bot en verplaats alle
   bestanden `neonfx-state*` naar een andere map. Zet daarna, als je een back-up wilt gebruiken,
   alleen die terug als `neonfx-state.json`. Vervang je alleen het hoofdbestand, dan kan de bot de
   nieuwere kopie gebruiken of op jou wachten.
 * **Vervang deze bestanden alleen als de bot gestopt is,** en start nooit twee bots met dezelfde
-  datamap. De bot let alleen bij het starten op de bestanden, dus daarna kan een opslag ze
-  overschrijven.
+  datamap. Gebeurt het toch, dan controleert de bot elke seconde en vóór elke opslag of het
+  hoofdbestand nog is wat hij zelf heeft gelezen of opgeslagen. Zo niet, dan gaat hij in HOLD, ook
+  als hij al handelde, en schrijft hij er niet overheen. Wat hij zelf nog niet had opgeslagen,
+  bewaart hij als `neonfx-state.unsaved-….json`. Bij de volgende start telt dat bestand mee, dus
+  een herstart kiest niet stilletjes een van de twee. Is alleen de kopie vervangen, dan bewaart hij
+  die voordat hij hem vernieuwt.
 * De statuspagina toont ook een equity-grafiek (één punt per uur) en de **controles**: papieren
   rekening, broker, koersen, historie, lab, autopilot, risico en opslag. Een controle is alleen
   groen als echt is vastgesteld dat het klopt; wat niet bekend is, is grijs.
@@ -375,6 +407,7 @@ src/core/       pure, tested logic
   lab.ts          genetic search with walk-forward validation
   dataQuality.ts  what is wrong with a price series (impossible, missing, doubled or old bars)
   evidence.ts     how much the results say after so many tries (t-value, luck bar)
+  record.ts       small checks of what a value is, for saved data
   health.ts       the checks of the bot on itself: only fine when it was seen to be fine
   dataId.ts       identity of a score: the price data, all score settings and the calculation (SHA-256)
   scoreSettings.ts  every setting a score of the lab is made with, in one place
@@ -392,6 +425,7 @@ bot/            the headless 24/7 bot (Node): API, notifications, OANDA practice
                   and the attempts to connect
   bars.ts         the bars of a broker feed: their maximum length, and the repair after a gap
   labData.ts      which price data the lab gets (broker history, files, live series, simulator)
+  savedState.ts   everything the bot keeps, and the checks on all of it
   stateFile.ts    the bot's state on disk: which file is used at the start, when the bot waits for
                   its owner, what is kept first, and the checks before and after writing
   accountOrder.ts whether one saved account holds everything of another one
@@ -430,8 +464,8 @@ npx tsc --noEmit        # types
 npm test                # everything
 npx vitest run tests/paperEngine.test.ts tests/paperIsolation.test.ts   # the paper engine and broker errors
 npx vitest run tests/feed.test.ts tests/dataQuality.test.ts             # prices, connection and data
-npx vitest run tests/accountOrder.test.ts tests/stateFile.test.ts       # which saved account is used
-npx vitest run tests/autopilotHardening.test.ts tests/health.test.ts
+npx vitest run tests/accountOrder.test.ts tests/stateFile.test.ts tests/savedState.test.ts   # which saved state is used
+npx vitest run tests/autopilotHardening.test.ts tests/scoreChange.test.ts tests/health.test.ts
 npx vitest run tests/botStart.test.ts   # builds and starts the real bot, without any connection to the outside
 npm run build && npm run bot:build
 ```
@@ -463,14 +497,31 @@ copy of its data, see the comment in `scripts/trial-broker.mjs`.
   can't be. A position that was closed after that copy is open again: its stop and target are then
   checked against the prices of that moment. When nothing usable is left, the bot starts a new
   account: keep backups elsewhere.
-* **The bot rather waits than guesses.** When it is not clear which saved account is right, it
+* **The bot rather waits than guesses.** When it is not clear which saved state is right, it
   stays paused until its owner has chosen, also when that takes days. Until then no stop is
   checked. It also waits when more than 2,000 trades came in between two files, because the
-  account keeps no more than that. An older backup that is put back on its own can't be told from
+  account keeps no more than that, and after going back to a version of the bot that does not
+  number its saves. An older backup that is put back on its own can't be told from
   a file that lost its newest data: a newer copy is then used, and the backup is kept.
-* **The files are only compared at the start.** While the bot runs, it writes over a file that
-  somebody else changes, and two bots on one data folder write over each other's state.
+* **The numbers and the checksum are no protection against somebody who forges them.** They show
+  what the bot itself saved, and what was damaged or changed afterwards. A snapshot of the whole
+  running computer, with its memory, that goes on next to the original uses the same numbers.
+  Then only the accounts can tell the two apart.
+* **Two bots on one data folder** are noticed at the next look after the other one has saved,
+  normally within a second. Up to then both trade, each in its own paper account. Then one of
+  them stops and the other goes on. After a restart the owner has to choose. Another copy does
+  not stop the bot: it is only kept. A disk that returns something else right after a write does
+  not stop it either: that is reported and kept, and the next save tries again.
+* **A bot that can't save goes on trading** in its memory. It says so under *Saved state* and in
+  a message. When it then stops, everything since the last save is gone. The same goes when the
+  state file can't be read while the bot runs.
+* **Without a lab that is running and has real prices, a lesson can't be confirmed** after a
+  change, and goes after a day. It is then only learned again from paper trades.
+* **A strategy on probation without a score keeps its place** until it has a score again, or its
+  own paper results decide. That is on purpose: without a fair comparison nothing replaces it.
 * **Lessons about the spread** go by paper trades alone: history has no spreads.
+* **The risk of an active strategy** is still scaled by all its paper trades, also those with
+  earlier costs: between half and one and a half times the normal risk per trade.
 
 ## Broker connection (OANDA practice) and remote view
 
