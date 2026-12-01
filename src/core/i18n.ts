@@ -784,6 +784,12 @@ const RULES: Rule[] = [
     `De bot staat op pauze: er is geen broker ingesteld. Stel er een in, of sta nagemaakte koersen toe met NEONFX_SIMULATOR=on${more ? '. Tot dan opent en sluit er niets en wachten open posities' : ''}`],
   [/^The bot is paused: it is not clear which saved account is the right one, so it waits for its owner$/, () =>
     'De bot staat op pauze: het is niet duidelijk welke bewaarde rekening de juiste is, dus hij wacht op zijn eigenaar'],
+  [/^NEONFX_OANDA_TRADE is ignored: NEONFX never sends an order, a close or another stop to a broker$/, () =>
+    'NEONFX_OANDA_TRADE wordt genegeerd: NEONFX stuurt nooit een order, sluiting of andere stop naar een broker'],
+  [/^1 practice trade that was copied before may still be open at OANDA\. NEONFX does not touch it: check it there by hand$/, () =>
+    '1 oefentrade die eerder is gekopieerd, staat misschien nog open bij OANDA. NEONFX doet daar niets mee: controleer die daar zelf'],
+  [/^(\d+) practice trades that were copied before may still be open at OANDA\. NEONFX does not touch them: check them there by hand$/, (n) =>
+    `${n} oefentrades die eerder zijn gekopieerd, staan misschien nog open bij OANDA. NEONFX doet daar niets mee: controleer ze daar zelf`],
   [/^PAUSED · waiting for its owner$/, () => 'GEPAUZEERD · wacht op de eigenaar'],
   [/^PAUSED · no broker is set up$/, () => 'GEPAUZEERD · geen broker ingesteld'],
   [/^The simulator is on \(NEONFX_SIMULATOR\): this paper account now trades on made-up prices$/, () => 'De simulator staat aan (NEONFX_SIMULATOR): deze papieren rekening handelt nu op nagemaakte koersen'],

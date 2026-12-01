@@ -43,7 +43,7 @@ import { DAY, isFxOpen, nextFxChange, tradingDayKey } from '../src/core/time';
 import { bucketStart, TF_MS } from '../src/core/candles';
 import { channelsFromEnv, createNotifier } from './notify';
 import { setLang, trLines } from '../src/core/i18n';
-import { freshMirrorState, OandaClient, OandaMarket, OandaMirror, resolveBaseUrl } from './oanda';
+import { OandaClient, OandaMarket, resolveBaseUrl } from './oanda';
 import type { Candle, Timeframe } from '../src/core/candles';
 import type { Quote } from '../src/core/rates';
 import { handleRequest, loadOrCreateToken } from './api';
@@ -153,7 +153,7 @@ function saveMarketSnapshot(market: MarketSim): void {
 /** A broker that is connected. */
 interface Connection {
   market: BotMarket;
-  oanda: { client: OandaClient; account: string; market: OandaMarket } | null;
+  oanda: { account: string; market: OandaMarket } | null;
   ctrader: CTraderMarket | null;
 }
 
@@ -219,7 +219,7 @@ async function main(): Promise<void> {
     const market = await OandaMarket.create(client, account, (m) => log(m, 'warn'));
     market.start(1000);
     log(`OANDA connected: real prices and ${market.candles.EURUSD.H1.length} hourly bars per pair`, 'ok');
-    return { market, oanda: { client, account, market }, ctrader: null };
+    return { market, oanda: { account, market }, ctrader: null };
   };
   const connectCtrader = async (): Promise<Connection> => {
     if (!env.NEONFX_CTRADER_CLIENT_ID || !env.NEONFX_CTRADER_CLIENT_SECRET) throw new Error('Set both NEONFX_CTRADER_CLIENT_ID and NEONFX_CTRADER_CLIENT_SECRET');
@@ -305,33 +305,15 @@ async function main(): Promise<void> {
     log(`Market history restored (${sim.candles.EURUSD.H1.length} hourly bars). Simulating the ${behind.toFixed(1)} hours the bot was off...`);
     sim.advanceTo(Date.now(), () => engine.onTick());
   }
-  /** Copies paper trades to the OANDA practice account. Only there when that is switched on. */
-  let mirror = null as OandaMirror | null;
-  const startMirror = async () => {
-    if (!oanda || mirror) return;
-    if (!flag(env.NEONFX_OANDA_TRADE, false)) {
-      log('OANDA order mirroring OFF (prices only). Set NEONFX_OANDA_TRADE=on to copy trades to the practice account');
-      return;
-    }
-    const m = new OandaMirror(
-      oanda.client,
-      oanda.account,
-      saved.mirror ?? freshMirrorState(),
-      engine,
-      feed.mid,
-      Math.max(1, Number(env.NEONFX_OANDA_MAX_UNITS) || 100_000),
-      (msg, important) => {
-        log(msg, important ? 'err' : 'info');
-        if (important) notifier.send(`NEONFX · ${msg}`, 'broker', true);
-      },
-    );
-    mirror = m;
-    await m.refreshAccount();
-    log(`OANDA order mirroring ON: account ${m.currency} NAV ${m.nav ?? '?'}`, 'ok');
-    setInterval(() => void m.syncStops(), 15_000);
-    setInterval(() => void m.refreshAccount(), 60_000);
+  // Nothing is ever sent to a broker but a question for data (see bot/oanda.ts and bot/ctrader.ts).
+  const tell = (msg: string) => {
+    log(msg, 'warn');
+    notifier.send(`NEONFX · ${msg}`, 'broker', true);
   };
-  if (first) await startMirror();
+  if (flag(env.NEONFX_OANDA_TRADE, false)) tell('NEONFX_OANDA_TRADE is ignored: NEONFX never sends an order, a close or another stop to a broker');
+  const copied = feed.hold ? 0 : Object.keys(saved.mirror?.trades ?? {}).length;
+  if (copied === 1) tell('1 practice trade that was copied before may still be open at OANDA. NEONFX does not touch it: check it there by hand');
+  else if (copied) tell(`${copied} practice trades that were copied before may still be open at OANDA. NEONFX does not touch them: check them there by hand`);
   const apState = parseAutopilotState(saved.autopilot) ?? freshAutopilotState();
   // Auto-trading is locked ON unless NEONFX_AUTO_LOCK=off: the bot is meant to trade 24/7.
   const AUTO_LOCK = flag(env.NEONFX_AUTO_LOCK, true);
@@ -483,7 +465,6 @@ async function main(): Promise<void> {
       notifier.send(`NEONFX · Connected after ${link.attempts} attempts: ${feed.label}. The bot goes on.`, 'broker', true);
       refreshData();
       withPrices();
-      void startMirror();
     });
   // A restart must look like a change to a terminal that is already open.
   const notesBase = Date.now();
@@ -497,14 +478,12 @@ async function main(): Promise<void> {
       const msg = `FILLED #${p.id} ${p.side.toUpperCase()} ${unitsToLots(p.units)} ${displaySymbol(p.symbol)} @ ${p.entry} SL ${p.sl ?? '-'} TP ${p.tp ?? '-'}`;
       log(msg, 'ok');
       notifier.send(`NEONFX · ${msg}`, 'fill', false);
-      if (mirror) void mirror.onOpen(p);
     } else if (e.type === 'close') {
       const t = e.trade;
       const msg = `CLOSED #${t.positionId} ${displaySymbol(t.symbol)} ${moneySigned(t.net)} (${t.r === null ? '-' : t.r.toFixed(2) + 'R'}) · ${t.reason}`;
       log(msg, t.net >= 0 ? 'ok' : 'warn');
       notifier.send(`NEONFX · ${msg}`, 'close', t.reason === 'stopout');
       autopilot.onClose(t);
-      if (mirror) void mirror.onClose(t);
     } else if (e.type === 'guard-lock') {
       log(`RISK GUARD LOCK: ${e.reason}`, 'err');
       notifier.send(`NEONFX · Risk guard locked trading: ${e.reason}`, 'guard', true);
@@ -564,8 +543,6 @@ async function main(): Promise<void> {
       account: engine.state,
       autopilot: autopilot.state,
       market: { t: feed.time, rates: sim ? sim.snapshotRates() : (saved.market?.rates ?? null) },
-      // Without a connection the links to the practice trades are kept as they were.
-      mirror: mirror?.state ?? saved.mirror,
       lab: { ...saved.lab, hof: [...hofToSave, ...otherRules], stats: { ...saved.lab?.stats, ...labStats } },
       equity: equityLog,
       report,
@@ -573,7 +550,6 @@ async function main(): Promise<void> {
     stateFile.save(data);
     if (stateFile.held && !feed.hold) {
       feed.hold = true;
-      if (mirror) mirror.paused = true;
       link?.stop();
       log(ON_HOLD, 'err');
     }
@@ -650,11 +626,11 @@ async function main(): Promise<void> {
     oanda
       ? {
           connected: oanda.market.online,
-          label: `practice ${maskId(oanda.account)} · ${mirror ? 'mirroring trades' : 'prices only'}`,
-          mirror: !!mirror,
-          nav: mirror?.nav ?? null,
-          openTrades: mirror?.openTrades ?? 0,
-          error: oanda.market.error || mirror?.error || '',
+          label: `practice ${maskId(oanda.account)} · prices only`,
+          mirror: false,
+          nav: null,
+          openTrades: 0,
+          error: oanda.market.error,
         }
       : ctrader
         ? { connected: ctrader.online, label: `${ctrader.label} · prices only`, mirror: false, nav: null, openTrades: 0, error: ctrader.error }

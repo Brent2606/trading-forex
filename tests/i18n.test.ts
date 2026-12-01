@@ -157,6 +157,12 @@ describe('Dutch translation', () => {
     );
     for (const part of ['leaderboard', 'equity history', 'daily report']) expect(tr(`not saved, because it could not be loaded again: the ${part} in it is not valid`)).toMatch(/^niet opgeslagen, want .+: (de|het) \S+ erin klopt niet$/);
     for (const why of ['it was not saved by this version of the bot', 'the links to the practice trades in it are not valid']) expect(tr(why)).not.toMatch(/\b(it|the|was|valid)\b/);
+    expect(tr('NEONFX · NEONFX_OANDA_TRADE is ignored: NEONFX never sends an order, a close or another stop to a broker')).toBe(
+      'NEONFX · NEONFX_OANDA_TRADE wordt genegeerd: NEONFX stuurt nooit een order, sluiting of andere stop naar een broker',
+    );
+    for (const [trades, it, n] of [['practice trade that was', 'it', '1 oefentrade die'], ['practice trades that were', 'them', '3 oefentrades die']]) {
+      expect(tr(`${n[0]} ${trades} copied before may still be open at OANDA. NEONFX does not touch ${it}: check ${it} there by hand`)).toMatch(new RegExp(`^${n} eerder .+ misschien nog open bij OANDA\\. NEONFX doet daar niets mee: controleer .+ zelf$`));
+    }
     expect(tr("NEONFX · The good copy can't be renewed: EISDIR: illegal operation")).toBe('NEONFX · De goede kopie kan niet worden vernieuwd: EISDIR: illegal operation');
     expect(tr("The saved state is missing. The good copy can't be renewed: EACCES")).toBe('De bewaarde status ontbreekt. De goede kopie kan niet worden vernieuwd: EACCES');
     for (const [what, nl] of [

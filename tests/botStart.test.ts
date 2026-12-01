@@ -28,6 +28,37 @@ const NO_NETWORK = `data:text/javascript,${encodeURIComponent(`
   };
   globalThis.WebSocket = class { constructor(url) { console.log('OUTSIDE ' + url); setTimeout(() => this.onerror?.()); } send() {} close() {} };
 `)}`;
+/**
+ * A made-up OANDA inside the bot's own process, so nothing can reach the real one. It accepts
+ * everything, also orders, and writes each request to the bot's log. It is always the same
+ * Wednesday, so the market is open. What the bot does every 15 seconds goes faster.
+ */
+const MADE_UP_OANDA = `data:text/javascript,${encodeURIComponent(`
+  const real = Date.now, began = real();
+  Date.now = () => ${Date.UTC(2026, 10, 25, 12)} + real() - began;
+  const every = globalThis.setInterval;
+  globalThis.setInterval = (f, ms, ...a) => every(f, ms === 15000 ? 200 : ms, ...a);
+  const PRICES = { EUR_USD: 1.1, GBP_USD: 1.3, AUD_USD: 0.65, NZD_USD: 0.6, USD_CHF: 0.9, USD_CAD: 1.35, EUR_GBP: 0.846 };
+  const price = (i) => PRICES[i] ?? (i.endsWith('JPY') ? 150 : 1.1);
+  const unix = (ms) => (ms / 1000).toFixed(9);
+  const answer = (method, url) => {
+    const p = url.pathname, now = Date.now();
+    if (method !== 'GET') return { orderFillTransaction: { price: '1.1', pl: '0', tradeOpened: { tradeID: '88', units: '1' } } };
+    if (p === '/v3/accounts') return { accounts: [{ id: '101-001-0000000-001' }] };
+    if (p.endsWith('/summary')) return { account: { currency: 'USD', balance: '10000', NAV: '10000', unrealizedPL: '0', marginUsed: '0', openTradeCount: 1 } };
+    if (p.endsWith('/openTrades')) return { trades: ['77', '88'].map((id) => ({ id, instrument: 'EUR_USD', currentUnits: '1', price: '1', unrealizedPL: '0' })) };
+    if (p.endsWith('/pricing')) return { prices: url.searchParams.get('instruments').split(',').map((i) => ({ instrument: i, time: unix(now), tradeable: true, bids: [{ price: price(i).toFixed(5) }], asks: [{ price: (price(i) + (i.endsWith('JPY') ? 0.01 : 0.0001)).toFixed(5) }] })) };
+    const step = url.searchParams.get('granularity') === 'H1' ? 3600000 : 60000, n = Number(url.searchParams.get('count')), x = price(p.split('/')[3]);
+    return { candles: Array.from({ length: n }, (_, k) => ({ complete: k < n - 1, volume: 1, time: unix((Math.floor(now / step) - n + 1 + k) * step), bid: { o: String(x), h: String(x * 1.0001), l: String(x * 0.9999), c: String(x) } })) };
+  };
+  globalThis.fetch = async (url, init = {}) => {
+    if (url === 'http://owner.test/') return console.log('SENT ' + JSON.parse(init.body).text), { ok: true, status: 200 };
+    const u = new URL(url), method = init.method ?? 'GET';
+    console.log('OANDA ' + method + ' ' + u.origin + u.pathname + (init.body ? ' with ' + init.body : ''));
+    return { ok: true, status: 200, text: async () => JSON.stringify(answer(method, u)) };
+  };
+  globalThis.WebSocket = class { constructor(url) { console.log('OUTSIDE ' + url); setTimeout(() => this.onerror?.()); } send() {} close() {} };
+`)}`;
 const CTRADER = {
   NEONFX_CTRADER_CLIENT_ID: 'made-up-id',
   NEONFX_CTRADER_CLIENT_SECRET: 'made-up-secret',
@@ -85,13 +116,13 @@ function account(): OnDisk {
 /** What only prices can change, and what the bot may not touch without them. */
 const trades = ({ account: a }: OnDisk) => [a.balance, a.positions, a.orders, a.history, a.day, a.nextId];
 
-async function start(env: Record<string, string>): Promise<BotStatus> {
+async function start(env: Record<string, string>, outsideWorld = NO_NETWORK): Promise<BotStatus> {
   // A port that is free now, picked by the system: never one that is in use.
   const probe = createServer();
   await new Promise<void>((r) => probe.listen(0, '127.0.0.1', r));
   port = (probe.address() as AddressInfo).port;
   await new Promise((r) => probe.close(r));
-  bot = spawn(process.execPath, ['--import', NO_NETWORK, join(built, 'neonfx-bot.mjs')], {
+  bot = spawn(process.execPath, ['--import', outsideWorld, join(built, 'neonfx-bot.mjs')], {
     cwd: dir,
     // Nothing of this computer's own settings.
     env: { PATH: process.env.PATH, NEONFX_DATA: path(''), NEONFX_PORT: String(port), NEONFX_HOST: '127.0.0.1', NEONFX_MODE: 'auto', NEONFX_LAB_DUTY: '0.1', ...env },
@@ -483,4 +514,69 @@ it('the simulator runs when it is allowed and there is no broker at all, and nev
   expect(outside().filter((u) => !u.startsWith('https://api.frankfurter.app/'))).toEqual([]);
   await stop('SIGTERM');
   expect(existsSync(path('neonfx-market.json.gz'))).toBe(true);
+});
+
+/** Every setting that had to do with copying trades, and some that never existed. */
+const ASKED_FOR: [string, Record<string, string>][] = [
+  ['on', { NEONFX_OANDA_TRADE: 'on', NEONFX_OANDA_MAX_UNITS: '100000' }],
+  ['TRUE, with the address and everything else that sounds like it', { NEONFX_OANDA_TRADE: 'TRUE', NEONFX_OANDA_MAX_UNITS: '1', NEONFX_OANDA_URL: 'https://api-fxpractice.oanda.com', NEONFX_OANDA_MIRROR: 'on', NEONFX_MIRROR: 'on', NEONFX_TRADE: 'on', NEONFX_LIVE: 'on', NEONFX_MODE: 'explore' }],
+  ['1, with a local address and without an account', { NEONFX_OANDA_TRADE: '1', NEONFX_OANDA_URL: 'http://127.0.0.1:1', NEONFX_OANDA_ACCOUNT: '' }],
+  ['off', { NEONFX_OANDA_TRADE: 'off' }],
+];
+it.each(ASKED_FOR)('OANDA gives prices and is never sent an order, a close or another stop, with NEONFX_OANDA_TRADE %s', async (name, env) => {
+  const { account: before } = account();
+  const [held] = before.positions;
+  // As copying left it behind: this trade has one at the practice account.
+  const links = { trades: { [held.id]: '77' }, sent: { [held.id]: { sl: held.sl, tp: held.tp } } };
+  put('neonfx-state.json', { ...onDisk(), mirror: links } as never);
+  await start({ NEONFX_OANDA_TOKEN: 'made-up-token', NEONFX_OANDA_ACCOUNT: '101-001-0000000-001', ...MESSAGES, ...env }, MADE_UP_OANDA);
+  let s = await status();
+  for (const end = Date.now() + 20_000; !s.marketOpen && Date.now() < end; s = await status()) await new Promise((r) => setTimeout(r, 100));
+  expect([s.marketOpen, s.summary?.realPrices, s.positions.map((p) => p.id)]).toEqual([true, true, [held.id]]);
+
+  // Everything that happens to a paper trade: another stop, an order, half of it closed, turned around, closed.
+  const op = async (x: unknown) => expect([x, (await api<EngineOpResult>('/api/engine', x))[1]]).toEqual([x, { ok: true }]);
+  const wait = () => new Promise((r) => setTimeout(r, 700)); // past the rounds that sent other stops
+  const { guard, settings } = before;
+  await op({ op: 'config', guard: { ...guard, enabled: false }, leverage: settings.leverage, commissionPerLot: settings.commissionPerLot });
+  await op({ op: 'modify', id: held.id, changes: { sl: held.sl! - 0.001, tp: null } });
+  await wait();
+  await op({ op: 'submit', req: { symbol: 'AUDUSD', side: 'buy', units: 10_000, type: 'market', slPips: 20, tpPips: 40, trailPips: 10 } });
+  await wait();
+  const added = (await status()).positions.find((p) => p.symbol === 'AUDUSD')!;
+  await op({ op: 'close', id: added.id, units: 4000 });
+  await op({ op: 'reverse', id: added.id });
+  await op({ op: 'cancelOrder', id: before.orders[0].id });
+  await op({ op: 'close', id: held.id });
+  await op({ op: 'closeIds', ids: (await status()).positions.map((p) => p.id) });
+  await wait();
+  s = await status();
+  await stop('SIGTERM');
+  const requests = [...output.matchAll(/^OANDA (.+)$/gm)].map((m) => m[1]);
+  const origin = env.NEONFX_OANDA_URL ?? 'https://api-fxpractice.oanda.com';
+  const paths = new Set(requests.map((r) => r.replace(/[A-Z]{3}_[A-Z]{3}/, 'PAIR')));
+  expect([...paths].sort()).toEqual(
+    [...(env.NEONFX_OANDA_ACCOUNT === '' ? [`GET ${origin}/v3/accounts`] : []), `GET ${origin}/v3/accounts/101-001-0000000-001/pricing`, `GET ${origin}/v3/instruments/PAIR/candles`].sort(),
+  );
+  expect([requests.length > 30, outside()]).toEqual([true, []]);
+  // All of that happened in the paper account, and nowhere else.
+  expect([s.positions, s.account.trades]).toEqual([[], 5]);
+  expect([s.broker?.mirror, s.broker?.label.endsWith('prices only'), check(s, 'mode')]).toMatchObject([false, true, { state: 'ok', text: 'Paper account. The OANDA demo account only gives prices: no orders are sent' }]);
+  // What is known about the practice account is kept, and its owner is told about both.
+  expect((onDisk() as OnDisk & { mirror: unknown }).mirror).toEqual(links);
+  const ignored = /NEONFX_OANDA_TRADE is ignored: NEONFX never sends an order, a close or another stop to a broker/;
+  const told = output.split('\n').filter((l) => ignored.test(l));
+  expect(told.map((l) => l.startsWith('SENT '))).toEqual(name === 'off' ? [] : [false, true]);
+  expect(output.match(/^SENT NEONFX · 1 practice trade that was copied before may still be open at OANDA\. NEONFX does not touch it: check it there by hand$/gm)).toHaveLength(1);
+  expect(output).not.toMatch(/made-up-token|Crash|Fatal|mirrored/);
+});
+
+it('the bot as it is built knows no order, no close and no other stop for OANDA', () => {
+  const code = readFileSync(join(built, 'neonfx-bot.mjs'), 'utf8');
+  expect(code).toContain('api-fxpractice.oanda.com');
+  expect(code.match(/\/v3\/[a-z]+/g)?.sort()).toEqual(['/v3/accounts', '/v3/accounts', '/v3/instruments']);
+  // Parts of an address come after a value that is filled in; a text like "positions/orders" does not.
+  for (const word of [/\}\/(orders|close|trades|positions)\b/, /OnFill/, /positionFill/, /\bFOK\b/, /tradeOpened/, /["'`](PUT|PATCH|DELETE)["'`]/]) expect([word, word.test(code)]).toEqual([word, false]);
+  // Only messages to the owner are sent in another way than as a question.
+  expect(code.match(/method:\s*["'`]\w+["'`]/g)?.map((m) => m.replace(/\s|["'`]/g, '')).sort()).toEqual(['method:GET', 'method:POST']);
 });
