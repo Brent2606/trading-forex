@@ -138,12 +138,11 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   `ctrader-tokens.json` in de datamap. Gebruik voor de simulator een eigen datamap, want trades op
   nagemaakte koersen komen in dezelfde rekening terecht. Staat de simulator aan, dan meldt de bot
   dat bij elke start.
-
 * Statuspagina: http://127.0.0.1:8787/ (JSON op `/status`). Alleen-lezen, en standaard
   alleen bereikbaar op die machine. Gebruik een VPN of SSH-tunnel om hem van buitenaf te
   bekijken; zet de poort niet open naar internet.
-* Met de simulator aan wordt de gesimuleerde markt (koershistorie en prijzen) elk uur en bij afsluiten opgeslagen
-  in `data/neonfx-market.json.gz`. Na een herstart simuleert de bot de tijd dat hij uit stond,
+* Met de simulator aan wordt de gesimuleerde markt (koershistorie en prijzen) elk uur en bij
+  afsluiten opgeslagen in `data/neonfx-market.json.gz`. Na een herstart simuleert de bot de tijd dat hij uit stond,
   inclusief stops en targets, zodat alles doorloopt.
 * Echte data: zet CSV-exports (MetaTrader, Dukascopy, HistData, TradingView) in
   `data/history/`. Heeft de bot geen historie van cTrader, dan zoekt het lab op die bestanden.
@@ -154,11 +153,11 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   elke trade opgeslagen. Er staat een goede kopie naast (`neonfx-state.good.json`, hooguit een
   uur oud zolang opslaan lukt).
 * **Herstel:** is dat bestand weg of beschadigd, dan gaat de bot verder met de goede kopie. Hij
-  meldt dat in het logboek, als bericht en bij de controle *Opgeslagen status*, met de tijd van de kopie. Wat
-  daarna is gebeurd, staat er niet in. Een beschadigd bestand blijft bewaard onder een eigen naam
-  (`neonfx-state.unreadable-….json`). De kopie blijft staan tot de herstelde toestand is
-  opgeslagen en teruggelezen, en daarna nog een uur of tot een herstart waarbij het hoofdbestand
-  goed is. Is er ook geen bruikbare kopie, dan zoekt de bot nog naar een afgeronde opslag die
+  meldt dat in het logboek, als bericht en bij de controle *Opgeslagen status*, met de tijd van
+  de kopie. Wat daarna is gebeurd, staat er niet in. Een beschadigd bestand blijft bewaard onder
+  een eigen naam (`neonfx-state.unreadable-….json`). De kopie wordt pas vervangen als de
+  herstelde toestand is opgeslagen en teruggelezen, en niet binnen een uur. Alleen na een herstart
+  met een goed hoofdbestand kan dat eerder. Is er ook geen bruikbare kopie, dan zoekt de bot nog naar een afgeronde opslag die
   alleen zijn naam nog niet had (`….tmp`). Pas als ook die er niet is, begint hij met een nieuwe
   rekening. Is een bestand er wel maar niet te lezen (bijvoorbeeld door rechten), dan start de
   bot niet, want het kan nog goed zijn.
@@ -441,8 +440,8 @@ copy of its data, see the comment in `scripts/trial-broker.mjs`.
   partial fills. Every pair uses one conversion rate for its whole history.
 * **After a lost or damaged state file** the trades since the good copy are lost from the state.
   That copy is at most an hour old as long as saving works. A damaged file is kept; a lost one
-  can't be. A position that was closed after that copy is open again, and closes on the prices
-  of that moment. When both files are lost, the bot starts a new account: keep backups elsewhere.
+  can't be. A position that was closed after that copy is open again: its stop and target are then
+  checked against the prices of that moment. When both files are lost, the bot starts a new account: keep backups elsewhere.
 * **Lessons about the spread** go by paper trades alone: history has no spreads.
 
 ## Broker connection (OANDA practice) and remote view
