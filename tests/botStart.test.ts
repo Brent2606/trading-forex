@@ -258,6 +258,9 @@ it('a bot with two accounts that contradict each other waits for its owner, and 
     expect([s.feed, s.marketOpen, s.lastPrice, s.summary?.realPrices]).toEqual(['PAUSED · waiting for its owner', false, 0, false]);
     expect(s.closedReason).toMatch(/^The bot is paused: it is not clear which saved account is the right one/);
     expect(['broker', 'prices', 'account', 'save'].map((id) => check(s, id as HealthItem['id']).state)).toEqual(['fail', 'fail', 'fail', 'fail']);
+    // It says what is set up, and that it is not connected because it waits.
+    expect([s.broker?.label ?? null, s.broker?.connected ?? null]).toEqual(env === everything ? ['cTrader: not connected', false] : [null, null]);
+    expect(check(s, 'broker').text).toBe(env === everything ? `Not connected with cTrader: ${s.closedReason}` : 'No broker is set up, and the simulator is off');
     expect(check(s, 'save').text).toMatch(/It is not clear which saved account .+ neonfx-state\.json: saved .+; neonfx-state\.good\.json: saved .+ Stop the bot, move each file/);
     expect(s.health!.items.map((i) => i.text).join()).not.toMatch(/simulated|Saved \d+ \w+ ago/i);
     expect((await api('/api/market'))[0]).toBe(503);
