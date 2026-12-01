@@ -108,6 +108,14 @@ describe('the same account at two moments', () => {
     }
     // Every trade of then has gone, or some of those since then: it can't be told.
     for (const [earlier, later] of [[10, 2010], [10, 5000], [2500, 4501], [0, 2001]]) expect([earlier, later, continues(after(later), after(earlier))]).toEqual([earlier, later, false]);
+    // Only an account that is full may miss its oldest trades: one that is not has lost them.
+    for (const n of [50, 1999]) {
+      for (const lost of [1, 5]) {
+        const less = after(n);
+        less.history.splice(0, lost);
+        expect([n, lost, continues(less, after(10)), continues(less, after(n)), continues(after(n + 1), less)]).toEqual([n, lost, false, false, false]);
+      }
+    }
     const changed = after(2005);
     changed.history[1] = { ...changed.history[1], net: 2 };
     expect(continues(changed, after(10))).toBe(false);
