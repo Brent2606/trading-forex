@@ -612,7 +612,7 @@ describe('a state file that something else changes while the bot runs', () => {
     back('older', MAIN);
     expect(r.file.changed()).toBe(true);
     for (let k = 0; k < 4; k++) {
-      expect([r.save(() => {}, 61), r.file.held, text(MAIN), own().length, unsaved(own()[0])]).toEqual([false, true, text('older'), 1, true]);
+      expect([r.save(() => {}, 61), r.file.held, r.file.lost, text(MAIN), own().length, unsaved(own()[0])]).toEqual([false, true, false, text('older'), 1, true]);
     }
     expect(r.file.error).toMatch(/^neonfx-state\.json was changed by something else while the bot was running, so nothing is traded or saved\. neonfx-state\.json: saved .+; neonfx-state\.good\.json: saved .+; neonfx-state\.unsaved-\w{12}\.json: saved .+\. Not the same in each: autopilot\. Kept as .+\. Stop the bot, move each file/);
     const mine = text(own()[0]);
@@ -702,7 +702,7 @@ describe('a state file that something else changes while the bot runs', () => {
     back('older', MAIN);
     disk.full = true;
     for (let k = 0; k < 3; k++) {
-      expect([r.save(() => {}), r.file.held, text(MAIN), own()]).toEqual([false, true, text('older'), []]);
+      expect([r.save(() => {}), r.file.held, r.file.lost, text(MAIN), own()]).toEqual([false, true, true, text('older'), []]);
       expect(r.file.error).toMatch(/^neonfx-state\.json was changed by something else .+ What this bot had not saved yet could not be kept either: ENOSPC/);
     }
     // It is not saved either when the other file is gone by then.
@@ -711,7 +711,7 @@ describe('a state file that something else changes while the bot runs', () => {
     expect([r.save(() => {}), existsSync(path(MAIN)), own()]).toEqual([false, false, []]);
     disk.full = false;
     writeFileSync(path(MAIN), theirs);
-    expect([r.save(() => {}), r.file.held, text(MAIN), own().map(unsaved)]).toEqual([false, true, theirs, [true]]);
+    expect([r.save(() => {}), r.file.held, r.file.lost, text(MAIN), own().map(unsaved)]).toEqual([false, true, false, theirs, [true]]);
     const { error } = r.file;
     expect([error.includes('Stop the bot, move each file'), r.save(), r.file.error, own().length]).toEqual([true, false, error, 1]);
   });
