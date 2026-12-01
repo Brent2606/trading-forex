@@ -298,6 +298,20 @@ describe('promises and paper results, when the prices or settings that scores ar
     expect(s.d.status).toBe('active');
   });
 
+  it('nothing sends a strategy back while the lab makes its scores again, also when the settings are known', () => {
+    const s = setup({ settings: () => 'settings 1' });
+    const d = s.ap.state.deployments[0];
+    Object.assign(d, { status: 'active', expected: { ...d.expected, valMeanR: 0.6 } });
+    s.ap.sync([], Infinity, [scoreOf(A, 0.6)]);
+    s.now.on = undefined;
+    trades(s, 40, 0.1);
+    expect([d.status, d.basis, s.ap.current(d)]).toEqual(['active', undefined, null]);
+    // When they are back on the same prices and settings, the promise counts again.
+    s.now.on = A;
+    trades(s, 1, 0.1);
+    expect(d.status).toBe('probation');
+  });
+
   it('it only goes back when its results are below both that promise and what history says now', () => {
     for (const [promise, says, status] of [
       [0.6, 0.6, 'probation'],
