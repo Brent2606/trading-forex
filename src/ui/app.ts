@@ -904,6 +904,7 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
       now: () => market.time,
       validate: (lesson, genomes) => lc.validate(lesson, genomes),
       settings: () => lc.settingsId(),
+      scores: () => lc.scoresOn(),
       log: (msg, kind) => log(msg, kind),
     });
     engine.on((e) => {

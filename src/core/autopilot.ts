@@ -21,7 +21,8 @@ import { lotsForRisk } from './risk';
  *  4. Lessons:  losing trades are journaled with their context (session, volatility, trend,
  *               spread). When losses cluster in one condition, a lesson ("avoid X") is
  *               proposed, tested against history, and only adopted if history agrees.
- *               Lessons expire after 21 days so stale beliefs do not pile up.
+ *               It only stays in force while history confirms it on the prices and costs in
+ *               use, and expires after 21 days so stale beliefs do not pile up.
  */
 
 export interface AutopilotConfig {
@@ -62,6 +63,8 @@ export interface Basis {
   settings: string;
   /** Mean result per validation trade; null until the lab has scored the strategy with these settings. */
   valMeanR: number | null;
+  /** The data and settings that was scored with (see dataOf). Missing when not known. */
+  on?: string;
   /** Paper trades closed with these settings, since the last change of status. */
   live: LiveStats;
 }
@@ -93,7 +96,7 @@ export interface Deployment {
   note: string;
   /** All live trades since deployment. */
   live: LiveStats;
-  /** Live trades since the last status change (promotion / demotion decisions use these). */
+  /** Live trades since the last status change, with known settings (promotion and demotion use these, see basisOf). */
   stage: LiveStats;
 }
 
@@ -131,6 +134,8 @@ export interface Lesson {
    * (recheckLessons). Missing when it was never checked that way.
    */
   check?: { on: string; at: number; result: 'confirmed' | 'refuted' | 'unclear'; detail: string };
+  /** Since when no such check confirms it for the prices and settings in use. Missing when one does. */
+  unsure?: number;
 }
 
 /** The last swap that was made. */
@@ -177,6 +182,12 @@ export interface AutopilotDeps {
    */
   settings?(): string | undefined;
   /**
+   * The prices and settings that the scores which may decide something are made with now (see
+   * scoreId), undefined while there are none. When this is left out altogether, they are taken
+   * to be always the same.
+   */
+  scores?(): string | undefined;
+  /**
    * Open new trades only when the next bar has just begun, as the backtest does. After a
    * restart or a gap in the prices the signal of the last bar may be long past.
    */
@@ -202,6 +213,8 @@ const COUNTABLE = new Set(['sl', 'tp', 'trail', 'signal', 'stopout', 'guard']);
 const ENTRY_WINDOW = 0.25;
 /** A lesson check that gave no answer is not asked for again before this time has passed. */
 const RECHECK_AFTER = 3_600_000;
+/** For this long a lesson that waits for a check on the prices and settings in use still blocks trades. */
+const LESSON_WAIT = 86_400_000;
 const JOURNAL_CAP = 600;
 const NOTES_CAP = 800;
 const LESSON_TTL = 21 * 86_400_000;
@@ -276,7 +289,7 @@ function deploymentIsSound(d: unknown): boolean {
 }
 
 const lessonIsSound = (l: unknown) =>
-  isRecord(l) && typeof l.id === 'string' && isRecord(l.key) && ['session', 'vol', 'trend', 'spread'].includes(l.key.f as string) && ['pending', 'active', 'rejected', 'expired'].includes(l.status as string) && isNum(l.createdAt);
+  isRecord(l) && typeof l.id === 'string' && isRecord(l.key) && ['session', 'vol', 'trend', 'spread'].includes(l.key.f as string) && ['pending', 'active', 'rejected', 'expired'].includes(l.status as string) && isNum(l.createdAt) && (l.unsure === undefined || isNum(l.unsure));
 
 /**
  * The saved state of the autopilot, or null when it can't be trusted. What older versions did
@@ -306,6 +319,9 @@ export function parseAutopilotState(raw: unknown): AutopilotState | null {
     counters: { ...fresh.counters, ...s.counters },
   };
 }
+
+/** Shown with a lesson that is in force but not sure (see Autopilot.precautionUntil). */
+export const PRECAUTION = 'Waits for a check on the prices and costs of now. Until then, and for at most a day, it only blocks trades as a precaution';
 
 export function lessonLabel(k: LessonKey): string {
   switch (k.f) {
@@ -406,7 +422,9 @@ export class Autopilot {
    * lab has no such score, so an old result is never shown or used as one of now.
    */
   current(d: Deployment): Evaluation | null {
-    return (this.nowWith === this.deps.settings?.() && this.now.get(d.id)) || null;
+    const e = this.now.get(d.id);
+    if (!e || this.nowWith !== this.deps.settings?.()) return null;
+    return !this.deps.scores || dataOf(e) === this.deps.scores() ? e : null;
   }
 
   /** Money risked per trade (% of equity) for a deployment. */
@@ -553,18 +571,14 @@ export class Autopilot {
    * deployed with, but only when that was in this run and on the same data: then nothing it was
    * made of has changed. A score from other data, or from an earlier run, is never used.
    *
-   * A strategy with too few validation trades for a score is compared on the same measure over
-   * the trades it has (Evaluation.estimate, with `trades`). So one trade more or less hardly
-   * changes the comparison. With too few trades even for that there is nothing to compare.
+   * A strategy with too few validation trades for a score has none, and nothing takes its
+   * place. The same measure over those few trades is no fair comparison: it is cautious, so
+   * fewer trades alone make it lower, and a candidate with more trades then seems better.
    */
-  private scoreOn(d: Deployment, data: string, scored: readonly Evaluation[]): { score: number; trades?: number } | null {
+  private scoreOn(d: Deployment, data: string, scored: readonly Evaluation[]): number | null {
     const now = scored.find((e) => e.id === d.id && dataOf(e) === data);
-    if (now) {
-      if (Number.isFinite(now.score)) return { score: now.score };
-      return now.estimate !== undefined && Number.isFinite(now.estimate) ? { score: now.estimate, trades: now.val.n } : null;
-    }
-    const then = d.expected.score;
-    return this.deployedThisRun.has(d.id) && d.scoredOn === data && Number.isFinite(then) ? { score: then } : null;
+    const score = now ? now.score : this.deployedThisRun.has(d.id) && d.scoredOn === data ? d.expected.score : NaN;
+    return Number.isFinite(score) ? score : null;
   }
 
   /**
@@ -592,9 +606,9 @@ export class Autopilot {
       if (live.some((d) => similarSignal(d.genome, candidate.genome) && d.live.n >= 5)) continue;
       const data = dataOf(candidate);
       const comparable = untested
-        .map((d) => ({ d, by: this.scoreOn(d, data, scored) }))
-        .filter((x): x is { d: Deployment; by: { score: number; trades?: number } } => x.by !== null)
-        .sort((a, b) => a.by.score - b.by.score);
+        .map((d) => ({ d, score: this.scoreOn(d, data, scored) }))
+        .filter((x): x is { d: Deployment; score: number } => x.score !== null)
+        .sort((a, b) => a.score - b.score);
       if (!comparable.length) {
         const known = untested.some((d) => scored.some((e) => e.id === d.id && dataOf(e) === data));
         const why = known ? 'have too few trades in history for a fair comparison' : 'have no score on the prices in use yet';
@@ -604,17 +618,16 @@ export class Autopilot {
         }
         return look(`${untested.length} strategies on probation ${why}`);
       }
-      const { d: replaceable, by } = comparable[0];
+      const { d: replaceable, score } = comparable[0];
       // Could the candidate trade beside the strategies that stay? If not, it replaces nothing.
       const staying = live.filter((d) => d !== replaceable).map((d) => d.genome);
       if (!this.fits(candidate.genome, staying)) continue;
-      if (!clearlyBetter(candidate.score, by.score)) {
-        this.swapBar = { needed: scoreToBeat(by.score), desc: replaceable.desc };
-        return look(`The best candidate scores ${candidate.score.toFixed(2)}; it takes ${this.swapBar.needed.toFixed(2)} to replace ${replaceable.desc} (${by.score.toFixed(2)})`);
+      if (!clearlyBetter(candidate.score, score)) {
+        this.swapBar = { needed: scoreToBeat(score), desc: replaceable.desc };
+        return look(`The best candidate scores ${candidate.score.toFixed(2)}; it takes ${this.swapBar.needed.toFixed(2)} to replace ${replaceable.desc} (${score.toFixed(2)})`);
       }
-      const scores = `score ${candidate.score.toFixed(2)} vs ${by.score.toFixed(2)}`;
       replaceable.status = 'benched';
-      replaceable.note = `Replaced by a stronger candidate (${scores}${by.trades === undefined ? '' : `, estimated from ${by.trades} validation trades`})`;
+      replaceable.note = `Replaced by a stronger candidate (score ${candidate.score.toFixed(2)} vs ${score.toFixed(2)})`;
       this.state.lastSwap = now;
       this.deps.log(`AUTOPILOT upgrade: ${replaceable.desc} makes room for a stronger candidate`, 'info');
       this.retireBenched();
@@ -684,10 +697,12 @@ export class Autopilot {
         continue;
       }
       const ctx = contextAt(f, slice, i, side, q.spread > inst.spread * 1.5);
-      const veto = this.state.lessons.find((l) => l.status === 'active' && lessonMatches(l.key, ctx));
+      const veto = this.lessonAgainst(ctx);
       if (veto) {
-        this.state.counters.vetoed++;
-        this.deps.log(`AUTOPILOT skipped ${side.toUpperCase()} ${symbol}: lesson "${veto.label}"`, 'info');
+        // Only a lesson that history confirms now counts as one that was applied.
+        const sure = this.precautionUntil(veto) === null;
+        this.state.counters[sure ? 'vetoed' : 'skipped']++;
+        this.deps.log(`AUTOPILOT skipped ${side.toUpperCase()} ${symbol}: lesson "${veto.label}"${sure ? '' : ', as a precaution until it is checked on the prices and costs of now'}`, 'info');
         continue;
       }
       const why = this.blockReason(d, symbol, side);
@@ -827,7 +842,8 @@ export class Autopilot {
     if (dep) {
       const basis = this.basisOf(dep);
       addLive(dep.live, t.r, t.net);
-      addLive(dep.stage, t.r, t.net);
+      // A trade with unknown settings never counts as one with those of now.
+      if (basis?.settings !== '') addLive(dep.stage, t.r, t.net);
       if (basis) addLive(basis.live, t.r, t.net);
       this.judge(dep);
     }
@@ -852,18 +868,37 @@ export class Autopilot {
     if (settings === undefined) return { settings: '', valMeanR: null, live: emptyLive() };
     if (!d.basis && d.settings === settings) return null;
     if (d.basis?.settings !== settings) {
-      d.basis = { settings, valMeanR: d.settings === settings ? d.expected.valMeanR : null, live: emptyLive() };
+      d.basis = { settings, live: emptyLive(), ...(d.settings === settings ? { valMeanR: d.expected.valMeanR, on: d.scoredOn } : { valMeanR: null }) };
     }
     if (d.basis.valMeanR === null) {
       const now = this.current(d);
-      if (now && Number.isFinite(now.estimate ?? now.score)) d.basis.valMeanR = now.val.meanR;
+      if (now && Number.isFinite(now.score)) Object.assign(d.basis, { valMeanR: now.val.meanR, on: dataOf(now) });
     }
     return d.basis;
   }
 
   /**
-   * Promotion and benching rules. Benching and promotion go by paper results alone, whatever
-   * history said. Only going back from active to probation compares the two (see basisOf).
+   * What the paper results of a strategy may be held against, or null when there is nothing
+   * that is sure to apply now: what history promised, as long as that was on the prices and
+   * settings in use. With other ones that is only a promise of then. It still counts, but only
+   * down to what history says now, so results that history now expects are no reason to go
+   * back. Without a score of now nothing is held against the strategy.
+   */
+  private promiseOf(d: Deployment, basis: Basis | null): number | null {
+    const promise = basis ? basis.valMeanR : d.expected.valMeanR;
+    if (promise === null || !this.deps.scores) return promise;
+    const on = this.deps.scores();
+    if (on !== undefined && (basis ? basis.on : d.scoredOn) === on) return promise;
+    const now = this.current(d);
+    return now && Number.isFinite(now.score) ? Math.min(promise, now.val.meanR) : null;
+  }
+
+  /**
+   * Promotion and benching rules. Both go by paper results alone, whatever history said or says
+   * now. Benching is the protection against losses, so it counts every paper trade. A promotion
+   * raises the risk, so it counts only trades with the settings of now: with lower costs a
+   * strategy can have earned what it would lose now. Only going back from active to probation
+   * compares paper results with history (see promiseOf).
    */
   judge(d: Deployment): void {
     if (d.status === 'benched') return;
@@ -881,22 +916,20 @@ export class Autopilot {
       this.deps.log(`AUTOPILOT benched ${d.desc}: ${bench}`, 'warn');
       return;
     }
-    const st = d.stage;
-    const sMean = liveMean(st);
-    if (d.status === 'probation' && st.n >= 15 && sMean > 0) {
+    const basis = this.basisOf(d);
+    const since = basis ? basis.live : d.stage;
+    const got = liveMean(since);
+    if (d.status === 'probation' && since.n >= 15 && got > 0) {
       d.status = 'active';
-      d.note = `Promoted: +${sMean.toFixed(2)}R average over ${st.n} live trades`;
+      d.note = `Promoted: +${got.toFixed(2)}R average over ${since.n} live trades`;
       d.stage = emptyLive();
       if (d.basis) d.basis.live = emptyLive();
       this.deps.log(`AUTOPILOT promoted ${d.desc} to full risk (${d.note})`, 'ok');
       return;
     }
     // Decay: still alive, but live results are clearly below what history promises.
-    const basis = this.basisOf(d);
-    const since = basis ? basis.live : st;
-    const promise = basis ? basis.valMeanR : d.expected.valMeanR;
+    const promise = this.promiseOf(d, basis);
     if (d.status === 'active' && promise !== null && since.n >= 20) {
-      const got = liveMean(since);
       const sd = Math.sqrt(Math.max((since.sumR2 - since.n * got * got) / (since.n - 1), 1e-12));
       const tGap = (got - promise) / (sd / Math.sqrt(since.n));
       if (tGap <= -2) {
@@ -930,28 +963,65 @@ export class Autopilot {
     return this.learning;
   }
 
+  /**
+   * Until when a lesson in force blocks trades only as a precaution, or null when it is not in
+   * force or is sure. It is sure when its last check was on the prices and settings in use, and
+   * history confirmed it. One about the spread goes by paper trades alone: history has no spreads.
+   */
+  precautionUntil(l: Lesson): number | null {
+    if (l.status !== 'active' || l.key.f === 'spread' || !this.deps.scores) return null;
+    const on = this.deps.scores();
+    if (on !== undefined && l.check?.on === on && l.check.result === 'confirmed') return null;
+    return Math.min(l.unsure ?? Infinity, this.deps.now()) + LESSON_WAIT;
+  }
+
+  /** The lesson that says not to open a trade, if there is one: rather one that is sure. */
+  private lessonAgainst(ctx: TradeContext): Lesson | undefined {
+    this.expireLessons();
+    const against = this.state.lessons.filter((l) => l.status === 'active' && lessonMatches(l.key, ctx));
+    return against.find((l) => this.precautionUntil(l) === null) ?? against[0];
+  }
+
+  /** Ends the lessons that are too old, and the ones that have not been sure for too long. */
   private expireLessons(): void {
+    const now = this.deps.now();
     for (const l of this.state.lessons) {
-      if (l.status === 'active' && this.deps.now() - l.createdAt > LESSON_TTL) {
+      if (l.status !== 'active') continue;
+      const until = this.precautionUntil(l);
+      if (until === null) delete l.unsure;
+      else l.unsure = until - LESSON_WAIT;
+      if (now - l.createdAt > LESSON_TTL) {
         l.status = 'expired';
         this.deps.log(`AUTOPILOT lesson expired, will be re-learned if still true: ${l.label}`, 'info');
+      } else if (until !== null && now >= until) {
+        const why = 'For a day it could not be checked on the prices and costs of now';
+        this.drop(l, 'expired', why, why);
       }
     }
   }
 
+  private drop(l: Lesson, status: 'rejected' | 'expired', why: string, note: string): void {
+    l.status = status;
+    l.detail = `${l.detail}. ${note}`;
+    this.deps.log(`AUTOPILOT drops a lesson: ${l.label}. ${why}`, 'info');
+  }
+
   /**
-   * Checks the lessons in force again when their last check was on other prices or settings
-   * than `on` (LabStats.dataId, once nothing waits for a re-test): that check is no evidence
-   * for now. It also picks up a lesson whose first check was cut off by a restart.
+   * Checks the lessons in force again when no check confirms them for `on`, the prices and
+   * settings in use (see AutopilotDeps.scores): an earlier check is no evidence for now. It also
+   * picks up a lesson whose first check was cut off by a restart.
    *
-   * A lesson stays in force while it is checked, and also when history can't tell. It only goes
-   * when history has enough of these trades and they made money. A check does not make a
-   * lesson last longer: that still goes by the paper trades it was learned from.
+   * Until there is an answer, a lesson still blocks trades as a precaution: that only leaves
+   * trades out, and otherwise it would come and go with every new price. Each time it does, the
+   * log says so, and it lasts a day at most, also over restarts. The answer decides, just as it
+   * does for a new lesson: only what history confirms stays. A check does not make a lesson
+   * last longer: that still goes by the paper trades it was learned from.
    */
-  async recheckLessons(on: string | undefined): Promise<void> {
+  async recheckLessons(on = this.deps.scores?.()): Promise<void> {
     this.expireLessons();
     if (!on || this.rechecking || this.deps.now() < this.recheckAfter) return;
-    const due = this.state.lessons.filter((l) => !this.checking.has(l.id) && (l.status === 'pending' || (l.status === 'active' && l.key.f !== 'spread' && l.check?.on !== on)));
+    const sure = (l: Lesson) => l.key.f === 'spread' || (l.check?.on === on && l.check.result === 'confirmed');
+    const due = this.state.lessons.filter((l) => !this.checking.has(l.id) && (l.status === 'pending' || (l.status === 'active' && !sure(l))));
     this.rechecking = true;
     try {
       for (const l of due) {
@@ -970,12 +1040,11 @@ export class Autopilot {
       this.recheckAfter = this.deps.now() + RECHECK_AFTER;
       return;
     }
+    // The prices or settings changed during the check: it says nothing about those of now, and is asked again.
+    if (this.deps.scores && this.deps.scores() !== res.on) return;
     this.note(l, res);
-    if (res.refuted) {
-      l.status = 'rejected';
-      l.detail = `${l.detail}. Checked again: ${res.detail}`;
-      this.deps.log(`AUTOPILOT drops a lesson: ${l.label}. ${res.detail}`, 'info');
-    }
+    if (res.ok) delete l.unsure;
+    else this.drop(l, 'rejected', res.detail, `Checked again: ${res.detail}`);
   }
 
   /** Asks for a check against history. An answer without `on` means that it was not checked. */

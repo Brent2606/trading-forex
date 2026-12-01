@@ -68,13 +68,6 @@ export interface Evaluation {
   fitness: number;
   /** Hall-of-fame rank: consistency across train and validation. */
   score: number;
-  /**
-   * The same measure for a rule that has too few validation trades for a score (−Infinity) but
-   * enough to say something (plainMinValTrades); otherwise equal to the score. It ranks and
-   * picks nothing. It only serves to compare a strategy that trades with a candidate: one trade
-   * fewer takes the score away, but hardly changes this.
-   */
-  estimate?: number;
   /** Share of pairs (with 3+ out-of-sample trades) that were profitable out-of-sample. */
   breadth: number;
   breadthN: number;
@@ -364,9 +357,7 @@ export function scoreGenome(g: Genome, datasets: readonly Dataset[], s: ScoreSet
   const vSqn = s.cautious ? cautiousSqn(seg.val, s) : val.sqn;
   const fitness = tSqn - penalty;
   // Only strategies that can be validated are ranked, so the leaderboard holds deployable ones.
-  const both = Math.min(tSqn, vSqn);
-  const score = train.n < s.minTrainTrades || val.n < (s.cautious ? s.minValTrades : s.plainMinValTrades) ? -Infinity : both;
-  const estimate = Number.isFinite(score) || (train.n >= s.minTrainTrades && val.n >= s.plainMinValTrades) ? both : -Infinity;
+  const score = train.n < s.minTrainTrades || val.n < (s.cautious ? s.minValTrades : s.plainMinValTrades) ? -Infinity : Math.min(tSqn, vSqn);
   const counted = seg.perSet.filter((p) => p.oosN >= s.minPairTrades);
   const breadthN = counted.length;
   const breadth = breadthN ? counted.filter((p) => p.oosSum > 0).length / breadthN : NaN;
@@ -379,7 +370,6 @@ export function scoreGenome(g: Genome, datasets: readonly Dataset[], s: ScoreSet
     hold,
     fitness,
     score,
-    estimate,
     breadth,
     breadthN,
     ...gates(train, val, hold, breadth, breadthN, s),

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { NO_BROKER, ON_HOLD } from '../bot/feed';
+import { PRECAUTION } from '../src/core/autopilot';
 import { detectLang, hasTranslation, setLang, tr, trLines } from '../src/core/i18n';
 import { dateTime } from '../src/core/format';
 
@@ -62,6 +63,10 @@ describe('Dutch translation', () => {
     const d = 'EMA 10/50 cross · SL 1.5×ATR · TP 2R';
     const nl = 'EMA 10/50-kruising · SL 1.5×ATR · TP 2R';
     expect(tr(`The best candidate scores 0.74; it takes 2.86 to replace ${d} (2.21)`)).toBe(`De beste kandidaat scoort 0.74; er is 2.86 nodig om ${nl} (2.21) te vervangen`);
+    expect(tr('AUTOPILOT skipped BUY EURUSD: lesson "Avoid trades against the 200 EMA", as a precaution until it is checked on the prices and costs of now')).toMatch(/: les "[^"]+", uit voorzorg tot hij is gecontroleerd met de koersen en kosten van nu$/);
+    expect(tr('AUTOPILOT drops a lesson: Avoid trades against the 200 EMA. For a day it could not be checked on the prices and costs of now')).toMatch(/^AUTOPILOT laat een les vallen: [^.]+\. Een dag lang kon hij niet worden gecontroleerd met de koersen en kosten van nu$/);
+    expect(trLines('  Avoid trades against the 200 EMA (waits for a new check)')).toMatch(/^  \D+200 EMA.* \(wacht op een nieuwe controle\)$/);
+    expect(tr(PRECAUTION)).toMatch(/^Wacht op een controle met de koersen en kosten van nu\. .+ alleen uit voorzorg tegen$/);
     expect(tr('Replaced by a stronger candidate (score 3.00 vs 2.00, estimated from 37 validation trades)')).toBe(
       'Vervangen door een sterkere kandidaat (score 3.00 tegen 2.00, geschat uit 37 validatietrades)',
     );

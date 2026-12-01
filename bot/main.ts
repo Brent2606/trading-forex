@@ -461,6 +461,7 @@ async function main(): Promise<void> {
         labIn({ type: 'validate', req: id, lesson, genomes });
       }),
     settings: () => labStats?.settingsId,
+    scores: () => scoreId(labStats),
     punctual: true,
     log: (msg, kind) => {
       log(msg, kind);
@@ -524,7 +525,10 @@ async function main(): Promise<void> {
     const deps = autopilot.state.deployments
       .map((d) => `  ${d.status.toUpperCase()} ${d.desc} · ${d.live.n} trades · ${liveMean(d.live) >= 0 ? '+' : ''}${liveMean(d.live).toFixed(2)}R`)
       .join('\n');
-    const lessons = autopilot.state.lessons.filter((l) => l.status === 'active').map((l) => `  ${l.label}`).join('\n');
+    const lessons = autopilot.state.lessons
+      .filter((l) => l.status === 'active')
+      .map((l) => `  ${l.label}${autopilot.precautionUntil(l) === null ? '' : ' (waits for a new check)'}`)
+      .join('\n');
     const text = [
       `NEONFX daily report (paper trading)`,
       `Equity ${money(m.equity)} · day ${moneySigned(dayPnl)} (${report.equity > 0 ? ((dayPnl / report.equity) * 100).toFixed(2) : '0.00'}%)`,
@@ -619,7 +623,7 @@ async function main(): Promise<void> {
       labIn({ type: 'watch', genomes: trading.map((d) => d.genome) });
     }
     if (apState.config.enabled) autopilot.sync(usableBoard(hof, labStats), labStats?.tested ?? 0, usableBoard(watched, labStats));
-    void autopilot.recheckLessons(scoreId(labStats));
+    void autopilot.recheckLessons();
     if (apState.blacklist.length > banned) {
       labIn({ type: 'ban', ids: apState.blacklist.slice(banned) });
       banned = apState.blacklist.length;
@@ -743,6 +747,7 @@ async function main(): Promise<void> {
           status: l.status,
           detail: l.detail,
           ...(l.check ? { check: { at: l.check.at, result: l.check.result, current: l.check.on === checkedOn } } : {}),
+          precautionUntil: autopilot.precautionUntil(l),
         })),
         counters: apState.counters,
         benched: apState.blacklist.length,
@@ -831,7 +836,7 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
 <h2>Account</h2><div class="wrap"><table>${row(['Equity', money(s.account.equity)])}${row(['Balance', money(s.account.balance)])}${row(['Floating', moneySigned(s.account.floating)])}${row(['Day P/L', moneySigned(s.account.dayPnl)])}${row(['Closed trades', s.account.trades])}</table></div>
 <h2>Positions</h2><div class="wrap"><table>${s.positions.map((p) => row([`#${p.id}`, displaySymbol(p.symbol), p.side, p.lots, p.entry, `SL ${p.sl ?? '-'}`, `TP ${p.tp ?? '-'}`, moneySigned(p.pl), p.autopilot ? 'autopilot' : 'manual'])).join('') || row(['none'])}</table></div>
 <h2>Autopilot (${s.autopilot.enabled ? 'ON' : 'OFF'}, ${escapeHtml(s.autopilot.mode)}, ${escapeHtml(s.autopilot.timeframe)})</h2><div class="wrap"><table>${s.autopilot.deployments.map((d) => row([d.strategy, d.status, `paper ${d.liveTrades} trades, ${d.avgR}R`, `promised ${d.expectedR}R`, `backtest now ${typeof d.backtestR === 'number' ? `${d.backtestR}R` : '-'}`, moneySigned(d.net), `${d.riskPct}%`, d.note])).join('') || row(['waiting for the lab'])}${row(['In numbers', `${count('active')} active, ${count('probation')} on probation, ${ap.benched ?? 0} benched for good`])}${row(['Last swap', ap.lastSwap ? `${at(ap.lastSwap.at)}: ${ap.lastSwap.in} for ${ap.lastSwap.out}. ${ap.lastSwap.note}` : 'none yet'])}${row(['Last look for a swap', ap.swapLook ? `${at(ap.swapLook.at)}: ${ap.swapLook.reason}` : 'not yet'])}</table></div>
-<h2>Lessons</h2><div class="wrap"><table>${s.autopilot.lessons.map((l) => row([l.status, l.lesson, l.detail, l.check ? `checked ${at(l.check.at)}: ${l.check.result}${l.check.current ? '' : ' (on earlier prices or costs)'}` : 'not checked on known data'])).join('') || row(['none yet'])}</table></div>
+<h2>Lessons</h2><div class="wrap"><table>${s.autopilot.lessons.map((l) => row([l.precautionUntil ? `${l.status}, only as a precaution until it is checked again, at most until ${at(l.precautionUntil)}` : l.status, l.lesson, l.detail, l.check ? `checked ${at(l.check.at)}: ${l.check.result}${l.check.current ? '' : ' (on earlier prices or costs)'}` : 'not checked on known data'])).join('') || row(['none yet'])}</table></div>
 <h2>Lab (${escapeHtml(s.lab.data)})</h2><div>generation ${s.lab.generation} · ${s.lab.tested} tested · ${s.lab.perMinute}/min · ${s.lab.validated ?? '-'} validated, of which ${s.lab.robust ?? '-'} also passed the extra check</div><div>${ev ? `Luck bar after ${ev.tries} rules: t ${ev.bar.toFixed(2)} on the last part of the data. Best here: ${ev.best?.toFixed(2) ?? '-'}, above it: ${ev.above}. The extra check helps to choose, so it is no independent evidence.` : ''}</div><div class="wrap"><table>${s.lab.best.map((b) => row([b.strategy, `score ${b.score}`, `train ${b.trainR}R`, `valid ${b.validR}R`, `extra check ${b.holdoutR}R (t ${b.holdoutT})`, b.robust ? 'robust' : '', b.why || 'trades now'])).join('')}</table></div>
 <h2>Log</h2><pre>${escapeHtml(s.log.slice().reverse().join('\n'))}</pre></body></html>`;
   };

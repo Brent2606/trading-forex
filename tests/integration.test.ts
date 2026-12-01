@@ -153,11 +153,10 @@ describe('the chain: other prices, every score made again, then a swap by the ma
       }
 
       // PR 4. The decision, worked out apart from the autopilot.
-      // No score is not a bad score: then it goes by the same measure over the trades there are
-      // (the estimate), and without that there is nothing to compare and so no swap.
+      // No score is not a bad score: there is nothing to compare, and so no swap.
       const own = evaluateGenome(first.genome, lab.data(), CFG);
       const scoreless = !Number.isFinite(own.score);
-      const now = scoreless ? own.estimate! : own.score;
+      const now = own.score;
       const best = ap.eligible(board)[0];
       const swap = !!best && Number.isFinite(now) && best.score >= toBeat(now);
       const range = scoreless ? 'none' : now > 0 ? 'positive' : 'negative';
@@ -188,7 +187,7 @@ describe('the chain: other prices, every score made again, then a swap by the ma
         expect(trading(ap)).toEqual([best!.id]);
         expect(ap.state.deployments[0].scoredOn).toBe(B);
         expect(ap.state.retired[0].id).toBe(first.id);
-        expect(ap.state.retired[0].note).toContain(`vs ${now.toFixed(2)}${scoreless ? `, estimated from ${own.val.n} validation trades` : ''}`);
+        expect(ap.state.retired[0].note).toContain(`vs ${now.toFixed(2)}`);
       } else {
         seen[range].kept++;
         expect(trading(ap)).toEqual([first.id]);
@@ -208,7 +207,7 @@ describe('the chain: other prices, every score made again, then a swap by the ma
     expect(seen.positive.swapped).toBeGreaterThan(0);
     expect(seen.positive.kept).toBeGreaterThan(0);
     expect(seen.negative.swapped).toBeGreaterThan(0);
-    expect(seen.none.swapped).toBeGreaterThan(0);
+    expect([seen.none.swapped, seen.none.kept > 0]).toEqual([0, true]);
     expect(oldScoreWouldDiffer).toBeGreaterThan(0);
   }, 180_000);
 

@@ -50,7 +50,9 @@ export function createLabHost(post: (m: LabOut) => void, slice = 250, lessonWait
   const waiting = new Set<Check>();
   const validate = (m: Check) => {
     const r = validateLessonOnHistory(m.genomes, lab.data(), lab.scoreSettings(), (ctx) => lessonMatches(m.lesson.key, ctx));
-    post({ type: 'validated', req: m.req, ...r, on: lab.stats.dataId });
+    // Without strategies or prices nothing was checked.
+    const checked = m.genomes.length > 0 && lab.data().length > 0;
+    post({ type: 'validated', req: m.req, ...r, ...(checked ? { on: lab.stats.dataId } : {}) });
   };
   const check = (m: Check) => {
     if (!lab.stats.provisional) return validate(m);

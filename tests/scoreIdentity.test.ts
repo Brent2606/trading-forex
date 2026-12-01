@@ -543,7 +543,7 @@ describe('the autopilot after a change of the commission, on the same prices', (
       const set = scoreSettings(lab.cfg);
       expect(set.commissionPerLot).toBe(commissionPerLot);
       const own = scoreGenome(first.genome, A, set);
-      const now = Number.isFinite(own.score) ? own.score : own.estimate!;
+      const now = own.score;
       const best = ap.eligible(usableBoard(lab.hof(), lab.stats))[0];
       const swap = !!best && Number.isFinite(now) && scoreGenome(best.genome, A, set).score >= now + 0.25 * Math.abs(now) + 0.1;
       round(lab, ap);

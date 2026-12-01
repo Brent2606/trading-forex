@@ -499,10 +499,9 @@ describe('the bot loop: lab and autopilot through a change of prices', () => {
   /**
    * The margin a candidate has to clear, written out here and not taken from the autopilot: the
    * strategy's score plus 0.10 plus a quarter of the size of that score. A strategy with too
-   * few trades for a score goes by its estimate, and without one there is no comparison.
+   * few trades for a score has nothing to compare with.
    */
   const clears = (candidate: number, score: number) => Number.isFinite(score) && candidate >= score + 0.25 * Math.abs(score) + 0.1;
-  const worth = (e: Evaluation) => (Number.isFinite(e.score) ? e.score : e.estimate!);
 
   /** One round of the bot (bot/main.ts): tell the lab which strategies trade, then let the autopilot choose. */
   function round(lab: Lab, ap: Autopilot): void {
@@ -536,7 +535,7 @@ describe('the bot loop: lab and autopilot through a change of prices', () => {
       const board = ap.eligible(usableBoard(lab.hof(), lab.stats));
       const best = board.find((e) => !similarSignal(e.genome, first.genome) || first.live.n < 5);
       const onB = evaluateGenome(first.genome, lab.data(), CFG);
-      const fair = !!best && clears(best.score, worth(onB));
+      const fair = !!best && clears(best.score, onB.score);
       const oldRule = !!best && clears(best.score, first.expected.score);
       if (fair !== oldRule) oldRuleDiffers++;
 

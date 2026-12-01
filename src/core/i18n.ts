@@ -520,7 +520,7 @@ const NL: Record<string, string> = {
   'Closed trades on the paper account': 'Gesloten trades op de papieren rekening',
   'Average per closed trade on the paper account': 'Gemiddelde per gesloten trade op de papieren rekening',
   'This bot does not report its checks': 'Deze bot meldt zijn controles niet',
-  'Will be checked again on the prices and costs of now': 'Wordt opnieuw gecontroleerd met de koersen en kosten van nu',
+  'Waits for a check on the prices and costs of now. Until then, and for at most a day, it only blocks trades as a precaution': 'Wacht op een controle met de koersen en kosten van nu. Tot dan, en hooguit een dag, houdt hij trades alleen uit voorzorg tegen',
   'Last 20% of the data. It helps to choose (the robust rules come first), so it is no independent evidence': 'Laatste 20% van de data. Dit helpt bij het kiezen (robuuste regels gaan voor), dus het is geen onafhankelijk bewijs',
   'How far the extra check lies above zero, in standard errors': 'Hoe ver de extra controle boven nul ligt, in standaardfouten',
   '! SAVED ACCOUNT NOT USABLE · KEPT ASIDE · NEW ACCOUNT STARTED': '! BEWAARDE REKENING ONBRUIKBAAR · APART BEWAARD · NIEUWE REKENING GESTART',
@@ -726,6 +726,7 @@ const RULES: Rule[] = [
   [/^live average (.+) over (\d+) trades is significantly negative$/, (a, n) => `live gemiddelde ${a} over ${n} trades is significant negatief`],
   [/^(\d+) losses in a row$/, (n) => `${n} verliezen op rij`],
   [/^drawdown of (.+)$/, (d) => `drawdown van ${d}`],
+  // Also of swaps that are kept in the saved state: these are no longer made.
   [/^Replaced by a stronger candidate \(score (.+) vs (.+), estimated from (\d+) validation trades\)$/, (a, b, n) => `Vervangen door een sterkere kandidaat (score ${a} tegen ${b}, geschat uit ${n} validatietrades)`],
   [/^Replaced by a stronger candidate \(score (.+) vs (.+)\)$/, (a, b) => `Vervangen door een sterkere kandidaat (score ${a} tegen ${b})`],
   [/^Replaced by a stronger candidate \(score (.+); this one no longer gets a score on the same prices\)$/, (a) => `Vervangen door een sterkere kandidaat (score ${a}; deze krijgt op dezelfde koersen geen score meer)`],
@@ -884,7 +885,10 @@ const RULES: Rule[] = [
   [/^max (\d+) autopilot positions open$/, (n) => `max ${n} autopilot-posities open`],
   [/^another strategy holds the opposite side$/, () => 'een andere strategie zit aan de andere kant'],
   [/^(\w+) exposure would exceed (\d+) positions$/, (c, n) => `${c}-blootstelling zou boven ${n} posities komen`],
-  [/^lesson "(.+)"$/, (l) => `les "${tr(l)}"`],
+  [/^lesson "(.+)"(, as a precaution until it is checked on the prices and costs of now)?$/, (l, wait) =>
+    `les "${tr(l)}"${wait ? ', uit voorzorg tot hij is gecontroleerd met de koersen en kosten van nu' : ''}`],
+  [/^For a day it could not be checked on the prices and costs of now$/, () => 'Een dag lang kon hij niet worden gecontroleerd met de koersen en kosten van nu'],
+  [/^(Avoid .+) \(waits for a new check\)$/, (l) => `${tr(l)} (wacht op een nieuwe controle)`],
   [/^Waiting for the lab: it deploys only validated strategies, after testing at least (\d+)\.$/, (n) => `Wacht op het lab: het zet alleen gevalideerde strategieën in, na minstens ${n} tests.`],
   [/^signals checked at every (.+) close · next in (.+)$/, (tf, d) => `signalen bij elke ${tf}-slot · volgende over ${dur(d)}`],
   [/^(.+) ago$/, (d) => `${dur(d)} geleden`],

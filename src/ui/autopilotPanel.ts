@@ -1,5 +1,5 @@
 import { EXTRA_CHECK } from '../core/evidence';
-import { liveMean, MIN_TESTED_BEFORE_DEPLOY, type Autopilot, type AutopilotConfig, type Deployment } from '../core/autopilot';
+import { liveMean, MIN_TESTED_BEFORE_DEPLOY, PRECAUTION, type Autopilot, type AutopilotConfig, type Deployment } from '../core/autopilot';
 import { bucketStart, TF_MS, type Timeframe } from '../core/candles';
 import { csvDataset, marketDatasets } from '../core/datasets';
 import { duration, escapeHtml, integer, moneySigned } from '../core/format';
@@ -164,7 +164,7 @@ export function initAutopilotPanel(app: App, ap: Autopilot, lab: LabClient): Aut
   function syncWithLab(): void {
     lab.watch(ap.liveDeployments().map((d) => d.genome));
     ap.sync(currentHof(), lab.stats?.tested ?? 0, usableBoard(lab.watched, lab.stats));
-    void ap.recheckLessons(lab.scoresOn());
+    void ap.recheckLessons();
   }
 
   // ------------------------------------------------------------ rendering
@@ -268,7 +268,7 @@ export function initAutopilotPanel(app: App, ap: Autopilot, lab: LabClient): Aut
           .slice(0, 8)
           .map(
             (l) =>
-              `<li><span class="badge ${l.status}">${l.status}</span> ${escapeHtml(l.label)}<span class="dim">${escapeHtml(l.detail)} · ${new Date(l.createdAt).toLocaleDateString()}</span></li>`,
+              `<li><span class="badge ${l.status}">${l.status}</span> ${escapeHtml(l.label)}<span class="dim">${escapeHtml(l.detail)} · ${new Date(l.createdAt).toLocaleDateString()}</span>${ap.precautionUntil(l) === null ? '' : `<span class="dim">${PRECAUTION}</span>`}</li>`,
           )
           .join('')
       : '<li class="dim">No lessons yet. After 25+ autopilot trades the learner looks for conditions where losses cluster, then checks history before adopting a rule.</li>';
