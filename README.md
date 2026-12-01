@@ -160,7 +160,8 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   elke trade opgeslagen. Er staat een goede kopie naast (`neonfx-state.good.json`, hooguit een
   uur oud zolang opslaan lukt).
 * **Herstel:** bij elke start vergelijkt de bot het hoofdbestand, de goede kopie en complete
-  opslagen die alleen hun naam nog niet hadden (`….tmp`, bijvoorbeeld na een stroomstoring). Hij
+  opslagen die alleen hun naam nog niet hadden (`….tmp`, bijvoorbeeld na een stroomstoring). Elke
+  botstart gebruikt daarvoor een eigen naam, zoals `neonfx-state.json.0123456789abcdef.tmp`. Hij
   gebruikt alleen een bestand dat aantoonbaar **alles** uit de andere bevat: niet alleen de
   rekening, maar ook de strategieën, lessen, gebankte regels, ranglijst en al het andere.
   Elke opslag krijgt daarom een volgnummer. Een bestand onthoudt ook met welke eerdere opslagen
@@ -189,9 +190,9 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   wijzigingen uit de terminal en overschrijft geen opgeslagen toestand. Begint HOLD bij het
   starten, dan maakt hij ook geen verbinding met de broker. Hij bewaart wel een kopie van elk
   bestand dat hij kan lezen. In het bericht en bij *Opgeslagen status* staan de tijd en de
-  belangrijkste cijfers van elk bruikbaar bestand, en wat er verschilt. Stop de bot, verplaats elk bestand dat niet gebruikt moet worden naar
-  een andere map en start hem opnieuw. Is een bestand niet te lezen, dan kun je ook eerst dat
-  probleem oplossen.
+  belangrijkste cijfers van elk bruikbaar bestand, en wat er verschilt. Stop de bot, verplaats elk
+  bestand dat niet gebruikt moet worden naar een andere map en start hem opnieuw. Is een bestand
+  niet te lezen, dan kun je ook eerst dat probleem oplossen.
 * **Een nieuwe rekening** begint alleen als geen enkel bestand bruikbaar is en er ook in een
   beschadigd bestand geen geldige rekening staat. Staan er nog eerder bewaarde bestanden, dan
   meldt de bot welke.
@@ -209,12 +210,25 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   alleen die terug als `neonfx-state.json`. Vervang je alleen het hoofdbestand, dan kan de bot de
   nieuwere kopie gebruiken of op jou wachten.
 * **Vervang deze bestanden alleen als de bot gestopt is,** en start nooit twee bots met dezelfde
-  datamap. Gebeurt het toch, dan controleert de bot elke seconde en vóór elke opslag of het
-  hoofdbestand nog is wat hij zelf heeft gelezen of opgeslagen. Zo niet, dan gaat hij in HOLD, ook
-  als hij al handelde, en schrijft hij er niet overheen. Wat hij zelf nog niet had opgeslagen,
-  bewaart hij als `neonfx-state.unsaved-….json`. Bij de volgende start telt dat bestand mee, dus
-  een herstart kiest niet stilletjes een van de twee. Is alleen de kopie vervangen, dan bewaart hij
-  die voordat hij hem vernieuwt.
+  datamap. Gebeurt het toch, dan beschermt de bot **alle** bestanden waar een toestand in kan staan:
+  het hoofdbestand, de kopie, de `.tmp`-bestanden van beide (ook van een andere bot of oudere
+  versie) en `unsaved`-bestanden. Elke seconde, vóór elke opslag en vlak voordat hij een bestand
+  vervangt, vergelijkt hij ze byte voor byte met wat hij zelf heeft gelezen of geschreven.
+  * **Staat er iets anders, dan gaat hij in HOLD**, ook als hij al handelde. Hij schrijft er niet
+    overheen en bewaart het eerst precies zoals het is. Dat geldt ook voor een bestand dat nog
+    onbruikbaar is, want misschien wordt het nog geschreven. Staat zijn eigen laatste toestand nog
+    niet in het hoofdbestand of de kopie, dan bewaart hij die als `neonfx-state.unsaved-….json`.
+    Bij de volgende start telt dat bestand mee, dus een herstart kiest niet stilletjes. Bij twee
+    bots stoppen ze allebei.
+  * **Alleen een eerdere toestand van deze bot zelf is geen probleem**, behalve in het
+    hoofdbestand. Als aantoonbaar alles daaruit in zijn eigen toestand zit, bewaart hij het bestand
+    en gaat hij verder.
+  * **Is een bestand even niet te lezen**, dan schrijft de bot er niet overheen. Lukt lezen tien
+    controles na elkaar niet (ongeveer tien seconden), dan gaat hij ook in HOLD.
+  * Wat bij een start al volledig in de gebruikte toestand zat, krijgt na de eerste geslaagde
+    opslag de naam waaronder het bewaard blijft. De bot verwijdert zulke bestanden niet.
+  * Kan de kopie niet worden vernieuwd, dan meldt de bot dat in het logboek, als bericht en bij
+    *Opgeslagen status*.
 * De statuspagina toont ook een equity-grafiek (één punt per uur) en de **controles**: papieren
   rekening, broker, koersen, historie, lab, autopilot, risico en opslag. Een controle is alleen
   groen als echt is vastgesteld dat het klopt; wat niet bekend is, is grijs.
@@ -250,21 +264,23 @@ Maak een gratis **practice**-account bij OANDA, genereer een API-token (Manage A
 ```
 NEONFX_OANDA_TOKEN=<je practice-token>
 NEONFX_OANDA_ACCOUNT=<optioneel, anders de eerste rekening>
-NEONFX_OANDA_TRADE=off        # "on" = trades ook op je demo-account plaatsen
-NEONFX_OANDA_MAX_UNITS=100000 # grootste order (1 lot)
 ```
 
 * Met alleen het token draait de bot op **echte koersen** (elke seconde) en echte koershistorie
   (~5000 uur-candles per paar). Het lab onderzoekt dan echte data en de papieren rekening handelt
   op echte prijzen.
-* Met `NEONFX_OANDA_TRADE=on` worden de trades van de bot gespiegeld naar je demo-account: grootte
-  geschaald naar je demosaldo, met stop en target die meelopen (trailing, break-even, wijzigingen).
+* **OANDA geeft alleen koersen.** De bot stuurt er nooit een order, sluiting of stopwijziging
+  heen, ook niet naar een demo-account. De code die dat kon, is verwijderd, dus geen instelling
+  kan het aanzetten. `NEONFX_OANDA_TRADE` en `NEONFX_OANDA_MAX_UNITS` doen niets meer. Staat
+  `NEONFX_OANDA_TRADE` aan, dan zegt de bot bij elke start dat hij het negeert.
+* Heeft een oudere versie ooit trades gekopieerd, dan kunnen die op je demo-account nog openstaan.
+  De bot doet er niets mee, bewaart de koppelingen en herinnert je er bij elke start aan.
+  Controleer die trades zelf bij OANDA.
 * Alleen de demo-server (`api-fxpractice.oanda.com`) is toegestaan. Echte-geld-rekeningen worden
   bewust geweigerd. Werkt OANDA niet (verkeerd token, geen verbinding), dan **pauzeert** de bot:
-  zie *Als de broker niet bereikbaar is*. Een mislukte order naar je demo-account wordt nooit
-  opnieuw verstuurd.
-* Getest tegen een nagebootste OANDA-API volgens de officiële v20-documentatie; test het eerst
-  een paar dagen op je demo-account.
+  zie *Als de broker niet bereikbaar is*.
+* Getest tegen een nagebootste OANDA-API volgens de officiële v20-documentatie, niet met een echte
+  OANDA-rekening.
 
 ### Echte koersen via cTrader (demo-account)
 
@@ -422,7 +438,7 @@ src/core/       pure, tested logic
   i18n.ts         Dutch translation (dictionary + message patterns)
   time.ts         FX market hours, New York close, sessions
 src/ui/         DOM + canvas UI (chart, ticket, desk, analysis, backtest, autopilot)
-bot/            the headless 24/7 bot (Node): API, notifications, OANDA practice integration
+bot/            the headless 24/7 bot (Node): API, notifications, prices from OANDA and cTrader
   feed.ts         the bot's one price source: which one its settings allow, paused without it,
                   and the attempts to connect
   bars.ts         the bars of a broker feed: their maximum length, and the repair after a gap
@@ -451,11 +467,14 @@ goes on from the saved state and does not open the same signal again.
 
 * All trading happens in the paper account. The cTrader connection has no message for an order
   and only signs in to demo accounts on an endpoint that is not for live accounts.
-* Copying trades to an OANDA **practice** account is off unless `NEONFX_OANDA_TRADE=on`. Each
-  order is sent once. After an error or without an answer it is never sent again, and the paper
-  trade goes on by itself. So after a lost answer, a practice trade can exist that the bot does
-  not know. It then only has the stop and target it was opened with, if any, and has to be
-  checked by hand.
+* **Nothing is ever sent to OANDA but a question for data** (GET, without a body): no order, no
+  close and no other stop, not even on a practice account. There is no code that could do it, so
+  no setting can turn it on. `NEONFX_OANDA_TRADE` is ignored, and the bot says so. Tests run the
+  real built bot on a made-up OANDA with every setting that had to do with copying, and look for
+  orders in the built code.
+* An earlier version could copy trades to an OANDA practice account. Trades that were copied then
+  may still be open there, with the stop and target they had. The bot keeps what it knows about
+  them, does nothing with them, and says at each start that they have to be checked by hand.
 * The addresses of live accounts are refused in the code (`resolveBaseUrl`, `resolveCtraderUrl`).
 
 ### Tests
@@ -464,7 +483,7 @@ goes on from the saved state and does not open the same signal again.
 npm ci
 npx tsc --noEmit        # types
 npm test                # everything
-npx vitest run tests/paperEngine.test.ts tests/paperIsolation.test.ts   # the paper engine and broker errors
+npx vitest run tests/paperEngine.test.ts tests/paperIsolation.test.ts tests/oanda.test.ts   # the paper engine, and nothing that goes to a broker
 npx vitest run tests/feed.test.ts tests/dataQuality.test.ts             # prices, connection and data
 npx vitest run tests/accountOrder.test.ts tests/stateFile.test.ts tests/savedState.test.ts   # which saved state is used
 npx vitest run tests/autopilotHardening.test.ts tests/scoreChange.test.ts tests/health.test.ts
@@ -509,14 +528,20 @@ copy of its data, see the comment in `scripts/trial-broker.mjs`.
   what the bot itself saved, and what was damaged or changed afterwards. A snapshot of the whole
   running computer, with its memory, that goes on next to the original uses the same numbers.
   Then only the accounts can tell the two apart.
-* **Two bots on one data folder** are noticed at the next look after the other one has saved,
+* **Two bots on one data folder** are noticed at the next look after one of them has saved,
   normally within a second. Up to then both trade, each in its own paper account. Then one of
-  them stops and the other goes on. After a restart the owner has to choose. Another copy does
-  not stop the bot: it is only kept. A disk that returns something else right after a write does
-  not stop it either: that is reported and kept, and the next save tries again.
+  them stops, and the other one at its next look after that. After a restart the owner has to
+  choose. Only one moment can't be guarded: the last look at a file and the rename that
+  replaces it are two steps of the system. Something else that writes exactly there, in much less
+  than a thousandth of a second, can be written over. Another NEONFX bot then notices that and
+  keeps its own state, unless it stops within that second. What anything else wrote there is gone.
+* **Only known names are guarded:** `neonfx-state.json`, its copy, the unfinished writes of both
+  and `unsaved` files. Other files, such as a backup with a name of its own, are never written
+  over, but don't count either. A program that writes straight into a file can still be busy
+  when the bot keeps it. It then keeps what was there at that moment, and stops.
 * **A bot that can't save goes on trading** in its memory. It says so under *Saved state* and in
-  a message. When it then stops, everything since the last save is gone. The same goes when the
-  state file can't be read while the bot runs.
+  a message. When it then stops, everything since the last save is gone. When a file can't be
+  read, that lasts ten looks (about ten seconds) at most, and then the bot waits.
 * **Without a lab that is running and has real prices, a lesson can't be confirmed** after a
   change, and goes after a day. It is then only learned again from paper trades.
 * **A strategy on probation without a score keeps its place** until it has a score again, or its
@@ -528,9 +553,9 @@ copy of its data, see the comment in `scripts/trial-broker.mjs`.
 ## Broker connection (OANDA practice) and remote view
 
 * `NEONFX_OANDA_TOKEN` gives the bot OANDA's real prices and candle history (and a pause when
-  OANDA can't be reached); `NEONFX_OANDA_TRADE=on` mirrors its trades to the practice account (units scaled to
-  the account's NAV, stops and targets attached and kept in sync). Only the practice API is
-  allowed; real-money accounts are refused on purpose. See `bot/oanda.ts`.
+  OANDA can't be reached), and nothing else: nothing is ever sent to OANDA but a question for
+  data. Only the practice API is allowed; real-money accounts are refused on purpose. See
+  `bot/oanda.ts`.
 * The terminal's **24/7 Bot** tab shows the bot through its token-protected API
   (`/api/status`, `/api/control`) and can switch its autopilot and lab.
 * With the simulator on, the simulated market of the bot is saved hourly and restored after a
