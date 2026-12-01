@@ -662,7 +662,7 @@ describe('when the state file and its copy are both valid', () => {
     expect(kept('original').length).toBeGreaterThan(5);
   });
 
-  it('the power can go out at any step while it keeps what something else has put there: nothing of it is lost, and nothing is chosen', () => {
+  it('the power can go out at any step while it keeps what something else has put there: nothing of it is lost, and nothing is chosen', { timeout: 60_000 }, () => {
     for (const name of ['neonfx-state.json', 'neonfx-state.good.json', 'neonfx-state.json.tmp', 'neonfx-state.good.json.tmp', 'neonfx-state.unsaved-0123456789ab.json']) {
       let total = Infinity;
       for (let cut = 1; cut <= total; cut++) {

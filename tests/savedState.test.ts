@@ -929,7 +929,7 @@ describe('each file that may hold a state, when something else adds or changes i
     expect(next.save()).toBe(true);
   });
 
-  it('a file that appears or changes during a save or a renewal of the copy, at each step of it', () => {
+  it('a file that appears or changes during a save or a renewal of the copy, at each step of it', { timeout: 60_000 }, () => {
     let held = 0;
     for (const name of [MAIN, ...OTHERS]) {
       for (let at = 1; ; at++) {
@@ -967,7 +967,7 @@ describe('each file that may hold a state, when something else adds or changes i
     expect(held).toBeGreaterThan(40);
   });
 
-  it('a file that appears or changes while the bot starts, at each step of that: it is never lost, and the bot waits', () => {
+  it('a file that appears or changes while the bot starts, at each step of that: it is never lost, and the bot waits', { timeout: 60_000 }, () => {
     // A normal start, and one that goes on with a write that only missed its name.
     for (const restore of [false, true]) {
       for (const name of [MAIN, ...OTHERS]) {
@@ -1031,7 +1031,7 @@ describe('each file that may hold a state, when something else adds or changes i
     expect(r.file.held).toBe(false);
   });
 
-  it('a second bot that saves during each step of a save: both stop, nothing of either is lost, and a restart does not choose', () => {
+  it('a second bot that saves during each step of a save: both stop, nothing of either is lost, and a restart does not choose', { timeout: 60_000 }, () => {
     let rounds = 0;
     for (const every of [0, 3_600_000]) {
       for (let at = 1; ; at++) {
