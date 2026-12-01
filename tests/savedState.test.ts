@@ -879,6 +879,42 @@ describe('each file that may hold a state, when something else adds or changes i
     }
   });
 
+  it('a file that can\'t be read for a moment stops nothing; when it lasts the bot waits, and keeps what it had', () => {
+    for (const name of [MAIN, ...OTHERS]) {
+      clear();
+      const { r } = running();
+      const there = existsSync(path(name)) ? bytes(name) : null;
+      const gone = () => (rmSync(path(name), { recursive: true, force: true }), mkdirSync(path(name)));
+      gone();
+      for (let look = 1; look < 10; look++) expect([name, look, r.file.changed()]).toEqual([name, look, false]);
+      rmSync(path(name), { recursive: true });
+      if (there) writeFileSync(path(name), there);
+      // It counts from the start again.
+      expect([r.file.changed(), r.save(undefined), r.file.held]).toEqual([false, true, false]);
+      gone();
+      for (let look = 1; look < 10; look++) expect([name, look, r.file.changed()]).toEqual([name, look, false]);
+      expect([name, r.file.changed(), r.save(() => {}), r.file.held, r.file.lost]).toEqual([name, true, false, true, false]);
+      expect(r.file.error).toMatch(new RegExp(`^${name.replaceAll('.', '\\.')} can't be read any more, so nothing is traded or saved\\. .*${name.replaceAll('.', '\\.')} can't be read \\(EISDIR`));
+      expect(names().filter((n) => n !== name && text(n).includes('"not saved yet"')).length).toBeGreaterThan(0);
+      for (let k = 0; k < 2; k++) expect(new Run().got.from).toBe('unclear');
+    }
+  });
+
+  it('a state that can\'t be saved itself does not hide a change of something else', () => {
+    for (const name of [MAIN, ...OTHERS]) {
+      clear();
+      const { r, now } = running();
+      const theirs = other(now, lost);
+      writeFileSync(path(name), theirs);
+      const broken = (s: State) => void ((s.lab.stats as unknown) = 5);
+      expect([name, r.file.changed(), r.save(broken as never), r.file.held, r.file.lost, bytes(name).equals(theirs)]).toEqual([name, true, false, true, false, true]);
+      // What this bot had is kept, also when it can't be used.
+      expect(contents().some((c) => c.includes('"not saved yet"'))).toBe(true);
+      for (let k = 0; k < 2; k++) expect(new Run().got.from).toBe('unclear');
+      expect(holds(theirs).length).toBeGreaterThan(1);
+    }
+  });
+
   it('a write of this run never goes over one of something else, and leaves nothing behind', () => {
     const { r } = running();
     const written: string[] = [];

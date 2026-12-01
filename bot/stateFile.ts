@@ -53,6 +53,9 @@ const LINE_CAP = 200;
 /** The end of the name of a write that is not finished, or only missed its name. It names the run, except in older versions. */
 const UNFINISHED = /(\.[0-9a-f]{16})?\.tmp$/;
 
+/** After so many looks in a row (see changed) at which a file can't be read, it is no longer a moment without an answer. */
+const BLIND_LOOKS = 10;
+
 const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const sha256 = (content: string | Buffer) => createHash('sha256').update(content).digest('hex');
 
@@ -164,6 +167,9 @@ export class StateFile<T extends Stored> {
   private line: Line = [];
   private readonly run = randomBytes(8).toString('hex');
   private saves = 0;
+  /** At how many looks in a row a file could not be read, and which one that was. */
+  private blind = 0;
+  private blindTo = '';
   /** On hold because of this file, and this state of the bot itself still has to be kept. */
   private pending: { source: string; mine: Buffer; what: string } | null = null;
 
@@ -228,12 +234,17 @@ export class StateFile<T extends Stored> {
    * Whether something else has added or changed a file that may hold a state, such as its owner
    * with a backup or a second bot. Then nothing may be traded: the next save() keeps everything
    * and waits for the owner. A file that is gone holds no state: when needed it is written again.
+   *
+   * One that can't be read is never written over. For a moment that can be a problem of the
+   * disk, and a save then says why it fails. When it lasts, it is not known what is there.
    */
   changed(): boolean {
     try {
-      return this.foreign() !== '';
+      const found = this.foreign(true) !== '';
+      this.blind = 0;
+      return found;
     } catch {
-      return false; // it can't be written over either, and the next save says why
+      return ++this.blind >= BLIND_LOOKS;
     }
   }
 
@@ -244,9 +255,10 @@ export class StateFile<T extends Stored> {
    * (yet): it may still be being written. For the state file itself, any change counts.
    *
    * Throws when there is none, but a file can't be read and so can't be compared. Then nothing
-   * may be written over. Without the copy (`forCopy`) the state itself can still be saved.
+   * may be written over. Next to a copy that can't be read (and not `withCopy`), the state itself
+   * can still be saved.
    */
-  private foreign(forCopy = false): string {
+  private foreign(withCopy = false): string {
     let failed: unknown = null;
     // The state file last: it is the one that is written over next.
     for (const source of this.sources().reverse()) {
@@ -261,7 +273,9 @@ export class StateFile<T extends Stored> {
           this.known.set(source, bytes);
         } else this.known.delete(source);
       } catch (e) {
-        if (forCopy || !source.startsWith(this.copy)) failed ??= e;
+        if (!withCopy && source.startsWith(this.copy)) continue;
+        failed ??= e;
+        this.blindTo = source;
       }
     }
     if (failed) throw failed;
@@ -358,16 +372,18 @@ export class StateFile<T extends Stored> {
       // Also an attempt that fails has a number: what it wrote may be found later.
       const line: Line = [...this.line, [this.run, ++this.saves]];
       const text = seal(JSON.stringify({ ...data, savedAt: this.newest, line, sum: undefined }));
-      // As it will be read back: in JSON a number that went wrong has become null.
-      const why = this.check(JSON.parse(text) as T);
-      if (why) throw new Error(`not saved, because it could not be loaded again: ${why}`);
       const bytes = Buffer.from(text);
       const stop = () => {
         const source = this.foreign();
         if (source) this.conflict(source, bytes);
         return source !== '';
       };
-      if (stop()) return false;
+      // First of all: whatever this bot has to save, something else comes before it.
+      if (this.blind >= BLIND_LOOKS) this.conflict(this.blindTo, bytes, "can't be read any more");
+      if (this.held || stop()) return false;
+      // As it will be read back: in JSON a number that went wrong has become null.
+      const why = this.check(JSON.parse(text) as T);
+      if (why) throw new Error(`not saved, because it could not be loaded again: ${why}`);
       const unnamed = this.unnamed(this.file);
       this.put(unnamed, bytes);
       // Again, now that the slow part is done.

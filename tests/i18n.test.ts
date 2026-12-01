@@ -168,6 +168,7 @@ describe('Dutch translation', () => {
     for (const [what, nl] of [
       ['neonfx-state.good.json.0123456789abcdef.tmp was changed by something else while the bot was running', 'neonfx-state.good.json.0123456789abcdef.tmp is door iets anders toegevoegd of gewijzigd terwijl de bot draaide'],
       ['neonfx-state.json does not hold what was written to it', 'in neonfx-state.json staat niet wat is weggeschreven'],
+      ["neonfx-state.json.tmp can't be read any more", 'neonfx-state.json.tmp is niet meer te lezen'],
     ]) {
       expect(tr(`${what}, so nothing is traded or saved. neonfx-state.json.0123456789abcdef.tmp: saved 2026-12-01T10:00:00.000Z, ${figures}. Kept as a.json. Stop the bot, move each file that should not be used to another folder, and start it again`)).toMatch(
         new RegExp(`^${nl}, dus er wordt niet gehandeld en niets opgeslagen\\. neonfx-state\\.json\\.0123456789abcdef\\.tmp: opgeslagen 2026-12-01T10:00:00\\.000Z, saldo 9924\\.01, .+ Bewaard als a\\.json\\. Stop de bot, verplaats`),
