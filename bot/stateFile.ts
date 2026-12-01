@@ -41,8 +41,8 @@ export interface LoadedState<T> {
 }
 
 type Usable<T> = { kind: 'state'; source: string; text: string; data: Partial<T>; account: AccountState | null; line: Line };
-/** `account`: the one in a damaged file, when that at least is valid. */
-type Damaged = { kind: 'damaged'; source: string; text: string; why: string; account: AccountState | null };
+/** `account` and `line`: those in a damaged file, when they at least can be read. They prove nothing for it. */
+type Damaged = { kind: 'damaged'; source: string; text: string; why: string; account: AccountState | null; line: Line | null };
 type Content<T> = Usable<T> | Damaged | { kind: 'missing'; source: string } | { kind: 'unreadable'; source: string; why: string };
 
 /** In the name of what a bot had not saved yet when something else had written the state file. */
@@ -57,14 +57,16 @@ const sha256 = (content: string | Buffer) => createHash('sha256').update(content
 const seal = (json: string) => `${json.slice(0, -1)},"sum":"${sha256(json)}"}`;
 const SEAL = seal('{}').length - 1;
 
+const isSave = (x: unknown) => Array.isArray(x) && x.length === 2 && typeof x[0] === 'string' && Number.isInteger(x[1]) && x[1] > 0;
+const asLine = (x: unknown) => (Array.isArray(x) && x.length > 0 && x.every(isSave) ? (x as unknown as Line) : null);
+
 /**
  * The saves behind a state, or null when it is not as the bot saved it. One from before saves
  * were numbered has no past, and gets a name of its own from its content.
  */
 function lineOf(text: string, { line, sum }: Stored): Line | null {
   if (line === undefined && sum === undefined) return [[`text:${sha256(text).slice(0, 16)}`, 1]];
-  const sound = Array.isArray(line) && line.length > 0 && line.every((x: unknown) => Array.isArray(x) && x.length === 2 && typeof x[0] === 'string' && Number.isInteger(x[1]) && x[1] > 0);
-  return sound && text === seal(`${text.slice(0, -SEAL)}}`) ? (line as Line) : null;
+  return text === seal(`${text.slice(0, -SEAL)}}`) ? asLine(line) : null;
 }
 
 /** Whether the state with line `a` was made from the one with line `b`. */
@@ -102,14 +104,14 @@ function replaces<T extends Stored>(a: Usable<T>, b: Usable<T>): boolean {
 }
 
 /**
- * The same for any file. Of a damaged one, only the account can say something, and only when
- * that is valid. The one that is used then has to be of a later moment, because the file may
- * have held more than can still be read.
+ * The same for any file. A damaged one can't be used, and is kept. When the account in it is
+ * still valid, the one that is used has to be a later moment of that account, because the file
+ * may have held more than can still be read. Numbers in it that say otherwise make it unclear.
  */
 function covers<T extends Stored>(a: Usable<T>, b: Content<T>): boolean {
   if (b.kind === 'state') return replaces(a, b);
   if (b.kind !== 'damaged' || !b.account) return b.kind !== 'unreadable';
-  return !!a.account && continues(a.account, b.account) && !continues(b.account, a.account);
+  return !!a.account && continues(a.account, b.account) && !continues(b.account, a.account) && (!b.line || madeFrom(a.line, b.line));
 }
 
 /**
@@ -369,11 +371,13 @@ export class StateFile<T extends Stored> {
     if (text === null) return { kind: 'missing', source };
     const content = text;
     let account: AccountState | null = null;
-    const damaged = (why: string): Damaged => ({ kind: 'damaged', source, text: content, why, account });
+    let readable: Line | null = null;
+    const damaged = (why: string): Damaged => ({ kind: 'damaged', source, text: content, why, account, line: readable });
     try {
       const data: unknown = JSON.parse(text);
       if (!isRecord(data)) return damaged('it is not a saved state');
       account = parseState(data.account);
+      readable = asLine(data.line);
       const line = lineOf(text, data as Stored);
       if (!line) return damaged('it was changed after the bot saved it');
       const why = this.check(data as Partial<T>);

@@ -307,6 +307,23 @@ describe('what the numbers of the saves prove', () => {
     one.save((s) => void (s.account = { ...account(s), balance: account(s).balance + 500 })); // money from nowhere
     back('older', COPY);
     expect(open().load().from).toBe('unclear');
+    // Also when they say the opposite: the state that was made from the other one has the older account.
+    clear();
+    put(MAIN, { ...whole(), account: traded(account(whole())) });
+    keep(MAIN, 'made from');
+    new Run().save((s) => void (s.account = account(whole())));
+    back('made from', COPY);
+    expect(open().load().from).toBe('unclear');
+  });
+
+  it('a state from before saves were numbered is only known by its own content', () => {
+    put(MAIN, whole(), T1);
+    new Run().save();
+    // It was made from that one, and not from another one without numbers.
+    put(COPY, whole(), T1);
+    expect(open().load().from).toBe('file');
+    put(COPY, whole((s) => void s.autopilot.lessons.push(lesson('vol:1'))), T1);
+    expect(open().load().from).toBe('unclear');
   });
 
   it('goes on after many restarts, in any order of newer and older files, without growing', () => {
@@ -468,6 +485,22 @@ describe('a state that was changed outside the bot, or of which a part is damage
     }
   });
 
+  it('one that is older, but of a run that went its own way: it waits, also when the other one has a later account', () => {
+    for (const at of [MAIN, COPY, `${MAIN}.tmp`]) {
+      saved();
+      keep(MAIN, 'start');
+      rmSync(path(COPY));
+      new Run().save((s) => void s.autopilot.lessons.push(lesson('vol:1')));
+      const other = text(MAIN).replace('"tested":500', '"tested":900');
+      for (const n of [MAIN, COPY]) rmSync(path(n));
+      back('start', MAIN);
+      new Run(0).save((s) => void (s.account = traded(account(s))));
+      writeFileSync(path(at), other);
+      const s = new Run();
+      expect([at, s.got.from, s.got.problem.includes('it was changed after the bot saved it'), s.save(() => {}), text(at)]).toEqual([at, 'unclear', true, false, other]);
+    }
+  });
+
   it('one whose numbers and checksum its owner has taken out is used when it is the only one', () => {
     saved();
     const edited = edits[0][1](text(MAIN)).replace(/,"line":.+$/, '}');
@@ -618,6 +651,25 @@ describe('a state file that something else changes while the bot runs', () => {
       for (const n of [COPY, ...own()]) rmSync(path(n), { force: true });
       writeFileSync(path(MAIN), theirs);
     }
+  });
+
+  it('what was not saved yet is compared until it is in the state that is used, and stays kept', () => {
+    const r = running();
+    const mine = text(MAIN);
+    back('older', MAIN);
+    r.save(() => {});
+    const unsavedText = text(own()[0]);
+    // Its owner puts the last save of this bot back. That is still older than what was not saved yet.
+    writeFileSync(path(MAIN), mine);
+    expect(new Run().got.from).toBe('copy');
+    // A start that finds it in the state file does not look at it again.
+    writeFileSync(path(MAIN), unsavedText);
+    const again = new Run();
+    expect([again.got.from, again.save(), open().load().from]).toEqual(['file', true, 'file']);
+    const name = 'neonfx-state.unsaved-0123456789ab.json';
+    writeFileSync(path(name), mine);
+    expect([open().load().from, own(), contents().includes(mine)]).toEqual(['file', [], true]);
+    expect(contents()).toContain(unsavedText);
   });
 
   it('a file that is gone is written again', () => {

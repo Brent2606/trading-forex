@@ -708,6 +708,7 @@ describe('a disk that does not hold what was written to it', () => {
     expect(s.save({ account: account(2) })).toBe(false);
     expect([s.error, s.savedAt]).toEqual(['the file does not hold what was written to it', clock - 60_000]);
     expect(readFileSync(s.copy, 'utf8')).toBe(copy);
+    expect(kept('original').map((n) => readFileSync(join(dir, n), 'utf8'))).toEqual([JSON.stringify({ account: account(666) })]);
     disk.renamed = null;
     expect([s.save({ account: account(3) }), s.error]).toEqual([true, '']);
     expect(balance(JSON.parse(readFileSync(s.copy, 'utf8')) as State)).toBe(3);
