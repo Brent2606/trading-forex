@@ -7,6 +7,8 @@ import LabWorker from './labWorker?worker&inline';
 /** Browser side of the strategy lab: a Web Worker, or an in-page fallback. */
 export class LabClient {
   hof: Evaluation[] = [];
+  /** The lab's scores on the data in use for the strategies that trade now. */
+  watched: Evaluation[] = [];
   stats: LabStats | null = null;
   running = false;
   rate = 0;
@@ -14,12 +16,14 @@ export class LabClient {
   onProgress: (() => void) | null = null;
   private send: (m: LabIn) => void;
   private req = 0;
+  private watching = '';
   private pending = new Map<number, (r: { ok: boolean; detail: string }) => void>();
 
   constructor(init: Extract<LabIn, { type: 'init' }>) {
     const receive = (m: LabOut) => {
       if (m.type === 'progress') {
         this.hof = m.hof;
+        this.watched = m.watched;
         this.stats = m.stats;
         this.running = m.running;
         this.rate = m.rate;
@@ -58,6 +62,14 @@ export class LabClient {
 
   ban(ids: string[]): void {
     this.send({ type: 'ban', ids });
+  }
+
+  /** Names the strategies that trade, so the lab keeps a score of each on the data in use. */
+  watch(genomes: Genome[]): void {
+    const key = JSON.stringify(genomes);
+    if (key === this.watching) return;
+    this.watching = key;
+    this.send({ type: 'watch', genomes });
   }
 
   validate(lesson: Lesson, genomes: Genome[]): Promise<{ ok: boolean; detail: string }> {

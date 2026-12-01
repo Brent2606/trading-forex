@@ -1,0 +1,224 @@
+# The 221 tests that passed on the unchanged code (commit cc7d6ed) on 30 November 2026.
+# One line per test: file > suite > test, as printed by `npx vitest run --reporter=verbose`.
+# Every later version must still pass each of these (compare the names, not only the count).
+tests/account.test.ts > margin > USD-base pairs need units / leverage
+tests/account.test.ts > margin > rejects orders without enough free margin
+tests/account.test.ts > margin > requires notional / leverage
+tests/account.test.ts > margin > stops out the worst position below the stop-out level
+tests/account.test.ts > market hours > rejects market orders and manual closes while the market is closed
+tests/account.test.ts > market orders > a round trip at the same quote costs exactly the spread
+tests/account.test.ts > market orders > buys at the ask and sells at the bid
+tests/account.test.ts > market orders > charges commission per side
+tests/account.test.ts > market orders > computes USD P/L on a USD-quoted pair
+tests/account.test.ts > market orders > converts JPY P/L at the current USDJPY rate
+tests/account.test.ts > market orders > converts crosses through USD (EURGBP -> GBP -> USD)
+tests/account.test.ts > market orders > rejects a stop inside the spread
+tests/account.test.ts > market orders > rejects bad sizes
+tests/account.test.ts > partial close and reverse > closes part of a position with proportional commission
+tests/account.test.ts > partial close and reverse > reverses a position
+tests/account.test.ts > pending orders > buy limit fills at the ask when the ask reaches the price, with stops from the fill
+tests/account.test.ts > pending orders > cancels
+tests/account.test.ts > pending orders > sell stop fills when the bid drops to the price
+tests/account.test.ts > pending orders > validates price vs market
+tests/account.test.ts > persistence > rejects garbage
+tests/account.test.ts > persistence > reset restores the starting balance
+tests/account.test.ts > persistence > round-trips through JSON
+tests/account.test.ts > risk guard > caps risk per trade
+tests/account.test.ts > risk guard > limits the number of positions
+tests/account.test.ts > risk guard > locks trading after the daily loss limit, until the next trading day
+tests/account.test.ts > risk guard > requires a stop loss
+tests/account.test.ts > stops, targets and trailing > a gap through the stop fills at the market price
+tests/account.test.ts > stops, targets and trailing > break-even requires profit
+tests/account.test.ts > stops, targets and trailing > long SL triggers on the bid
+tests/account.test.ts > stops, targets and trailing > long TP triggers on the bid
+tests/account.test.ts > stops, targets and trailing > modify validates sides
+tests/account.test.ts > stops, targets and trailing > short SL / TP trigger on the ask
+tests/account.test.ts > stops, targets and trailing > tracks excursions
+tests/account.test.ts > stops, targets and trailing > trailing stop follows the bid and only moves up
+tests/api.test.ts > bot API > answers CORS preflight
+tests/api.test.ts > bot API > applies only valid control fields
+tests/api.test.ts > bot API > compares tokens safely
+tests/api.test.ts > bot API > creates and reuses a token file
+tests/api.test.ts > bot API > keeps the local status page and JSON without CORS
+tests/api.test.ts > bot API > requires the token for /api routes and allows cross-origin reads with it
+tests/api.test.ts > bot API for the terminal > only serves pages to local host names and injects the token
+tests/api.test.ts > bot API for the terminal > routes market, live and engine calls behind the token
+tests/api.test.ts > bot API for the terminal > validates engine operations
+tests/autopilot.test.ts > deployment > explore mode deploys strategies that passed the holdout before validated-only ones
+tests/autopilot.test.ts > deployment > explore mode deploys up to the limit, preferring different strategy families
+tests/autopilot.test.ts > deployment > keeps room for other strategy families (at most a third of the slots, minimum two)
+tests/autopilot.test.ts > deployment > never deploys two copies of the same signal rule
+tests/autopilot.test.ts > deployment > never redeploys a benched strategy
+tests/autopilot.test.ts > deployment > strict mode only deploys robust strategies
+tests/autopilot.test.ts > deployment > swaps an untested probation strategy for a clearly stronger candidate, rate-limited
+tests/autopilot.test.ts > deployment > waits until the lab has tested enough strategies, and explore still needs validation
+tests/autopilot.test.ts > learning from results > benches a significantly negative record
+tests/autopilot.test.ts > learning from results > benches after 7 losses in a row and blacklists the genome
+tests/autopilot.test.ts > learning from results > demotes an active strategy whose live results fall well below its history
+tests/autopilot.test.ts > learning from results > ignores manual closes
+tests/autopilot.test.ts > learning from results > learns a lesson when losses cluster in one session and history agrees
+tests/autopilot.test.ts > learning from results > promotes after 15 profitable live trades and raises risk
+tests/autopilot.test.ts > learning from results > rejects a lesson history does not support
+tests/autopilot.test.ts > state > round-trips and repairs
+tests/autopilot.test.ts > state > t statistic
+tests/autopilot.test.ts > trading > acts once per new closed bar and sizes from probation risk
+tests/autopilot.test.ts > trading > caps open positions and currency exposure
+tests/autopilot.test.ts > trading > does nothing while disabled
+tests/autopilot.test.ts > trading > records why a trade was taken, and can rebuild that for older trades
+tests/autopilot.test.ts > trading > respects active lessons (veto)
+tests/backtest.test.ts > backtest engine > applies stop slippage, bounded by the bar, and fills gaps at the open
+tests/backtest.test.ts > backtest engine > assumes the stop is hit first when a bar touches stop and target
+tests/backtest.test.ts > backtest engine > enters on the NEXT bar open (no look-ahead) and pays the spread
+tests/backtest.test.ts > backtest engine > equity curve starts at the start balance and ends at the final balance
+tests/backtest.test.ts > backtest engine > exits on the opposite signal at the next open and reverses
+tests/backtest.test.ts > backtest engine > fills a gap through the stop at the open
+tests/backtest.test.ts > backtest engine > respects the trend filter and direction switches
+tests/backtest.test.ts > backtest engine > runs every built-in strategy on simulated data
+tests/backtest.test.ts > backtest engine > shorts fill at the bid and exit at the ask; TP hit
+tests/backtest.test.ts > backtest engine > sizes positions from risk and the ATR stop
+tests/ctrader.test.ts > CTraderMarket > authorizes the demo account, loads history for all 16 pairs and streams prices
+tests/ctrader.test.ts > CTraderMarket > fails clearly when the broker misses a pair
+tests/ctrader.test.ts > CTraderMarket > loads a long research history for the lab without touching the live series
+tests/ctrader.test.ts > CTraderMarket > only uses demo accounts
+tests/ctrader.test.ts > CTraderMarket > reconnects after the connection drops and resubscribes
+tests/ctrader.test.ts > CTraderMarket > refreshes an expired access token and stores the new pair
+tests/ctrader.test.ts > cTrader helpers > maps broker symbol names to NEONFX pairs
+tests/ctrader.test.ts > cTrader helpers > matches responses to requests and surfaces cTrader errors
+tests/ctrader.test.ts > cTrader helpers > rebuilds OHLC from relative trendbars
+tests/ctrader.test.ts > cTrader helpers > refuses live endpoints and plain remote ws
+tests/explain.test.ts > explainEntry > includes the trend filter and other strategy families
+tests/explain.test.ts > explainEntry > reports the RSI readings behind a mean-reversion buy
+tests/explain.test.ts > rebuildEntry > finds the signal bar before the open time, and refuses when history disagrees
+tests/i18n.test.ts > Dutch translation > covers every text in the page
+tests/i18n.test.ts > Dutch translation > is a no-op in English
+tests/i18n.test.ts > Dutch translation > localises month names and detects the browser language
+tests/i18n.test.ts > Dutch translation > translates exact strings, patterns and strategy descriptions
+tests/i18n.test.ts > Dutch translation > translates multi-line bot messages, keeping indentation
+tests/indicators.test.ts > ATR / ranges > Wilder ATR
+tests/indicators.test.ts > ATR / ranges > highest / lowest
+tests/indicators.test.ts > Bollinger > uses population standard deviation
+tests/indicators.test.ts > MACD > is fast EMA − slow EMA with an EMA signal line
+tests/indicators.test.ts > RSI > is 100 for a rising series and 0 for a falling one
+tests/indicators.test.ts > RSI > matches the Wilder worked example
+tests/indicators.test.ts > candles > applyTick updates the current bar and opens new ones
+tests/indicators.test.ts > candles > heikin-ashi
+tests/indicators.test.ts > moving averages > ema seeds with the SMA then smooths
+tests/indicators.test.ts > moving averages > ema skips leading NaNs
+tests/indicators.test.ts > moving averages > sma
+tests/indicators.test.ts > moving averages > sma propagates NaN windows
+tests/indicators.test.ts > oscillators > ADX shows a strong uptrend
+tests/indicators.test.ts > oscillators > CCI is positive in an uptrend
+tests/indicators.test.ts > oscillators > Williams %R is 0 at the top of the range
+tests/indicators.test.ts > oscillators > momentum
+tests/indicators.test.ts > oscillators > stochastic is 100 at the top of the range
+tests/lab.test.ts > Lab search > checks lessons against history
+tests/lab.test.ts > Lab search > evaluates candidates, keeps a sorted hall of fame and advances generations
+tests/lab.test.ts > Lab search > evaluation splits trades into train / validation / holdout
+tests/lab.test.ts > Lab search > is deterministic for a seed
+tests/lab.test.ts > Lab search > keeps one leaderboard entry per signal rule (no near-copies)
+tests/lab.test.ts > Lab search > never keeps banned genomes and restores a hall of fame
+tests/lab.test.ts > Lab search > recognises near-identical signal rules
+tests/lab.test.ts > genome > crossover mixes parents of the same family
+tests/lab.test.ts > genome > features: volatility bands and sessions
+tests/lab.test.ts > genome > ids are stable and content based
+tests/lab.test.ts > genome > live signals match the backtester entries exactly
+tests/lab.test.ts > genome > mutation changes the genome and keeps it valid
+tests/lab.test.ts > genome > random genomes are normalised and inside the search space
+tests/lab.test.ts > genome > session buckets (UTC)
+tests/lab.test.ts > lab statistics > a stopped-out trade is exactly -1R (risk includes commission)
+tests/lab.test.ts > lab statistics > gates
+tests/lab.test.ts > lab statistics > segment stats
+tests/labscore.test.ts > cautious SQN > barely moves a strategy that already has losses on record
+tests/labscore.test.ts > cautious SQN > does not explode for a handful of trades that never lost
+tests/labscore.test.ts > cautious SQN > is zero without trades and negative when one loss would sink the sample
+tests/labscore.test.ts > cautious SQN > lets more trades count as more evidence, up to 400
+tests/labscore.test.ts > ranking > only ranks strategies with enough validation trades, on the cautious SQN
+tests/labscore.test.ts > ranking > puts holdout-tested strategies first and spreads the board over families
+tests/labscore.test.ts > ranking > starts the best score over when the data changes
+tests/market.test.ts > helpers > bidAsk uses integer pipettes
+tests/market.test.ts > helpers > sanitizeRates
+tests/market.test.ts > market hours > can keep running for weekend practice
+tests/market.test.ts > market hours > freezes prices over the weekend and gaps at the reopen
+tests/market.test.ts > market hours > starts closed when created on a weekend
+tests/market.test.ts > market simulator > advances live and forms new bars
+tests/market.test.ts > market simulator > anchors final prices to the seed rates
+tests/market.test.ts > market simulator > catches up after a long pause without blowing up
+tests/market.test.ts > market simulator > generates enough well-formed history on every timeframe
+tests/market.test.ts > market simulator > has no history bars while the market is closed
+tests/market.test.ts > market simulator > is deterministic for a given seed
+tests/market.test.ts > market simulator > keeps cross rates consistent with the USD legs (no triangular arbitrage)
+tests/market.test.ts > market simulator > produces realistic daily volatility
+tests/market.test.ts > market simulator > quotes have ask − bid exactly equal to the spread, at quote precision
+tests/market.test.ts > market simulator > snapshots rates that reproduce current mids
+tests/market.test.ts > market simulator > timeframes agree with each other
+tests/market.test.ts > snapshots > rejects broken snapshots
+tests/market.test.ts > snapshots > restores the same market and keeps running
+tests/misc.test.ts > CSV import > Dukascopy
+tests/misc.test.ts > CSV import > HistData (semicolon, no header)
+tests/misc.test.ts > CSV import > MetaTrader 4 (no header)
+tests/misc.test.ts > CSV import > MetaTrader 5 (tab separated, header)
+tests/misc.test.ts > CSV import > TradingView (epoch seconds)
+tests/misc.test.ts > CSV import > errors clearly
+tests/misc.test.ts > CSV import > parses date formats
+tests/misc.test.ts > CSV import > skips invalid rows, sorts and de-duplicates
+tests/misc.test.ts > CSV import > symbol from file name
+tests/misc.test.ts > alerts > validates and fires on the bid
+tests/misc.test.ts > analytics > correlation matrix aligns on time
+tests/misc.test.ts > analytics > currency strength
+tests/misc.test.ts > analytics > pearson
+tests/misc.test.ts > command line > chart, alert, risk, reset
+tests/misc.test.ts > command line > market orders
+tests/misc.test.ts > command line > pending orders
+tests/misc.test.ts > command line > position management
+tests/misc.test.ts > conversion, pip value, margin > converts directly, inversely and through USD
+tests/misc.test.ts > conversion, pip value, margin > margin
+tests/misc.test.ts > conversion, pip value, margin > pip value per lot
+tests/misc.test.ts > format > money
+tests/misc.test.ts > instruments > lots <-> units
+tests/misc.test.ts > instruments > normalises symbols
+tests/misc.test.ts > instruments > pip sizes and digits
+tests/misc.test.ts > position sizing > previews a trade
+tests/misc.test.ts > position sizing > risk-based lots round down and include commission
+tests/misc.test.ts > stats > by symbol
+tests/misc.test.ts > stats > core figures
+tests/misc.test.ts > stats > edge cases
+tests/misc.test.ts > technical summary > is neutral without enough data
+tests/misc.test.ts > technical summary > reads trends
+tests/misc.test.ts > technical summary > thresholds
+tests/notify.test.ts > notifications > builds channels from the environment
+tests/notify.test.ts > notifications > delivers in order, filters by level and retries server errors
+tests/notify.test.ts > notifications > does nothing without channels
+tests/notify.test.ts > notifications > sends everything at level "all", truncates long messages and reports refusals once
+tests/oanda.test.ts > OANDA market > loads history for every pair and turns prices into quotes and ticks
+tests/oanda.test.ts > OANDA order mirror > handles a stop that OANDA already executed
+tests/oanda.test.ts > OANDA order mirror > mirrors an open with scaled units and stops, then closes it
+tests/oanda.test.ts > OANDA order mirror > reports a rejected order as important
+tests/oanda.test.ts > OANDA setup > maps instrument names
+tests/oanda.test.ts > OANDA setup > only allows the practice API (or a local test server)
+tests/oanda.test.ts > OANDA setup > reports a bad token clearly
+tests/remote.test.ts > RemoteEngine > reports refusals and never runs stops or resets locally
+tests/remote.test.ts > RemoteEngine > runs manual actions on the mirror and sends them to the bot
+tests/remote.test.ts > RemoteEngine > takes over the bot state and announces what the bot did, once
+tests/remote.test.ts > RemoteMarket > builds all timeframes from the bot history and extends candles with new prices
+tests/strategies.test.ts > new strategy families > Bollinger reversion buys when price closes back inside after a drop below the band
+tests/strategies.test.ts > new strategy families > are known to the backtester and the lab search
+tests/strategies.test.ts > new strategy families > every family only looks at bars up to the signal bar
+tests/strategies.test.ts > new strategy families > momentum joins a move that grows beyond the threshold, once
+tests/strategies.test.ts > new strategy families > session breakout stays out when the range has too few bars (weekend or gap)
+tests/strategies.test.ts > new strategy families > session breakout trades the first close outside the range before the open hour
+tests/time.test.ts > FX market hours > closes Friday 17:00 New York in summer (21:00 UTC)
+tests/time.test.ts > FX market hours > closes Friday 17:00 New York in winter (22:00 UTC)
+tests/time.test.ts > FX market hours > detects the rollover window
+tests/time.test.ts > FX market hours > finds the next open/close
+tests/time.test.ts > FX market hours > is open midweek
+tests/time.test.ts > FX market hours > normalises the intraday volatility profile
+tests/time.test.ts > FX market hours > rolls the trading day at 17:00 New York
+tests/time.test.ts > New York time > matches the IANA tz database hourly across 2024–2028
+tests/time.test.ts > New York time > switches at the documented 2026 instants
+tests/time.test.ts > bar alignment > aggregates OHLCV correctly
+tests/time.test.ts > bar alignment > aligns H4/D1 bars to the New York close
+tests/time.test.ts > sessions > everything is closed on Saturday
+tests/time.test.ts > sessions > knows who is open on Wednesday 25 Nov 2026 09:00 UTC
+tests/time.test.ts > sessions > overlap London/New York at 14:00 UTC
+tests/tradeExplain.test.ts > trade explanation texts > covers every strategy family the lab can find, in Dutch and English, for buys and sells
+tests/tradeExplain.test.ts > trade explanation texts > names a manual trade and an unknown strategy sensibly

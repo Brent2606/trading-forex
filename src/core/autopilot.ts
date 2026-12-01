@@ -4,7 +4,7 @@ import { atr } from './indicators';
 import { explainEntry, rebuildEntry, type TradeNote } from './explain';
 import { ALL_SESSIONS, computeFeatures, contextAt, describeGenome, similarSignal, SESSION_NAMES, signalAt, VOL_NAMES, type Genome, type TradeContext } from './genome';
 import { findInstrument, getInstrument, INSTRUMENTS, lotsToUnits } from './instruments';
-import type { Evaluation } from './lab';
+import { dataOf, type Evaluation } from './lab';
 import { pipValuePerLot, type MidLookup, type Quote } from './rates';
 import { lotsForRisk } from './risk';
 
@@ -56,7 +56,13 @@ export interface Deployment {
   id: string;
   genome: Genome;
   desc: string;
+  /** What history promised when the strategy was deployed. */
   expected: { valMeanR: number; holdMeanR: number; score: number; robust: boolean };
+  /**
+   * The data `expected` was scored on (see dataOf). Missing on a strategy deployed before this
+   * was recorded: its old score then compares with nothing.
+   */
+  scoredOn?: string;
   since: number;
   status: 'probation' | 'active' | 'benched';
   note: string;
@@ -147,6 +153,41 @@ const SLICE = 900;
 /** The lab must have tested this many strategies before anything is deployed. */
 export const MIN_TESTED_BEFORE_DEPLOY = 150;
 const SWAP_EVERY = 10 * 60_000;
+
+/**
+ * How much better a candidate must score than the strategy it would replace, both on the same
+ * data: at least `least`, plus `share` of the size of that strategy's score.
+ */
+export const SWAP_MARGIN = { least: 0.1, share: 0.25 } as const;
+
+/**
+ * The lowest score with which a candidate may take the place of a strategy that scores `score`
+ * on the same data. It lies above that score by the margin, whatever the sign of the score:
+ *
+ *   positive   2.00 →  2.60   2.00 + 0.25 × 2.00 + 0.10, the same as before
+ *   zero       0.00 →  0.10   the same as before
+ *   negative  −1.00 → −0.65   −1.00 + 0.25 × 1.00 + 0.10
+ *
+ * Before, the share was taken of the score itself (score × 1.25 + 0.1). Below zero that lowered
+ * the bar instead of raising it: −1.00 gave −1.15, so a candidate at −1.10 got in.
+ */
+export function scoreToBeat(score: number): number {
+  return score + SWAP_MARGIN.share * Math.abs(score) + SWAP_MARGIN.least;
+}
+
+/**
+ * True when a candidate's score is clearly better than a strategy's score on the same data: at
+ * or above scoreToBeat(score). Never with a lower or an equal score.
+ *
+ * Scores that are not ordinary numbers: a strategy that gets no score at all (−Infinity) makes
+ * room for any candidate that has one; a candidate without a score replaces nothing; and what
+ * is not a number compares with nothing.
+ */
+export function clearlyBetter(candidate: number, score: number): boolean {
+  if (!Number.isFinite(candidate)) return false;
+  if (score === -Infinity) return true;
+  return Number.isFinite(score) && candidate >= scoreToBeat(score);
+}
 
 export function emptyLive(): LiveStats {
   return { n: 0, sumR: 0, sumR2: 0, wins: 0, net: 0, consecLoss: 0, cumR: 0, peakR: 0, maxDdR: 0 };
@@ -252,6 +293,14 @@ export class Autopilot {
   state: AutopilotState;
   private readonly deps: AutopilotDeps;
   private sinceLearn = 0;
+  /** The data for which a held-back swap was last reported, so the log says it once. */
+  private heldOn = '';
+  /**
+   * Strategies deployed in this run. Only for these can the score they were deployed with still
+   * be the score of now: it came from the lab that is running, with its settings. A strategy
+   * loaded from a saved state was scored by an earlier run, whose costs may have been others.
+   */
+  private readonly deployedThisRun = new Set<string>();
   private learning: Promise<void> | null = null;
   private rerun = false;
 
@@ -289,11 +338,41 @@ export class Autopilot {
   /**
    * Fills free deployment slots from the lab's hall of fame (best first), and swaps an
    * untested probation strategy for a clearly stronger candidate at most every 10 minutes.
+   *
+   * `scored`: the scores the lab has on the data in use for the strategies that trade now
+   * (Lab.watched). They let a candidate be compared with such a strategy on the same prices.
    */
-  sync(hof: readonly Evaluation[], tested = Infinity): void {
+  sync(hof: readonly Evaluation[], tested = Infinity, scored: readonly Evaluation[] = []): void {
     if (tested < MIN_TESTED_BEFORE_DEPLOY) return;
     const st = this.state;
-    // Retire benched deployments once their positions are closed.
+    this.retireBenched();
+    const live = this.liveDeployments();
+    let free = this.config.maxDeployments - live.length;
+    const eligible = this.eligible(hof);
+    if (free <= 0) {
+      this.maybeSwap(eligible, scored);
+      return;
+    }
+    const deployed = new Set(st.deployments.map((d) => d.id));
+    // Prefer variety: first one genome per strategy family, then fill remaining slots.
+    const families = new Set(live.map((d) => d.genome.strategy));
+    const chosen = live.map((d) => d.genome);
+    for (const sameFamily of [false, true]) {
+      for (const e of eligible) {
+        if (free <= 0) return;
+        if (deployed.has(e.id) || !this.fits(e.genome, chosen) || (!sameFamily && families.has(e.genome.strategy))) continue;
+        chosen.push(e.genome);
+        this.deploy(e);
+        deployed.add(e.id);
+        families.add(e.genome.strategy);
+        free--;
+      }
+    }
+  }
+
+  /** Moves benched deployments to the retired list once their positions are closed. */
+  private retireBenched(): void {
+    const st = this.state;
     for (const d of [...st.deployments]) {
       if (d.status !== 'benched') continue;
       if (Object.values(st.owned).some((o) => o.dep === d.id)) continue;
@@ -301,62 +380,99 @@ export class Autopilot {
       st.retired.unshift(d);
       st.retired.length = Math.min(st.retired.length, 12);
     }
-    const live = this.liveDeployments();
-    let free = this.config.maxDeployments - live.length;
-    const eligible = this.eligible(hof);
-    if (free <= 0) {
-      this.maybeSwap(eligible);
-      return;
-    }
-    const deployed = new Set(st.deployments.map((d) => d.id));
-    // Prefer variety: first one genome per strategy family, then fill remaining slots.
-    const families = new Set(live.map((d) => d.genome.strategy));
-    const deploy = (e: Evaluation) => {
-      const d: Deployment = {
-        id: e.id,
-        genome: e.genome,
-        desc: describeGenome(e.genome),
-        expected: { valMeanR: e.val.meanR, holdMeanR: e.hold.meanR, score: e.score, robust: e.robust },
-        since: this.deps.now(),
-        status: 'probation',
-        stage: emptyLive(),
-        note: e.robust ? 'Passed every historical test; now proving itself live' : 'Validated in history, not on the holdout; small risk',
-        live: emptyLive(),
-      };
-      st.deployments.push(d);
-      deployed.add(d.id);
-      families.add(d.genome.strategy);
-      free--;
-      this.deps.log(`AUTOPILOT deployed ${d.desc} on probation (${this.config.probationRiskPct}% risk)`, 'info');
-    };
-    const chosen = live.map((d) => d.genome);
-    // Strategies of one family tend to trade the same moves: keep room for the other families.
-    const perFamily = Math.max(2, Math.ceil(this.config.maxDeployments / 3));
-    for (const sameFamily of [false, true]) {
-      for (const e of eligible) {
-        if (free <= 0) return;
-        if (deployed.has(e.id) || chosen.some((g) => similarSignal(g, e.genome)) || (!sameFamily && families.has(e.genome.strategy))) continue;
-        if (chosen.filter((g) => g.strategy === e.genome.strategy).length >= perFamily) continue;
-        chosen.push(e.genome);
-        deploy(e);
-      }
-    }
   }
 
-  private maybeSwap(eligible: Evaluation[]): void {
+  /**
+   * Whether a rule may trade beside the given strategies: it is not the same bet as one of them
+   * and its family is not full. Strategies of one family tend to trade the same moves, so a
+   * family gets at most a third of the places (minimum two) and the others keep room.
+   */
+  private fits(g: Genome, beside: readonly Genome[]): boolean {
+    if (beside.some((x) => similarSignal(x, g))) return false;
+    const perFamily = Math.max(2, Math.ceil(this.config.maxDeployments / 3));
+    return beside.filter((x) => x.strategy === g.strategy).length < perFamily;
+  }
+
+  /** Puts a rule to work on probation. The caller has made sure that it fits and that there is a place. */
+  private deploy(e: Evaluation): Deployment {
+    const d: Deployment = {
+      id: e.id,
+      genome: e.genome,
+      desc: describeGenome(e.genome),
+      expected: { valMeanR: e.val.meanR, holdMeanR: e.hold.meanR, score: e.score, robust: e.robust },
+      scoredOn: dataOf(e),
+      since: this.deps.now(),
+      status: 'probation',
+      stage: emptyLive(),
+      note: e.robust ? 'Passed every historical test; now proving itself live' : 'Validated in history, not on the holdout; small risk',
+      live: emptyLive(),
+    };
+    this.state.deployments.push(d);
+    this.deployedThisRun.add(d.id);
+    this.deps.log(`AUTOPILOT deployed ${d.desc} on probation (${this.config.probationRiskPct}% risk)`, 'info');
+    return d;
+  }
+
+  /**
+   * The score a deployed strategy has on the given data, or null when there is none.
+   *
+   * A score compares only with a score made on the same data. So this is the score the lab made
+   * for the strategy on that data (`scored`). Failing that, it is the score the strategy was
+   * deployed with, but only when that was in this run and on the same data: then nothing it was
+   * made of has changed. A score from other data, or from an earlier run, is never used.
+   */
+  private scoreOn(d: Deployment, data: string, scored: readonly Evaluation[]): number | null {
+    const now = scored.find((e) => e.id === d.id && dataOf(e) === data);
+    if (now) return now.score;
+    return this.deployedThisRun.has(d.id) && d.scoredOn === data ? d.expected.score : null;
+  }
+
+  /**
+   * Swaps a strategy on probation that has hardly traded and has no open position for a clearly
+   * stronger candidate (see clearlyBetter). Both are judged on the candidate's data. A strategy
+   * without a score on that data is left alone: no fair comparison, no swap.
+   *
+   * A swap is one move: the strategy leaves only when the candidate takes its place. A candidate
+   * that could not be deployed in that place (it is the same bet as another strategy that
+   * trades, or its family is full) replaces nothing, and the next candidate is looked at. So a
+   * swap never leaves a place open for a rule that was not compared with the strategy that left.
+   */
+  private maybeSwap(eligible: Evaluation[], scored: readonly Evaluation[]): void {
     const now = this.deps.now();
+    if (now - this.state.lastSwap < SWAP_EVERY) return;
     const live = this.liveDeployments();
-    const best = eligible.find((e) => !live.some((d) => similarSignal(d.genome, e.genome) && d.live.n >= 5));
-    if (!best || now - this.state.lastSwap < SWAP_EVERY) return;
-    const replaceable = this.liveDeployments()
-      .filter((d) => d.status === 'probation' && d.live.n < 5 && this.openOf(d.id).length === 0)
-      .sort((a, b) => a.expected.score - b.expected.score)[0];
-    if (!replaceable || best.score < replaceable.expected.score * 1.25 + 0.1) return;
-    replaceable.status = 'benched';
-    replaceable.note = `Replaced by a stronger candidate (score ${best.score.toFixed(2)} vs ${replaceable.expected.score.toFixed(2)})`;
-    this.state.lastSwap = now;
-    this.deps.log(`AUTOPILOT upgrade: ${replaceable.desc} makes room for a stronger candidate`, 'info');
-    this.sync([best]);
+    // More strategies than places (the limit was lowered): a strategy that left would not be replaced.
+    if (live.length > this.config.maxDeployments) return;
+    const untested = live.filter((d) => d.status === 'probation' && d.live.n < 5 && this.openOf(d.id).length === 0);
+    for (const candidate of eligible) {
+      if (live.some((d) => similarSignal(d.genome, candidate.genome) && d.live.n >= 5)) continue;
+      const data = dataOf(candidate);
+      const comparable = untested
+        .map((d) => ({ d, score: this.scoreOn(d, data, scored) }))
+        .filter((x): x is { d: Deployment; score: number } => x.score !== null)
+        .sort((a, b) => (a.score < b.score ? -1 : a.score > b.score ? 1 : 0));
+      if (!comparable.length) {
+        if (untested.length && this.heldOn !== data) {
+          this.heldOn = data;
+          this.deps.log(`AUTOPILOT holds back a swap: ${untested.length} strategies on probation have no score on the prices in use yet`, 'info');
+        }
+        return;
+      }
+      const { d: replaceable, score } = comparable[0];
+      // Could the candidate trade beside the strategies that stay? If not, it replaces nothing.
+      const staying = live.filter((d) => d !== replaceable).map((d) => d.genome);
+      if (!this.fits(candidate.genome, staying)) continue;
+      if (!clearlyBetter(candidate.score, score)) return;
+      replaceable.status = 'benched';
+      replaceable.note = Number.isFinite(score)
+        ? `Replaced by a stronger candidate (score ${candidate.score.toFixed(2)} vs ${score.toFixed(2)})`
+        : `Replaced by a stronger candidate (score ${candidate.score.toFixed(2)}; this one no longer gets a score on the same prices)`;
+      this.state.lastSwap = now;
+      this.deps.log(`AUTOPILOT upgrade: ${replaceable.desc} makes room for a stronger candidate`, 'info');
+      this.retireBenched();
+      this.deploy(candidate);
+      return;
+    }
   }
 
   private openOf(depId: string): Position[] {

@@ -3,7 +3,7 @@ import { bucketStart, TF_MS, type Timeframe } from '../core/candles';
 import { csvDataset, marketDatasets } from '../core/datasets';
 import { duration, escapeHtml, integer, moneySigned } from '../core/format';
 import { SESSION_NAMES } from '../core/genome';
-import type { Evaluation, SegmentStats } from '../core/lab';
+import { usableBoard, type Evaluation, type SegmentStats } from '../core/lab';
 import { getLang } from '../core/i18n';
 import { save } from '../core/storage';
 import { $, setText } from './dom';
@@ -72,7 +72,7 @@ export function initAutopilotPanel(app: App, ap: Autopilot, lab: LabClient): Aut
   function setEnabled(on: boolean): void {
     cfg().enabled = on;
     if (on) {
-      ap.sync(currentHof(), lab.stats?.tested ?? 0);
+      syncWithLab();
       app.log(
         ap.liveDeployments().length
           ? `AUTOPILOT ON: trading ${ap.liveDeployments().length} strateg${ap.liveDeployments().length === 1 ? 'y' : 'ies'} on ${cfg().tf}`
@@ -147,8 +147,16 @@ export function initAutopilotPanel(app: App, ap: Autopilot, lab: LabClient): Aut
   });
 
   function currentHof(): Evaluation[] {
-    const v = lab.stats?.dataVersion;
-    return lab.hof.filter((e) => e.dataVersion === v);
+    return usableBoard(lab.hof, lab.stats);
+  }
+
+  /**
+   * Lets the autopilot fill and swap its slots. The lab keeps a score on the data in use for the
+   * strategies that trade, so a candidate is only compared with one of them on the same prices.
+   */
+  function syncWithLab(): void {
+    lab.watch(ap.liveDeployments().map((d) => d.genome));
+    ap.sync(currentHof(), lab.stats?.tested ?? 0, usableBoard(lab.watched, lab.stats));
   }
 
   // ------------------------------------------------------------ rendering
@@ -290,7 +298,7 @@ export function initAutopilotPanel(app: App, ap: Autopilot, lab: LabClient): Aut
   $('auto-chip').addEventListener('click', () => app.setTab('autopilot'));
 
   lab.onProgress = () => {
-    if (cfg().enabled) ap.sync(currentHof(), lab.stats?.tested ?? 0);
+    if (cfg().enabled) syncWithLab();
     if (ap.state.blacklist.length > bannedSent) {
       lab.ban(ap.state.blacklist.slice(bannedSent));
       bannedSent = ap.state.blacklist.length;
