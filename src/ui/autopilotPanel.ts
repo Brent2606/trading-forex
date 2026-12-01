@@ -1,3 +1,4 @@
+import { EXTRA_CHECK } from '../core/evidence';
 import { liveMean, MIN_TESTED_BEFORE_DEPLOY, type Autopilot, type AutopilotConfig, type Deployment } from '../core/autopilot';
 import { bucketStart, TF_MS, type Timeframe } from '../core/candles';
 import { csvDataset, marketDatasets } from '../core/datasets';
@@ -146,7 +147,13 @@ export function initAutopilotPanel(app: App, ap: Autopilot, lab: LabClient): Aut
     render();
   });
 
+  /** The lab scores with the account's commission: it hears of a change before any score is used. */
+  function syncSettings(): void {
+    lab.setCommission(app.engine.state.settings.commissionPerLot);
+  }
+
   function currentHof(): Evaluation[] {
+    syncSettings();
     return usableBoard(lab.hof, lab.stats);
   }
 
@@ -157,6 +164,7 @@ export function initAutopilotPanel(app: App, ap: Autopilot, lab: LabClient): Aut
   function syncWithLab(): void {
     lab.watch(ap.liveDeployments().map((d) => d.genome));
     ap.sync(currentHof(), lab.stats?.tested ?? 0, usableBoard(lab.watched, lab.stats));
+    void ap.recheckLessons(lab.scoresOn());
   }
 
   // ------------------------------------------------------------ rendering
@@ -228,7 +236,7 @@ export function initAutopilotPanel(app: App, ap: Autopilot, lab: LabClient): Aut
       })
       .join('');
     $('ap-hof').innerHTML =
-      `<thead><tr><th>#</th><th>Strategy</th><th class="r" title="First 60% of history: what evolution optimises">Train</th><th class="r" title="Next 20%: ranks the leaderboard">Valid</th><th class="r" title="Last 20%: never used for ranking">Holdout</th><th class="r" title="Pairs profitable out-of-sample (robust needs 60%)">Pairs +</th><th class="r">Score</th><th></th></tr></thead>` +
+      `<thead><tr><th>#</th><th>Strategy</th><th class="r" title="First 60% of history: what evolution optimises">Train</th><th class="r" title="Next 20%: ranks the leaderboard">Valid</th><th class="r" title="${EXTRA_CHECK}">Extra check</th><th class="r" title="Pairs profitable out-of-sample (robust needs 60%)">Pairs +</th><th class="r">Score</th><th></th></tr></thead>` +
       `<tbody>${rows || '<tr><td colspan="8" class="dim">No strategy has passed the first filters yet. The lab keeps searching.</td></tr>'}</tbody>`;
   }
 
@@ -319,6 +327,7 @@ export function initAutopilotPanel(app: App, ap: Autopilot, lab: LabClient): Aut
   return {
     render,
     tick: () => {
+      syncSettings();
       // New bars arrive over time: give the lab fresh history every 30 minutes.
       if (cfg().labData === 'sim' && Date.now() - lastDataRefresh > 30 * 60_000) refreshData();
       if (app.prefs.tab === 'autopilot') renderDeployments();

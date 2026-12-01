@@ -125,9 +125,8 @@ describe('a candidate is clearly better or it is not', () => {
   });
 
   it('handles scores that are not ordinary numbers', () => {
-    // A strategy that no longer gets a score makes room for a candidate that has one.
-    expect(clearlyBetter(0.3, -Infinity)).toBe(true);
-    expect(clearlyBetter(-5, -Infinity)).toBe(true);
+    // No score is not a bad score: there is nothing to compare, whatever the candidate scores.
+    for (const candidate of [-5, 0.3, 1e9]) expect(clearlyBetter(candidate, -Infinity)).toBe(false);
     // A candidate without a score replaces nothing, not even a strategy without one.
     expect(clearlyBetter(-Infinity, -Infinity)).toBe(false);
     expect(clearlyBetter(-Infinity, -100)).toBe(false);
@@ -181,9 +180,9 @@ describe('the autopilot swapping a strategy on probation', () => {
     expect(Math.abs(scoreToBeat(-0.3) - -0.125)).toBeLessThan(1e-12);
   });
 
-  it('with no score at all: only a candidate that has a score gets in', () => {
-    expect(swaps(-Infinity, 0.3)).toBe(true);
-    expect(swaps(-Infinity, -Infinity)).toBe(false); // got in before
+  it('with no score at all: there is nothing to compare, so no candidate gets in', () => {
+    for (const candidate of [0.3, 5, 1000]) expect(swaps(-Infinity, candidate)).toBe(false); // got in before
+    expect(swaps(-Infinity, -Infinity)).toBe(false);
     expect(swaps(-1, -Infinity)).toBe(false);
   });
 

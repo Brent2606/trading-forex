@@ -6,7 +6,7 @@ import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, TradingEngine } from '../s
 import { Autopilot, freshAutopilotState, type Lesson } from '../src/core/autopilot';
 import { applyTick, type Candle } from '../src/core/candles';
 import type { CsvImport } from '../src/core/csv';
-import { DATA_LAYOUT, dataIdentity } from '../src/core/dataId';
+import { DATA_LAYOUT, dataIdentity, scoreIdentity } from '../src/core/dataId';
 import { csvDataset, marketDatasets, ratesFromData } from '../src/core/datasets';
 import { ALL_SESSIONS, genomeId, normalize, type Genome } from '../src/core/genome';
 import { getInstrument, INSTRUMENTS } from '../src/core/instruments';
@@ -364,7 +364,7 @@ describe('choosing the data for the lab', () => {
       live[s].shift(); // the feed drops its oldest bar
     }
     // What the lab holds is still exactly what it identified.
-    expect(dataIdentity('live', lab.data()).id).toBe(dataId);
+    expect(scoreIdentity(dataIdentity('live', lab.data()), lab.scoreSettings()).id).toBe(dataId);
     // And the bar that closed meanwhile arrives with the next look.
     expect(lab.setData(take(), 'real', 'live', 'live')).toBe(true);
     expect(lab.stats.lastBar).toBe(live.EURUSD[live.EURUSD.length - 2].t);

@@ -140,6 +140,8 @@ export interface MarketView {
   now(): number;
   /** False while the FX market is closed (weekend). Omit for an always-open market. */
   isOpen?(): boolean;
+  /** Why trading is not possible while isOpen() is false, when that is not the weekend. */
+  closedReason?(): string | null;
 }
 
 export const MARKET_CLOSED = 'The FX market is closed for the weekend. It reopens Sunday 17:00 New York time';
@@ -154,6 +156,21 @@ export interface AccountMetrics {
   marginLevel: number;
   dayPnl: number;
   dayPnlPct: number;
+  /**
+   * Pairs of open positions without a valid price now (left out when there are none). They are
+   * valued at their last valid price, or at their entry when there never was one, so the
+   * figures above are not up to date.
+   */
+  unpriced?: string[];
+}
+
+/** Money lost when every stop is hit from here: see TradingEngine.openRisk. */
+export interface OpenRisk {
+  usd: number;
+  /** % of the equity. */
+  pct: number;
+  /** Open positions without a stop: their risk is not in the figures. */
+  withoutStop: number;
 }
 
 export const DEFAULT_SETTINGS: AccountSettings = {
@@ -194,15 +211,33 @@ function isNum(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v);
 }
 
-/** Validates persisted state. Returns null when it cannot be trusted. */
+/** A price the engine may act on: real numbers above zero, and the ask not below the bid. */
+export function validQuote(q: Quote | undefined): q is Quote {
+  return !!q && isNum(q.bid) && isNum(q.ask) && q.bid > 0 && q.ask >= q.bid;
+}
+
+/**
+ * Validates persisted state. Returns null when it cannot be trusted.
+ *
+ * A number that went wrong is saved as null. In a price, a stop, a cost or a limit that would
+ * count as 0, or switch a stop or a limit off, without anyone noticing. So such a state is not
+ * trusted as a whole, and the caller decides what to do (see bot/stateFile.ts).
+ */
 export function parseState(raw: unknown): AccountState | null {
   if (!raw || typeof raw !== 'object') return null;
   const s = raw as AccountState;
   if (s.version !== 1 || !isNum(s.balance) || !isNum(s.nextId)) return null;
   if (!Array.isArray(s.positions) || !Array.isArray(s.orders) || !Array.isArray(s.history)) return null;
   if (!s.settings || !isNum(s.settings.leverage) || !isNum(s.settings.startBalance)) return null;
+  /** Absent is fine (older states): the default is used. Present but not a number is not. */
+  const sound = (o: object, names: readonly string[]) => names.every((n) => (o as Record<string, unknown>)[n] === undefined || isNum((o as Record<string, unknown>)[n]));
+  const price = (v: unknown) => v === null || v === undefined || (isNum(v) && v > 0);
+  if (!(s.settings.leverage > 0) || !sound(s.settings, ['commissionPerLot', 'stopOutLevel', 'marginCallLevel'])) return null;
+  if (s.guard && !sound(s.guard, ['maxRiskPct', 'dailyLossPct', 'maxPositions'])) return null;
   for (const p of s.positions) {
     if (!p || !isNum(p.id) || !isNum(p.units) || !isNum(p.entry) || (p.side !== 'buy' && p.side !== 'sell')) return null;
+    if (!(p.units > 0) || !(p.entry > 0) || !price(p.sl) || !price(p.tp) || !price(p.trailPips)) return null;
+    if (!sound(p, ['openCommission', 'mfe', 'mae', 'openTime']) || !(p.initialRisk === null || p.initialRisk === undefined || isNum(p.initialRisk))) return null;
     try {
       getInstrument(p.symbol);
     } catch {
@@ -211,6 +246,7 @@ export function parseState(raw: unknown): AccountState | null {
   }
   for (const o of s.orders) {
     if (!o || !isNum(o.id) || !isNum(o.units) || !isNum(o.price)) return null;
+    if (!(o.units > 0) || !(o.price > 0) || !price(o.slPips) || !price(o.tpPips) || !price(o.trailPips)) return null;
     try {
       getInstrument(o.symbol);
     } catch {
@@ -221,7 +257,7 @@ export function parseState(raw: unknown): AccountState | null {
     ...s,
     settings: { ...DEFAULT_SETTINGS, ...s.settings },
     guard: { ...DEFAULT_GUARD, ...(s.guard ?? {}) },
-    day: s.day && isNum(s.day.key) ? s.day : { key: -1, startEquity: s.balance, locked: false, lockReason: '', trades: 0 },
+    day: s.day && isNum(s.day.key) && isNum(s.day.startEquity) ? s.day : { key: -1, startEquity: s.balance, locked: false, lockReason: '', trades: 0 },
   };
 }
 
@@ -237,6 +273,11 @@ export class TradingEngine {
   private readonly market: MarketView;
   private readonly listeners: ((e: EngineEvent) => void)[] = [];
   private marginCallActive = false;
+  /** Last valid price and conversion price per pair, only to value positions while there is none. */
+  private readonly lastQuote = new Map<string, Quote>();
+  private readonly lastMid = new Map<string, number>();
+  /** The daily loss limit asked to close everything, and not every position could be closed yet. */
+  private flattening = false;
 
   constructor(state: AccountState, market: MarketView) {
     this.state = state;
@@ -253,15 +294,71 @@ export class TradingEngine {
 
   // ---------------------------------------------------------------- metrics
 
-  /** Current exit price of a position: bid for longs, ask for shorts. */
-  exitPrice(p: { symbol: string; side: Side }): number {
-    const q = this.market.quote(p.symbol);
-    if (!q) throw new Error(`No quote for ${p.symbol}`);
+  /** The price of a pair now, when it is one to act on (see validQuote). */
+  private price(symbol: string): Quote | undefined {
+    const q = this.market.quote(symbol);
+    if (!validQuote(q)) return undefined;
+    this.lastQuote.set(symbol, q);
+    return q;
+  }
+
+  /** Conversion prices: the one of now, or the last valid one. */
+  private readonly rate: MidLookup = (symbol) => {
+    const now = this.market.mid(symbol);
+    if (now === undefined || !(now > 0) || !Number.isFinite(now)) return this.lastMid.get(symbol);
+    this.lastMid.set(symbol, now);
+    return now;
+  };
+
+  /** The result of a calculation that needs conversion prices, or null when one is missing. */
+  private converted(calc: () => number): number | null {
+    try {
+      const v = calc();
+      return Number.isFinite(v) ? v : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Exit price of a position: bid for longs, ask for shorts. Without a valid price now it is
+   * the last valid one, or the entry when there never was one. That is only for showing and
+   * valuing: nothing is closed at such a price.
+   */
+  exitPrice(p: { symbol: string; side: Side; entry: number }): number {
+    const q = this.price(p.symbol) ?? this.lastQuote.get(p.symbol);
+    if (!q) return p.entry;
     return p.side === 'buy' ? q.bid : q.ask;
   }
 
   floating(p: Position): number {
-    return profitUsd(getInstrument(p.symbol), p.side, p.units, p.entry, this.exitPrice(p), this.market.mid);
+    return this.converted(() => profitUsd(getInstrument(p.symbol), p.side, p.units, p.entry, this.exitPrice(p), this.rate)) ?? 0;
+  }
+
+  /** Pairs of open positions that can't be valued now: no valid price, or none to convert with. */
+  unpriced(): string[] {
+    const missing = (p: Position) =>
+      !this.price(p.symbol) || this.converted(() => marginRequired(getInstrument(p.symbol), p.units, 1, this.rate) + pipValuePerLot(getInstrument(p.symbol), this.rate)) === null;
+    return [...new Set(this.state.positions.filter(missing).map((p) => p.symbol))];
+  }
+
+  /** Money lost, with costs, when every open position is stopped out from its price of now. */
+  openRisk(): OpenRisk {
+    let usd = 0;
+    let withoutStop = 0;
+    for (const p of this.state.positions) {
+      if (p.sl === null) {
+        withoutStop++;
+        continue;
+      }
+      const inst = getInstrument(p.symbol);
+      const dir = p.side === 'buy' ? 1 : -1;
+      const move = Math.max(0, (this.exitPrice(p) - p.sl) * dir);
+      const loss = this.converted(() => -profitUsd(inst, p.side, p.units, 0, -move * dir, this.rate));
+      usd += (loss ?? 0) + (this.state.settings.commissionPerLot * p.units) / LOT_UNITS;
+    }
+    const { equity } = this.metrics();
+    return { usd, pct: equity > 0 ? (usd / equity) * 100 : 0, withoutStop };
   }
 
   floatingPips(p: Position): number {
@@ -276,8 +373,9 @@ export class TradingEngine {
     let margin = 0;
     for (const p of positions) {
       floating += this.floating(p);
-      margin += marginRequired(getInstrument(p.symbol), p.units, settings.leverage, this.market.mid);
+      margin += this.converted(() => marginRequired(getInstrument(p.symbol), p.units, settings.leverage, this.rate)) ?? 0;
     }
+    const unpriced = this.unpriced();
     const equity = balance + floating;
     const dayPnl = day.key === -1 ? 0 : equity - day.startEquity;
     return {
@@ -289,6 +387,7 @@ export class TradingEngine {
       marginLevel: margin > 0 ? (equity / margin) * 100 : Infinity,
       dayPnl,
       dayPnlPct: day.startEquity > 0 ? (dayPnl / day.startEquity) * 100 : 0,
+      ...(unpriced.length ? { unpriced } : {}),
     };
   }
 
@@ -296,6 +395,11 @@ export class TradingEngine {
 
   /** Checks applied to every new order and to pending orders when they trigger. */
   private preTradeChecks(inst: Instrument, req: OrderRequest): string | null {
+    // Without these prices neither the account nor the risk of the order can be worked out.
+    const unpriced = this.unpriced();
+    if (unpriced.length) return `No valid price for ${unpriced.join(', ')}: the account can't be valued, so no new orders`;
+    const pipValue = this.converted(() => pipValuePerLot(inst, this.rate));
+    if (pipValue === null || this.converted(() => marginRequired(inst, req.units, 1, this.rate)) === null) return `No price to convert ${inst.symbol} with`;
     const g = this.state.guard;
     if (!g.enabled) return null;
     if (this.state.day.locked) return `Risk guard: trading locked for today (${this.state.day.lockReason})`;
@@ -303,9 +407,9 @@ export class TradingEngine {
     if (g.requireStopLoss && !stop) return 'Risk guard: a stop loss (or trailing stop) is required';
     if (stop && g.maxRiskPct > 0) {
       const eq = this.metrics().equity;
-      const risk = riskUsdFor(req.units, stop, pipValuePerLot(inst, this.market.mid), this.state.settings.commissionPerLot);
+      const risk = riskUsdFor(req.units, stop, pipValue, this.state.settings.commissionPerLot);
       const pct = (risk / eq) * 100;
-      if (pct > g.maxRiskPct + 1e-9) {
+      if (!(eq > 0) || !(pct <= g.maxRiskPct + 1e-9)) {
         return `Risk guard: this trade risks ${pct.toFixed(2)}% of equity (limit ${g.maxRiskPct}%). Reduce size or tighten the stop`;
       }
     }
@@ -337,7 +441,7 @@ export class TradingEngine {
     } catch {
       return { ok: false, error: `Unknown pair ${req.symbol}` };
     }
-    const q = this.market.quote(req.symbol);
+    const q = this.price(req.symbol);
     if (!q) return { ok: false, error: `No price for ${req.symbol}` };
     if (!Number.isInteger(req.units) || req.units < MIN_UNITS || req.units % MIN_UNITS !== 0) {
       return { ok: false, error: 'Size must be a multiple of 0.01 lots (minimum 0.01)' };
@@ -357,7 +461,7 @@ export class TradingEngine {
     }
 
     if (req.type === 'market') {
-      if (this.market.isOpen && !this.market.isOpen()) return { ok: false, error: MARKET_CLOSED };
+      if (this.market.isOpen && !this.market.isOpen()) return { ok: false, error: this.closedReason() };
       const err = this.preTradeChecks(inst, req);
       if (err) return { ok: false, error: err };
       return this.openPosition(inst, req, q, null);
@@ -392,11 +496,16 @@ export class TradingEngine {
     return { ok: true, value: order };
   }
 
+  private closedReason(): string {
+    return this.market.closedReason?.() ?? MARKET_CLOSED;
+  }
+
+  /** Call preTradeChecks first: it makes sure that everything here can be converted. */
   private openPosition(inst: Instrument, req: OrderRequest, q: Quote, fromOrder: number | null): Result<Position> {
     const stops = this.stopsFor(inst, req, q);
     if (!stops.ok) return stops;
     const { entry, sl, tp } = stops.value;
-    const need = marginRequired(inst, req.units, this.state.settings.leverage, this.market.mid);
+    const need = marginRequired(inst, req.units, this.state.settings.leverage, this.rate);
     const free = this.metrics().freeMargin;
     if (need > free) {
       return { ok: false, error: `Not enough free margin: need $${need.toFixed(2)}, free $${free.toFixed(2)}` };
@@ -420,7 +529,7 @@ export class TradingEngine {
       trailed: false,
       openCommission: commission,
       initialRisk: stopDist
-        ? riskUsdFor(req.units, stopDist, pipValuePerLot(inst, this.market.mid), this.state.settings.commissionPerLot)
+        ? riskUsdFor(req.units, stopDist, pipValuePerLot(inst, this.rate), this.state.settings.commissionPerLot)
         : null,
       mfe: 0,
       mae: 0,
@@ -446,18 +555,22 @@ export class TradingEngine {
     const idx = this.state.positions.findIndex((p) => p.id === id);
     if (idx < 0) return { ok: false, error: `No open position #${id}` };
     if ((reason === 'manual' || reason === 'reverse') && this.market.isOpen && !this.market.isOpen()) {
-      return { ok: false, error: MARKET_CLOSED };
+      return { ok: false, error: this.closedReason() };
     }
     const p = this.state.positions[idx];
+    const q = this.price(p.symbol);
+    if (!q) return { ok: false, error: `No price for ${p.symbol}` };
     const qty = units ?? p.units;
     if (!Number.isInteger(qty) || qty < MIN_UNITS || qty % MIN_UNITS !== 0 || qty > p.units) {
       return { ok: false, error: 'Close size must be a multiple of 0.01 lots and no larger than the position' };
     }
     const inst = getInstrument(p.symbol);
-    const exit = this.exitPrice(p);
+    const exit = p.side === 'buy' ? q.bid : q.ask;
     const dir = p.side === 'buy' ? 1 : -1;
     const frac = qty / p.units;
-    const gross = cents(profitUsd(inst, p.side, qty, p.entry, exit, this.market.mid));
+    const result = this.converted(() => profitUsd(inst, p.side, qty, p.entry, exit, this.rate));
+    if (result === null) return { ok: false, error: `No price to convert ${p.symbol} with` };
+    const gross = cents(result);
     const openComm = qty === p.units ? p.openCommission : cents(p.openCommission * frac);
     const closeComm = cents(this.state.settings.commissionPerLot * (qty / LOT_UNITS));
     this.state.balance = cents(this.state.balance + gross - closeComm);
@@ -508,8 +621,11 @@ export class TradingEngine {
     const p = this.state.positions.find((x) => x.id === id);
     if (!p) return { ok: false, error: `No open position #${id}` };
     const inst = getInstrument(p.symbol);
-    const q = this.market.quote(p.symbol);
+    const q = this.price(p.symbol);
     if (!q) return { ok: false, error: `No price for ${p.symbol}` };
+    for (const v of [changes.sl, changes.tp]) {
+      if (v !== undefined && v !== null && !(isNum(v) && v > 0)) return { ok: false, error: 'A stop loss or take profit must be a valid price' };
+    }
     const sl = changes.sl === undefined ? p.sl : changes.sl === null ? null : roundPrice(changes.sl, inst.digits);
     const tp = changes.tp === undefined ? p.tp : changes.tp === null ? null : roundPrice(changes.tp, inst.digits);
     const trail = changes.trailPips === undefined ? p.trailPips : changes.trailPips;
@@ -537,7 +653,7 @@ export class TradingEngine {
   breakEven(id: number): Result<Position> {
     const p = this.state.positions.find((x) => x.id === id);
     if (!p) return { ok: false, error: `No open position #${id}` };
-    const q = this.market.quote(p.symbol);
+    const q = this.price(p.symbol);
     if (!q) return { ok: false, error: `No price for ${p.symbol}` };
     const inProfit = p.side === 'buy' ? q.bid > p.entry : q.ask < p.entry;
     if (!inProfit) return { ok: false, error: `#${id} must be in profit to move the stop to break-even` };
@@ -549,7 +665,7 @@ export class TradingEngine {
     const p = this.state.positions.find((x) => x.id === id);
     if (!p) return { ok: false, error: `No open position #${id}` };
     const inst = getInstrument(p.symbol);
-    const q = this.market.quote(p.symbol);
+    const q = this.price(p.symbol);
     if (!q) return { ok: false, error: `No price for ${p.symbol}` };
     const side: Side = p.side === 'buy' ? 'sell' : 'buy';
     const req: OrderRequest = {
@@ -582,7 +698,7 @@ export class TradingEngine {
 
     // Pending orders
     for (const o of [...this.state.orders]) {
-      const q = this.market.quote(o.symbol);
+      const q = this.price(o.symbol);
       if (!q) continue;
       const hit =
         o.type === 'limit'
@@ -592,7 +708,8 @@ export class TradingEngine {
           : o.side === 'buy'
             ? q.ask >= o.price
             : q.bid <= o.price;
-      if (!hit) continue;
+      // While the account can't be valued the order waits: its risk can't be checked.
+      if (!hit || this.unpriced().length) continue;
       this.state.orders.splice(this.state.orders.indexOf(o), 1);
       const inst = getInstrument(o.symbol);
       const req: OrderRequest = {
@@ -608,13 +725,15 @@ export class TradingEngine {
         this.emit({ type: 'cancel', order: o, reason: 'Risk guard lock' });
         continue;
       }
-      const r = this.openPosition(inst, req, q, o.id);
+      // The equity or the limits may be others than when the order was placed.
+      const err = this.preTradeChecks(inst, req);
+      const r: Result<Position> = err ? { ok: false, error: err } : this.openPosition(inst, req, q, o.id);
       if (!r.ok) this.emit({ type: 'cancel', order: o, reason: r.error });
     }
 
     // Positions: excursions, trailing stops, SL / TP
     for (const p of [...this.state.positions]) {
-      const q = this.market.quote(p.symbol);
+      const q = this.price(p.symbol);
       if (!q) continue;
       const inst = getInstrument(p.symbol);
       if (p.side === 'buy') {
@@ -646,6 +765,8 @@ export class TradingEngine {
       }
     }
 
+    if (this.flattening) this.flatten();
+
     if (this.state.positions.length === 0) {
       this.marginCallActive = false;
       this.checkDailyLoss();
@@ -655,16 +776,9 @@ export class TradingEngine {
     // Stop-out: close the worst position until the margin level recovers.
     let m = this.metrics();
     while (this.state.positions.length > 0 && m.marginLevel < this.state.settings.stopOutLevel) {
-      let worst = this.state.positions[0];
-      let worstPl = this.floating(worst);
-      for (const p of this.state.positions) {
-        const pl = this.floating(p);
-        if (pl < worstPl) {
-          worst = p;
-          worstPl = pl;
-        }
-      }
-      if (!this.close(worst.id, undefined, 'stopout').ok) break;
+      // A position that can't be closed now (no price) must not keep the others open.
+      const worstFirst = [...this.state.positions].sort((a, b) => this.floating(a) - this.floating(b));
+      if (!worstFirst.some((p) => this.close(p.id, undefined, 'stopout').ok)) break;
       m = this.metrics();
     }
     if (m.marginLevel < this.state.settings.marginCallLevel) {
@@ -681,6 +795,9 @@ export class TradingEngine {
     const key = tradingDayKey(now);
     const d = this.state.day;
     if (d.key === key) return;
+    // The day starts with the equity of now. While that isn't known, the lock and the loss
+    // limit of the day before stay as they are.
+    if (d.key !== -1 && this.unpriced().length) return;
     this.state.day = { key, startEquity: this.metrics().equity, locked: false, lockReason: '', trades: 0 };
   }
 
@@ -693,15 +810,22 @@ export class TradingEngine {
       d.locked = true;
       d.lockReason = `daily loss limit of ${g.dailyLossPct}% reached`;
       for (const o of [...this.state.orders]) this.cancelOrder(o.id, 'Risk guard lock');
-      if (g.autoFlatten) this.closeWhere(() => true, 'guard');
+      if (g.autoFlatten) this.flatten();
       this.emit({ type: 'guard-lock', reason: d.lockReason });
     }
+  }
+
+  /** Closes everything. What can't be closed for lack of a price is tried again on the next ticks. */
+  private flatten(): void {
+    this.closeWhere(() => true, 'guard');
+    this.flattening = this.state.positions.length > 0;
   }
 
   reset(startBalance = this.state.settings.startBalance): void {
     const settings = { ...this.state.settings, startBalance };
     this.state = freshState(settings, this.state.guard);
     this.marginCallActive = false;
+    this.flattening = false;
     this.emit({ type: 'reset' });
   }
 }

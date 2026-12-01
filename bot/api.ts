@@ -28,7 +28,8 @@ export interface ApiDeps {
   control(c: BotControl): void;
   /** The terminal's HTML, or null when it was not built. */
   terminal?(): string | null;
-  market?(): MarketDump;
+  /** Null while the bot has no prices. */
+  market?(): MarketDump | null;
   live?(historyFrom: number): LiveDump;
   notes?(): NotesDump;
   engine?(op: EngineOp): EngineOpResult;
@@ -187,7 +188,10 @@ export function handleRequest(rq: IncomingMessage, rs: ServerResponse, deps: Api
     return;
   }
   if (rq.method === 'GET' && url === '/api/status') return json(rq, rs, 200, deps.status(), true);
-  if (rq.method === 'GET' && url === '/api/market' && deps.market) return json(rq, rs, 200, deps.market(), true);
+  if (rq.method === 'GET' && url === '/api/market' && deps.market) {
+    const m = deps.market();
+    return m ? json(rq, rs, 200, m, true) : json(rq, rs, 503, { error: 'The bot has no prices yet' }, true);
+  }
   if (rq.method === 'GET' && url === '/api/notes' && deps.notes) return json(rq, rs, 200, deps.notes(), true);
   if (rq.method === 'GET' && url === '/api/research') return json(rq, rs, 200, deps.research?.() ?? { updated: 0, entries: [] }, true);
   if (rq.method === 'GET' && url === '/api/live' && deps.live) {

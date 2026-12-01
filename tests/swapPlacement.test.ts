@@ -73,8 +73,8 @@ function setup(config: Partial<AutopilotConfig> = {}) {
 const ids = (...gs: Genome[]) => gs.map(genomeId);
 const trading = (ap: Autopilot) => ap.liveDeployments().map((d) => d.id);
 const swaps = (logs: string[]) => logs.filter((l) => l.includes('makes room')).length;
-/** The margin of PR 4, written out here and not taken from the autopilot. */
-const clears = (candidate: number, score: number) => score === -Infinity || candidate >= score + 0.25 * Math.abs(score) + 0.1;
+/** The margin of PR 4, written out here and not taken from the autopilot. Without a score there is nothing to clear. */
+const clears = (candidate: number, score: number) => Number.isFinite(score) && candidate >= score + 0.25 * Math.abs(score) + 0.1;
 
 describe('finding A: a candidate that cannot take the place replaces nothing', () => {
   it('keeps the strategy when the candidate is the same bet as another strategy that trades (the case as it was found)', () => {
@@ -227,6 +227,7 @@ describe('several places, full families and rules that are the same bet, all at 
     let stayedPut = 0;
     let withPositions = 0;
     let belowZero = 0;
+    let besideScoreless = 0;
 
     for (let trial = 0; trial < 80; trial++) {
       const places = 2 + Math.floor(rng.next() * 6);
@@ -280,9 +281,10 @@ describe('several places, full families and rules that are the same bet, all at 
           // Only a strategy on probation that has hardly traded and holds no position can leave.
           expect(out).toMatchObject({ status: 'probation', holds: false });
           expect(out.n).toBeLessThan(5);
-          // It was the weakest of those.
+          // It was the weakest of those that have a score. One without a score is never the weakest.
           const replaceable = before.filter((b) => b.status === 'probation' && b.n < 5 && !b.holds);
-          expect(now.get(out.id)).toBe(Math.min(...replaceable.map((b) => now.get(b.id)!)));
+          expect(now.get(out.id)).toBe(Math.min(...replaceable.map((b) => now.get(b.id)!).filter(Number.isFinite)));
+          if (replaceable.some((b) => now.get(b.id) === -Infinity)) besideScoreless++;
           if (now.get(out.id)! <= 0) belowZero++;
           if (candidate.id !== first) passedOver++;
         } else {
@@ -304,6 +306,7 @@ describe('several places, full families and rules that are the same bet, all at 
     expect(passedOver).toBeGreaterThan(10);
     expect(stayedPut).toBeGreaterThan(100);
     expect(belowZero).toBeGreaterThan(5);
+    expect(besideScoreless).toBeGreaterThan(5);
     expect(withPositions).toBeGreaterThan(20);
   });
 });

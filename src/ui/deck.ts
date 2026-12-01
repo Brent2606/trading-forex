@@ -8,10 +8,12 @@
  * Written directly in both languages (the page translator skips these parts).
  */
 import type { BotStatus } from '../core/botTypes';
+import { EXTRA_CHECK, evidenceText } from '../core/evidence';
+import { currentStatus, shownChecks, worst, type HealthItem, type HealthState } from '../core/health';
 import { duration, escapeHtml, integer, money, moneySigned } from '../core/format';
 import { displaySymbol } from '../core/instruments';
-import { getLang } from '../core/i18n';
-import { isSessionOpen, nextSessionChange, SESSIONS, zonedParts } from '../core/time';
+import { getLang, tr } from '../core/i18n';
+import { isFxOpen, isSessionOpen, nextSessionChange, SESSIONS, zonedParts } from '../core/time';
 import { $ } from './dom';
 import { initWorld, type World, type WorldPick, type WorldView } from './world';
 
@@ -143,6 +145,8 @@ export function initDeck(src: DeckSources): Deck {
   let view: WorldView = src.view;
   let fx = src.fx;
   let status: BotStatus | null = null;
+  /** When the status came in. */
+  let receivedAt = 0;
   let research: ResearchDump | null = null;
   let researchTried = false;
 
@@ -346,6 +350,16 @@ export function initDeck(src: DeckSources): Deck {
       .join('');
   }
 
+  // ------------------------------------------------------------------ checks
+  const LED: Record<HealthState, string> = { ok: 'on', warn: 'idle', fail: 'bad', unknown: '' };
+  /** A light that is only green when all of these checks passed. Without checks (an older bot) nothing is known. */
+  function led(s: BotStatus, ids?: HealthItem['id'][]): string {
+    const items = shownChecks(s.health?.items, receivedAt, Date.now()).filter((i) => !ids || i.id === 'status' || ids.includes(i.id));
+    const bad = items.filter((i) => i.state !== 'ok').map((i) => `${tr(i.label)}: ${tr(i.text)}`);
+    const title = bad.join('\n') || (items.length ? L('All checks passed', 'Alle controles geslaagd') : L('Not known', 'Niet bekend'));
+    return `<i class="led ${LED[worst(items)]}" title="${escapeHtml(title)}"></i>`;
+  }
+
   // ------------------------------------------------------------------ overview
   function renderOverview(s: BotStatus | null): void {
     if (!s) {
@@ -359,16 +373,28 @@ export function initDeck(src: DeckSources): Deck {
     const now = Date.now();
     const real = sum?.realPrices ?? false;
     const say: string[] = [];
-    say.push(
+    const stale = !currentStatus(receivedAt, now);
+    if (stale) say.push(L('The bot only trades with practice money. The figures here are the last ones it sent.', 'De bot handelt alleen met oefengeld. De cijfers hier zijn de laatste die hij stuurde.'));
+    else if (s.closedReason) say.push(L('The bot only trades with practice money.', 'De bot handelt alleen met oefengeld.'), `${tr(s.closedReason)}.`);
+    else say.push(
       real
         ? L('The bot trades by itself, with practice money, on real prices.', 'De bot handelt zelf, met oefengeld, op echte koersen.')
         : L('The bot trades by itself, with practice money, on simulated prices.', 'De bot handelt zelf, met oefengeld, op gesimuleerde koersen.'),
     );
-    if (!s.marketOpen && sum?.marketOpensAt)
+    if (stale || s.closedReason) {
+      // Said above. When the market opens makes no difference now.
+    } else if (!s.marketOpen && sum?.marketOpensAt)
       say.push(L(`The market is closed and opens ${when(sum.marketOpensAt)} (in ${duration(sum.marketOpensAt - now)}).`, `De markt is dicht en gaat ${when(sum.marketOpensAt)} weer open (over ${duration(sum.marketOpensAt - now)}).`));
     else if (sum?.dayLocked) say.push(L('Trading is paused for today: the daily loss limit was reached.', 'Handelen is voor vandaag gepauzeerd: de daglimiet voor verlies is bereikt.'));
     else if (sum?.nextDecision) say.push(L(`It looks at the market again in ${duration(Math.max(0, sum.nextDecision - now))}.`, `Hij kijkt over ${duration(Math.max(0, sum.nextDecision - now))} weer naar de markt.`));
-    const live = s.autopilot.deployments.filter((d) => d.status !== 'benched').length;
+    const count = (status: string) => s.autopilot.deployments.filter((d) => d.status === status).length;
+    // At most three, the worst first: the Autopilot tab of the terminal shows them all.
+    const alerts = [...shownChecks(s.health?.items, receivedAt, now)]
+      .filter((i) => i.state === 'fail' || i.state === 'warn')
+      .sort((x, y) => Number(y.state === 'fail') - Number(x.state === 'fail'))
+      .slice(0, 3)
+      .map((i) => `<p class="hud-say">${i.state === 'fail' ? '✕' : '!'} <b>${escapeHtml(tr(i.label))}</b>: ${escapeHtml(tr(i.text))}</p>`)
+      .join('');
 
     const pos = s.positions.length
       ? s.positions
@@ -399,7 +425,7 @@ export function initDeck(src: DeckSources): Deck {
     ov.innerHTML = `
       <div class="ov-col ov-left">
         <article class="hud hud-bot">
-          <header class="hud-h"><i class="led ${s.marketOpen ? 'on' : 'idle'}"></i>${L('Your bot', 'Je bot')}<span class="hud-note">${escapeHtml(s.feed)}</span></header>
+          <header class="hud-h">${led(s)}${L('Your bot', 'Je bot')}<span class="hud-note">${escapeHtml(s.feed)}</span></header>
           <div class="hud-eq">
             <small>Equity</small>
             <strong>${money(a.equity)}</strong>
@@ -412,6 +438,7 @@ export function initDeck(src: DeckSources): Deck {
             <div><small>${L('Trades', 'Trades')}</small><b>${a.trades}${sum ? ` <em>${sum.wins} ${L('won', 'winst')} · ${sum.losses} ${L('lost', 'verlies')}</em>` : ''}</b></div>
           </div>
           <p class="hud-say">${say.join(' ')}</p>
+          ${alerts}
         </article>
         <article class="hud">
           <header class="hud-h">${L('Open positions', 'Open posities')}<span class="hud-note">${s.positions.length}</span></header>
@@ -421,15 +448,15 @@ export function initDeck(src: DeckSources): Deck {
       <div class="ov-center"><span class="ov-hint">${L('drag to turn · scroll to zoom · click the planets, cities and arcs', 'sleep om te draaien · scroll om te zoomen · klik op planeten, steden en bogen')}</span></div>
       <div class="ov-col ov-right">
         <article class="hud">
-          <header class="hud-h">${L('Markets right now', 'Markten nu')}<span class="hud-note">${s.marketOpen ? L('forex is open', 'forex is open') : L('forex is closed', 'forex is dicht')}</span></header>
+          <header class="hud-h">${L('Markets right now', 'Markten nu')}<span class="hud-note">${isFxOpen(now) ? L('forex is open', 'forex is open') : L('forex is closed', 'forex is dicht')}</span></header>
           <ul class="hud-list sessions">${sessions}</ul>
         </article>
         <article class="hud hud-lab">
-          <header class="hud-h"><i class="led ${s.lab.running ? 'on' : ''}"></i>Lab<span class="hud-note">${s.lab.running ? L('searching day and night', 'zoekt dag en nacht') : L('paused', 'gepauzeerd')}</span></header>
+          <header class="hud-h">${led(s, ['lab', 'data'])}Lab<span class="hud-note">${s.lab.running ? L('searching day and night', 'zoekt dag en nacht') : L('paused', 'gepauzeerd')}</span></header>
           <div class="hud-row">
-            <div><small>${L('Rules tried', 'Regels geprobeerd')}</small><b>${integer(s.lab.tested)}</b></div>
-            <div><small>${L('Per minute', 'Per minuut')}</small><b>${integer(s.lab.perMinute)}</b></div>
-            <div><small>${L('On trial', 'Op proef')}</small><b>${live}</b></div>
+            <div><small>${L('Rules tried', 'Regels geprobeerd')}</small><b>${integer(s.lab.tested)} <em>${integer(s.lab.perMinute)} ${L('per minute', 'per minuut')}</em></b></div>
+            <div><small>${L('Passed the check', 'Controle gehaald')}</small><b>${s.lab.validated === undefined ? '—' : integer(s.lab.validated)}</b></div>
+            <div><small>${L('Trading', 'Handelen')}</small><b>${count('active')} <em>${L('active', 'actief')} · ${count('probation')} ${L('on trial', 'op proef')}</em></b></div>
           </div>
           <p class="hud-say">${
             research
@@ -598,12 +625,12 @@ export function initDeck(src: DeckSources): Deck {
 
     const lab = s?.lab;
     const best = lab?.best.length
-      ? `<thead><tr><th>${L('Rule', 'Regel')}</th><th class="r">${L('Practice', 'Oefendata')}</th><th class="r">${L('Check', 'Controle')}</th><th class="r">${L('Unseen', 'Ongezien')}</th></tr></thead><tbody>` +
+      ? `<thead><tr><th>${L('Rule', 'Regel')}</th><th class="r">${L('Practice', 'Oefendata')}</th><th class="r">${L('Check', 'Controle')}</th><th class="r" title="${escapeHtml(tr(EXTRA_CHECK))}">${L('Extra check', 'Extra controle')}</th></tr></thead><tbody>` +
         lab.best
           .slice(0, 6)
           .map(
             (b) =>
-              `<tr><td title="${escapeHtml(b.strategy)}">${escapeHtml(shortStrategy(b.strategy))}${b.robust ? ' <span class="tagr">✓</span>' : ''}</td><td class="r ${signCls(b.trainR)}">${R(b.trainR)}</td><td class="r ${signCls(b.validR)}">${R(b.validR)}</td><td class="r ${signCls(b.holdoutR)}">${R(b.holdoutR)}</td></tr>`,
+              `<tr><td title="${escapeHtml(b.strategy)}">${escapeHtml(shortStrategy(b.strategy))}${b.robust ? ' <span class="tagr">✓</span>' : ''}${b.why ? `<small>${escapeHtml(tr(b.why))}</small>` : ''}</td><td class="r ${signCls(b.trainR)}">${R(b.trainR)}</td><td class="r ${signCls(b.validR)}">${R(b.validR)}</td><td class="r ${signCls(b.holdoutR)}">${R(b.holdoutR)}</td></tr>`,
           )
           .join('') +
         '</tbody>'
@@ -639,20 +666,21 @@ export function initDeck(src: DeckSources): Deck {
       <div class="lab-center"></div>
       <div class="lab-col lab-right">
         <article class="hud hud-lab">
-          <header class="hud-h"><i class="led ${lab?.running ? 'on' : ''}"></i>${L("The bot's lab", 'Het lab van de bot')}<span class="hud-note">${lab?.running ? L('searching day and night', 'zoekt dag en nacht') : L('paused', 'gepauzeerd')}</span></header>
+          <header class="hud-h">${s ? led(s, ['lab', 'data']) : '<i class="led"></i>'}${L("The bot's lab", 'Het lab van de bot')}<span class="hud-note">${lab?.running ? L('searching day and night', 'zoekt dag en nacht') : L('paused', 'gepauzeerd')}</span></header>
           <div class="hud-row">
             <div><small>${L('Rules tried', 'Regels geprobeerd')}</small><b>${integer(lab?.tested ?? 0)}</b></div>
             <div><small>${L('Per minute', 'Per minuut')}</small><b>${integer(lab?.perMinute ?? 0)}</b></div>
             <div><small>${L('Round', 'Ronde')}</small><b>${integer(lab?.generation ?? 0)}</b></div>
           </div>
           <p class="hud-say">${L(
-            'The lab keeps trying new trading rules on price history. Whatever looks good goes on trial with a small stake; only real trades prove anything. A rule that scores well on practice data and badly on unseen data was luck.',
-            'Het lab probeert steeds nieuwe handelsregels uit op koershistorie. Wat er goed uitziet gaat op proef met een kleine inzet; pas echte trades bewijzen iets. Een regel die goed scoort op oefendata en slecht op ongeziene data was toeval.',
+            'The lab keeps trying new trading rules on price history. Whatever looks good goes on trial with a small stake; only real trades prove anything. A rule that scores well on practice data and badly on the extra check was luck.',
+            'Het lab probeert steeds nieuwe handelsregels uit op koershistorie. Wat er goed uitziet gaat op proef met een kleine inzet; pas echte trades bewijzen iets. Een regel die goed scoort op oefendata en slecht op de extra controle was toeval.',
           )}</p>
           ${lab?.data ? `<p class="hud-say foot">${L('Data', 'Data')}: ${escapeHtml(lab.data)}</p>` : ''}
         </article>
         <article class="hud grow">
           <header class="hud-h">${L('Best rules found', 'Beste gevonden regels')}<span class="hud-note">${L('result per trade', 'resultaat per trade')}</span></header>
+          ${lab?.evidence ? `<p class="hud-say">${escapeHtml(tr(evidenceText(lab.evidence)))}. ${escapeHtml(tr(EXTRA_CHECK))}.</p>` : ''}
           <div class="hud-scroll"><table class="hud-tbl">${best}</table></div>
         </article>
         <article class="hud grow">
@@ -697,8 +725,9 @@ export function initDeck(src: DeckSources): Deck {
   async function poll(): Promise<void> {
     try {
       status = await src.status();
+      receivedAt = Date.now();
     } catch {
-      /* keep the last one */
+      /* Keep the last one. Its checks are not shown any more once it is old (shownChecks). */
     }
     if (!researchTried || view === 'lab' || !research) {
       researchTried = true;

@@ -58,6 +58,8 @@ export class RemoteMarket implements UiMarket {
   real: boolean;
   /** Market open on the bot side. */
   open: boolean;
+  /** Why trading is not possible there, when the market is not simply closed. */
+  closed: string | null;
   /** False while the bot cannot be reached. */
   connected = true;
   respectHours = true;
@@ -71,6 +73,7 @@ export class RemoteMarket implements UiMarket {
     this.label = d.label;
     this.real = d.real;
     this.open = d.open;
+    this.closed = d.closed ?? null;
     this.loadCandles(d);
     for (const q of d.quotes) this.quotes.set(q.symbol, q);
   }
@@ -97,11 +100,12 @@ export class RemoteMarket implements UiMarket {
   }
 
   /** Applies the prices of a live poll; new prices extend the candles like a tick. */
-  apply(d: Pick<LiveDump, 'time' | 'label' | 'real' | 'open' | 'quotes'>): void {
+  apply(d: Pick<LiveDump, 'time' | 'label' | 'real' | 'open' | 'closed' | 'quotes'>): void {
     this.time = d.time;
     this.label = d.label;
     this.real = d.real;
     this.open = d.open;
+    this.closed = d.closed ?? null;
     for (const q of d.quotes) {
       const prev = this.quotes.get(q.symbol);
       this.quotes.set(q.symbol, q);
@@ -125,6 +129,10 @@ export class RemoteMarket implements UiMarket {
 
   isOpen(): boolean {
     return this.open && this.connected;
+  }
+
+  closedReason(): string | null {
+    return this.connected ? this.closed : 'No connection with the bot: trading waits until it is back';
   }
 
   /** Runs onStep once after new prices arrived (the terminal's per-tick work). */

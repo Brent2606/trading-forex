@@ -55,18 +55,22 @@ The **Autopilot** tab (or `auto on` / `lab on` on the command line) automates ev
 * **Strategy lab**: a genetic search that keeps generating, mutating and crossing strategy
   "genomes" (strategy type and parameters, ATR stop/target, trend filter, allowed sessions,
   volatility filter). Each one is backtested on every pair and judged in R (profit per unit
-  of risk) with walk-forward validation: it evolves on the first 60% of history, is ranked on
-  the next 20%, and the last 20% (holdout) is never used for ranking. Ranking uses a cautious
+  of risk) with walk-forward validation: it evolves on the first 60% of history and is scored
+  on the weakest of that part and the next 20%. The last 20% (the holdout, shown as the **extra
+  check**) is no part of the score, but it does help to choose: it decides which rules are
+  called "robust", and those rank above the others, are chosen first and breed the next ones.
+  So it is **no independent evidence**. The lab also shows a **luck bar**: the t-value that the
+  best of all rules tried so far would reach without any edge (√(2·ln tries)). Ranking uses a cautious
   SQN: every sample is scored as if its next trade were a full loss, more trades count as more
   evidence (up to 400), and a strategy needs at least 40 validation trades to be ranked at
   all. Without that, a handful of trades that never lost scores absurdly high and the search
   drifts to "wide stop, tiny target" rules whose rare big loss is simply not in the sample
   yet. On 2.8 years of real hourly data, strategies picked this way traded about ten times as
-  often and lost far less on the unseen holdout than those picked on the plain SQN (but they
+  often and lost far less on the holdout than those picked on the plain SQN (but they
   still did not show a profit there: see the honest limits below). "Robust" also requires
   profits out-of-sample on at least 60% of the pairs, so one lucky trend can't carry a rule.
   The leaderboard keeps one entry per signal rule (near-copies count as one) and re-tests
-  entries as new data arrives.
+  entries as new data arrives or a score setting (such as the commission) changes.
 * **Autopilot**: trades the best strategies on the paper account. *Explore* deploys
   validated strategies (those that also passed the holdout first); *Strict* deploys only
   strategies that passed the holdout. Every strategy starts on
@@ -78,20 +82,29 @@ The **Autopilot** tab (or `auto on` / `lab on` on the command line) automates ev
   a third of the slots (minimum two), because strategies of one family tend to trade the same
   moves. A stronger candidate
   can replace an untested probation strategy that has no open position (at most every 10
-  minutes). Both are judged on the same prices: the lab keeps a score on the data in use for
-  every strategy that trades, and each strategy remembers which data it was deployed on. Without
-  a score on the same prices there is no swap. The candidate has to score higher by at least
+  minutes). Both are judged on the same prices and with the same score settings: the lab keeps
+  a score of now for every strategy that trades, and each strategy remembers what its score was
+  made with. Without a score made with the same there is no swap. A missing score is never
+  taken for a bad one: a strategy with too few validation trades for a score is compared on the
+  same measure over the trades it has (at least 10), and otherwise it stays. The candidate has to score higher by at least
   0.10 plus a quarter of the size of that strategy's score, whether that score is above, at or
   below zero; a candidate that scores lower or the same never gets in. A swap is one move: the
   strategy leaves only when that candidate takes its place. A candidate that could not be
   deployed there (it is the same bet as another strategy that trades, or its family is full)
-  replaces nothing, and the next candidate is looked at. Portfolio limits:
+  replaces nothing, and the next candidate is looked at. A strategy that comes back later keeps
+  its earlier paper trades. What history promised, what a backtest says now and what the paper
+  trades show are kept apart: after a change of costs or other score settings, an active
+  strategy is only demoted on new paper trades and a promise made with the new settings. The
+  limits on bad paper results never depend on a promise. The bot opens a trade only in the
+  first quarter of the new bar, as the backtest does at its start. Portfolio limits:
   max open positions, max positions per currency, no opposite positions on one pair, and the
   risk guard still applies.
 * **Learning from mistakes**: every autopilot trade is journaled with its context (session,
   volatility, trend alignment, spread). When losses cluster in one condition, the learner
   proposes a lesson ("avoid the Asia session"), tests it against history, and adopts it only
-  if history agrees. Lessons expire after 21 days and must prove themselves again.
+  if history agrees. Lessons expire after 21 days and must prove themselves again. When the
+  prices or the costs have changed since the last check, a lesson is checked again. It stays in
+  force meanwhile, also when history can't tell, and goes only when history clearly disagrees.
 
 **Honest limits.** Testing thousands of variants always produces some that look great by
 luck. On simulated prices there is no real edge, so the live record will bench them: that is
@@ -123,8 +136,17 @@ npm run bot:docker          # = npm run bot:build && docker compose up -d --buil
   inclusief stops en targets, zodat alles doorloopt.
 * Echte data: zet CSV-exports (MetaTrader, Dukascopy, HistData, TradingView) in
   `data/history/`. Het lab onderzoekt dan op echte koersen in plaats van de simulator.
-* Logboek: `data/neonfx.log`. Toestand: `data/neonfx-state.json`.
-* De statuspagina toont ook een equity-grafiek (één punt per uur).
+  Een bestand dat niet kan kloppen (onmogelijke koersen, een gat van meer dan vijf dagen, meer
+  dan 10% ontbrekende candles), een tweede bestand van hetzelfde paar of candles die langer zijn
+  dan die van het lab worden overgeslagen. Het logboek zegt waarom.
+* Logboek: `data/neonfx.log`. Toestand: `data/neonfx-state.json`, elke 30 seconden en direct na
+  elke trade opgeslagen. Er staat een goede kopie naast (`neonfx-state.good.json`, hooguit een
+  uur oud). Is het bestand beschadigd, dan wordt het eerst bewaard onder een eigen naam
+  (`neonfx-state.unreadable-….json`). Daarna gaat de bot verder met de kopie en meldt hij dat.
+  Trades van na die kopie ontbreken dan.
+* De statuspagina toont ook een equity-grafiek (één punt per uur) en de **controles**: papieren
+  rekening, broker, koersen, historie, lab, autopilot, risico en opslag. Een controle is alleen
+  groen als echt is vastgesteld dat het klopt; wat niet bekend is, is grijs.
 * Net als de echte markt ligt de bot stil van vrijdag 17:00 tot zondag 17:00 New Yorkse tijd.
 * Meldingen in het Nederlands: `NEONFX_LANG=nl`.
 
@@ -167,8 +189,9 @@ NEONFX_OANDA_MAX_UNITS=100000 # grootste order (1 lot)
 * Met `NEONFX_OANDA_TRADE=on` worden de trades van de bot gespiegeld naar je demo-account: grootte
   geschaald naar je demosaldo, met stop en target die meelopen (trailing, break-even, wijzigingen).
 * Alleen de demo-server (`api-fxpractice.oanda.com`) is toegestaan. Echte-geld-rekeningen worden
-  bewust geweigerd. Werkt OANDA niet (verkeerd token, geen verbinding), dan valt de bot terug op de
-  simulator en krijg je een melding.
+  bewust geweigerd. Werkt OANDA niet (verkeerd token, geen verbinding), dan **pauzeert** de bot:
+  zie *Als de broker niet bereikbaar is*. Een mislukte order naar je demo-account wordt nooit
+  opnieuw verstuurd.
 * Getest tegen een nagebootste OANDA-API volgens de officiële v20-documentatie; test het eerst
   een paar dagen op je demo-account.
 
@@ -192,21 +215,40 @@ NEONFX_CTRADER_ACCOUNT=<rekeningnummer, optioneel: anders het eerste demo-accoun
   ongeveer drie jaar uurdata op (en ververst die elke dag). Tot dat klaar is, of als het mislukt,
   zoekt het lab tijdelijk op de CSV's in `data/history/`. Op die tijdelijke koersen kiest de bot
   geen nieuwe strategieën, bewaart hij geen ranglijst, toont hij geen beste regels en beoordeelt
-  hij geen lessen; mislukt het ophalen, dan probeert hij het elk kwartier opnieuw.
-* Een score geldt alleen voor de koersen waarop hij is berekend. Het lab herkent zijn koersen aan
-  de bron, het aantal candles, de laatste afgesloten candle en een controlecode (SHA-256) over
-  alles waar een score van afhangt: elke koers, de kosten per paar en de omrekenkoers naar
-  dollars. Zodra iets daarvan verandert (ook als het aantal candles gelijk blijft), vervallen
-  alle scores en test het lab eerst de ranglijst en de ouders opnieuw. Dat gebeurt ook na elke
-  herstart. Het logboek meldt dit met `LAB researching ...` en `LAB re-test done ...`.
+  hij geen lessen. Mislukt het ophalen of klopt de historie niet, dan probeert hij het na een
+  kwartier opnieuw en daarna steeds iets later (tot vier uur).
+* Een score geldt alleen voor de koersen en de instellingen waarmee hij is berekend. Het lab
+  herkent die aan de bron, het aantal candles, de laatste afgesloten candle en een controlecode
+  (SHA-256) over alles waar een score van afhangt: elke koers, de kosten per paar, de
+  omrekenkoers naar dollars, de naam van de berekening en alle score-instellingen. Dat zijn
+  onder meer de commissie, de stop-slippage, de inzet en de hefboom van de backtest, de
+  verdeling in oefen- en controledeel en de drempels (zie `scoreSettings.ts`). Zodra iets
+  daarvan verandert (ook als het aantal candles gelijk blijft), vervallen alle scores en test
+  het lab eerst de ranglijst en de ouders opnieuw. Dat gebeurt ook na elke herstart en als je in
+  de terminal de commissie wijzigt. Het logboek meldt dit met `LAB researching ...`,
+  `LAB commission changed ...` en `LAB re-test done ...`.
 * De omrekenkoers naar dollars (voor paren zonder dollar, zoals EUR/JPY) komt uit de koersen
   zelf: de slotkoers van de laatste candle. Dezelfde koersen geven daardoor altijd dezelfde
   scores. Het blijft één vaste koers voor de hele historie.
 * Tokens verlopen na ongeveer 30 dagen; de bot ververst ze zelf en bewaart ze in
-  `data/ctrader-tokens.json`. Valt de verbinding weg, dan verbindt hij opnieuw en pauzeert het
-  handelen tot er weer koersen zijn.
+  `data/ctrader-tokens.json`.
 * Op een server: `deploy/neonfx-set-ctrader` vraagt de waarden en zet ze in `.env` (zie
   `deploy/README.md` voor de serverinstallatie, back-ups en updates).
+
+### Als de broker niet bereikbaar is
+
+* **Bij het opstarten:** is er een broker ingesteld maar lukt verbinden niet, dan staat de bot op
+  pauze. Hij heeft dan geen koersen, opent en sluit niets en laat open posities staan zoals ze
+  zijn. Hij probeert het na 1, 2, 5 en 10 minuten opnieuw en daarna elk kwartier. De bot schakelt
+  nooit over op de simulator: nagemaakte koersen zouden echte papieren trades openen en sluiten.
+  Is van de twee cTrader-gegevens (client id en client secret) er maar één ingevuld, dan pauzeert
+  hij ook. Zonder ingestelde broker gebruikt de bot de simulator, net als voorheen. Op `/` staat tijdens
+  een pauze de gewone statuspagina; daarna verschijnt de terminal weer.
+* **Onderweg:** valt de verbinding weg of komen er twee minuten geen koersen, dan wacht het
+  handelen. Eerst worden de gemiste candles opgehaald, en pas als die er allemaal zijn handelt
+  de bot weer. Lukt dat niet, dan blijft hij wachten en probeert hij het opnieuw.
+* Stops en targets van de papieren rekening worden alleen bewaakt zolang er koersen zijn. Na een
+  onderbreking sluit een positie tegen de koers van dat moment. Die kan slechter zijn dan de stop.
 
 ### Taal
 
@@ -240,7 +282,8 @@ Tokens worden alleen uit de omgeving gelezen en nooit gelogd. Zet ze niet in git
   houdt zijn eigen regels en begint op proef met klein risico. De risk guard (maximaal aantal
   posities, dagelijkse verlieslimiet) blijft gelden.
 
-De bot handelt met papiergeld op de gesimuleerde feed. Er gaan geen echte orders naar een broker.
+De bot handelt met papiergeld: op de gesimuleerde feed, of op de koersen van een demo-account.
+Er gaan nooit orders naar een rekening met echt geld.
 
 ## How the price feed works
 
@@ -289,7 +332,11 @@ src/core/       pure, tested logic
   backtest.ts     strategies and the event-driven backtester
   genome.ts       strategy genomes: mutation, crossover, market context
   lab.ts          genetic search with walk-forward validation
-  dataId.ts       identity of the lab's price data (source, bars, newest bar, SHA-256 of all a score is made of)
+  dataQuality.ts  what is wrong with a price series (impossible, missing, doubled or old bars)
+  evidence.ts     how much the results say after so many tries (t-value, luck bar)
+  health.ts       the checks of the bot on itself: only fine when it was seen to be fine
+  dataId.ts       identity of a score: the price data, all score settings and the calculation (SHA-256)
+  scoreSettings.ts  every setting a score of the lab is made with, in one place
   sha256.ts       SHA-256 in plain TypeScript, for the bot, the browser and a worker alike
   autopilot.ts    automated trading, probation/promotion/benching, lessons
   signals.ts      technical consensus
@@ -300,14 +347,78 @@ src/core/       pure, tested logic
   time.ts         FX market hours, New York close, sessions
 src/ui/         DOM + canvas UI (chart, ticket, desk, analysis, backtest, autopilot)
 bot/            the headless 24/7 bot (Node): API, notifications, OANDA practice integration
+  feed.ts         the bot's one price source: paused without its broker, and the attempts to connect
+  bars.ts         the bars of a broker feed: their maximum length, and the repair after a gap
   labData.ts      which price data the lab gets (broker history, files, live series, simulator)
-tests/          vitest suites for everything in src/core
+  stateFile.ts    the bot's state on disk: good copy, damaged files set aside, checked before writing
+scripts/        trial-broker.mjs: a stand-in broker for trials on a copy of the bot's data
+tests/          vitest suites for everything in src/core and bot
 ```
+
+### How it fits together
+
+Prices come from one source (`bot/feed.ts`): the broker's demo prices, or the simulator when no
+broker is set up. The paper engine (`account.ts`) opens, values and closes every trade on those
+prices. The autopilot turns the signals of its strategies into paper orders, and the engine
+checks each order again: market open, valid prices, risk per trade, number of positions, daily
+loss and margin. The lab searches for rules on its own data in the meantime. Its scores only
+count for the data and settings they were made with, and only scores that may decide something
+reach the autopilot and the dashboard. Every trade is saved at once; after a restart the bot
+goes on from the saved state and does not open the same signal again.
+
+### Paper and demo only
+
+* All trading happens in the paper account. The cTrader connection has no message for an order
+  and only signs in to demo accounts on an endpoint that is not for live accounts.
+* Copying trades to an OANDA **practice** account is off unless `NEONFX_OANDA_TRADE=on`. Each
+  order is sent once. After an error or without an answer it is never sent again, and the paper
+  trade goes on by itself. So after a lost answer, a practice trade can exist that the bot does
+  not know. It then only has the stop and target it was opened with, if any, and has to be
+  checked by hand.
+* The addresses of live accounts are refused in the code (`resolveBaseUrl`, `resolveCtraderUrl`).
+
+### Tests
+
+```bash
+npm ci
+npx tsc --noEmit        # types
+npm test                # everything
+npx vitest run tests/paperEngine.test.ts tests/paperIsolation.test.ts   # the paper engine and broker errors
+npx vitest run tests/feed.test.ts tests/dataQuality.test.ts             # prices, connection and data
+npx vitest run tests/autopilotHardening.test.ts tests/stateFile.test.ts tests/health.test.ts
+npm run build && npm run bot:build
+```
+
+No test reaches a broker or a server: every broker is made up. For a trial of the built bot on a
+copy of its data, see the comment in `scripts/trial-broker.mjs`.
+
+### Known limits and open risks
+
+* **No proven edge.** No strategy has shown a profit that can be told from luck. Nothing here
+  makes the bot fit for real money.
+* **The last 20% of the data helps to choose.** It is shown as an extra check, with the luck
+  bar. Independent evidence needs data that takes no part in choosing; that changes how rules
+  are selected and is not done.
+* **The luck bar is a minimum.** Trades at the same time on pairs that move together count as
+  separate ones, so the real uncertainty is larger.
+* **The real cTrader connection, the server and running 24/7 are not tested here.** The tests
+  use made-up brokers. If the real history fails the checks, the lab keeps its current data (or
+  stays temporary) and says so under *History*. If the recent bars fail them at the start, the
+  bot stays paused and says why under *Broker connection*.
+* **Without any broker setting the bot runs on the simulator, with the same account.** When the
+  settings get lost (for instance an empty `.env`), an account that was traded on real prices
+  goes on with made-up ones. The *Prices* check then says "Simulated prices", but the bot does
+  not stop by itself.
+* **Stops only work while there are prices**, and the paper account has no swap, requotes or
+  partial fills. Every pair uses one conversion rate for its whole history.
+* **After a damaged state file** the trades since the last good copy (at most an hour) are lost
+  from the state. The damaged file is kept.
+* **Lessons about the spread** go by paper trades alone: history has no spreads.
 
 ## Broker connection (OANDA practice) and remote view
 
 * `NEONFX_OANDA_TOKEN` switches the bot from the simulator to OANDA's real prices and candle
-  history; `NEONFX_OANDA_TRADE=on` mirrors its trades to the practice account (units scaled to
+  history (and to a pause when OANDA can't be reached); `NEONFX_OANDA_TRADE=on` mirrors its trades to the practice account (units scaled to
   the account's NAV, stops and targets attached and kept in sync). Only the practice API is
   allowed; real-money accounts are refused on purpose. See `bot/oanda.ts`.
 * The terminal's **24/7 Bot** tab shows the bot through its token-protected API

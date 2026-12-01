@@ -28,11 +28,12 @@ import { fileURLToPath } from 'node:url';
 import { freshState, parseState, TradingEngine, type EngineEvent } from '../src/core/account';
 import { Autopilot, DEFAULT_AUTOPILOT, freshAutopilotState, liveMean, parseAutopilotState, type ApLogKind, type Lesson } from '../src/core/autopilot';
 import { parseCsv, type CsvImport } from '../src/core/csv';
-import { csvDataset, ratesFromData } from '../src/core/datasets';
+import { evidenceOf, tValue } from '../src/core/evidence';
 import { escapeHtml, money, moneySigned } from '../src/core/format';
 import type { Genome } from '../src/core/genome';
+import { healthChecks, worst } from '../src/core/health';
 import { displaySymbol, FALLBACK_RATES, INSTRUMENTS, unitsToLots } from '../src/core/instruments';
-import { usableBoard, type Dataset, type Evaluation, type LabStats } from '../src/core/lab';
+import { scoreId, usableBoard, type Dataset, type Evaluation, type LabStats, type LessonCheck } from '../src/core/lab';
 import { createLabHost, type LabOut } from '../src/core/labHost';
 import { isValidSnapshot, MarketSim, sanitizeRates, type MarketSeed, type MarketSnapshot } from '../src/core/market';
 import { randomSeed } from '../src/core/rng';
@@ -42,10 +43,12 @@ import { channelsFromEnv, createNotifier } from './notify';
 import { setLang, trLines } from '../src/core/i18n';
 import { freshMirrorState, OandaClient, OandaMarket, OandaMirror, resolveBaseUrl, type MirrorState } from './oanda';
 import type { Candle, Timeframe } from '../src/core/candles';
-import type { MidLookup, Quote } from '../src/core/rates';
+import type { Quote } from '../src/core/rates';
 import { handleRequest, loadOrCreateToken } from './api';
 import { CTraderMarket, type Tokens } from './ctrader';
-import { chooseLabData } from './labData';
+import { BrokerLink, PriceFeed, researchRetry, type BotMarket } from './feed';
+import { chooseLabData, fileDatasets } from './labData';
+import { soon, StateFile } from './stateFile';
 import type { BotControl, BotStatus, CandleRow, EngineOp, EngineOpResult, LiveDump, MarketDump, NotesDump } from '../src/core/botTypes';
 
 const env = process.env;
@@ -92,12 +95,10 @@ interface Saved {
   mirror?: MirrorState;
 }
 
-function loadSaved(): Partial<Saved> {
-  try {
-    return JSON.parse(readFileSync(STATE_FILE, 'utf8')) as Saved;
-  } catch {
-    return {};
-  }
+/** Why a saved state can't be trusted, or '' when it can. */
+function stateProblem(d: Partial<Saved>): string {
+  if (!parseState(d.account)) return 'the account in it is missing or not valid';
+  return d.autopilot !== undefined && !parseAutopilotState(d.autopilot) ? 'the strategies in it are not valid' : '';
 }
 
 async function chooseSeed(saved: Partial<Saved>): Promise<MarketSeed> {
@@ -121,32 +122,26 @@ async function chooseSeed(saved: Partial<Saved>): Promise<MarketSeed> {
   return { rates: FALLBACK_RATES, source: 'builtin', label: 'built-in rates' };
 }
 
-function realDatasets(mid: MarketSim['mid']): { datasets: Dataset[]; names: string[] } {
-  const skip = (f: string, e: unknown) => log(`Skipping ${f}: ${e instanceof Error ? e.message : String(e)}`, 'warn');
-  const files: { f: string; csv: CsvImport }[] = [];
+/** Files in the history folder that are not used, with the reason. */
+const skippedFiles = new Map<string, string>();
+function realDatasets(tf: Timeframe, mid: MarketSim['mid']): { datasets: Dataset[]; names: string[] } {
+  const before = new Map(skippedFiles);
+  skippedFiles.clear();
+  const skip = (name: string, why: string) => {
+    skippedFiles.set(name, why);
+    if (before.get(name) !== why) log(`Skipping ${name}: ${why}`, 'warn');
+  };
+  const files: { name: string; csv: CsvImport }[] = [];
   for (const f of readdirSync(HISTORY)) {
     if (!/\.(csv|txt)$/i.test(f)) continue;
     try {
-      files.push({ f, csv: parseCsv(readFileSync(join(HISTORY, f), 'utf8'), f) });
+      files.push({ name: f, csv: parseCsv(readFileSync(join(HISTORY, f), 'utf8'), f) });
     } catch (e) {
-      skip(f, e);
+      skip(f, e instanceof Error ? e.message : String(e));
     }
   }
-  // Conversion rates from the files themselves, so the same files always give the same scores.
-  const rate = ratesFromData(
-    files.map(({ csv }) => [csv.symbol, csv.candles] as const),
-    mid,
-  );
-  const datasets: Dataset[] = [];
-  const names: string[] = [];
-  for (const { f, csv } of files) {
-    try {
-      datasets.push(csvDataset(csv, rate));
-      names.push(`${f} (${csv.candles.length} bars)`);
-    } catch (e) {
-      skip(f, e);
-    }
-  }
+  const { datasets, names, skipped } = fileDatasets(files, tf, mid, Date.now());
+  for (const s of skipped) skip(s.name, s.why);
   return { datasets, names };
 }
 
@@ -171,16 +166,11 @@ function saveMarketSnapshot(market: MarketSim): void {
   }
 }
 
-/** What the bot needs from a price source: the simulator or OANDA's real prices. */
-interface BotMarket {
-  readonly time: number;
-  readonly label: string;
-  readonly real: boolean;
-  quote(symbol: string): Quote | undefined;
-  mid: MidLookup;
-  series(symbol: string, tf: Timeframe): Candle[];
-  isOpen(): boolean;
-  advanceTo(now: number, onStep?: () => void): void;
+/** A broker that is connected. */
+interface Connection {
+  market: BotMarket;
+  oanda: { client: OandaClient; account: string; market: OandaMarket } | null;
+  ctrader: CTraderMarket | null;
 }
 
 const maskId = (id: string) => id.replace(/\d(?=\d{3})/g, '•');
@@ -206,64 +196,89 @@ function saveCtraderTokens(t: Tokens): void {
 }
 
 async function main(): Promise<void> {
-  const saved = loadSaved();
+  // A state that can't be used is set aside first; if even that fails the bot does not start.
+  const stateFile = new StateFile<Saved>(STATE_FILE, stateProblem);
+  const loaded = stateFile.load();
+  const saved = loaded.data;
   log(`NEONFX bot starting · data ${DATA}`);
   if (env.NEONFX_LANG === 'nl') setLang('nl');
   const notifier = createNotifier(channelsFromEnv(env), env.NEONFX_NOTIFY === 'all' ? 'all' : 'important', (m) => log(m, 'warn'), 1500, trLines);
   log(notifier.channels ? `Notifications: ${notifier.channels} channel(s), level ${notifier.level}` : 'Notifications: none configured (see README)');
 
-  // ---- price source: OANDA practice (real prices) or the simulator
-  let sim: MarketSim | null = null;
-  let oanda: { client: OandaClient; account: string; market: OandaMarket } | null = null;
-  let brokerError = '';
-  if (env.NEONFX_OANDA_TOKEN) {
-    try {
-      const client = new OandaClient(resolveBaseUrl(env.NEONFX_OANDA_URL), env.NEONFX_OANDA_TOKEN);
-      const account = env.NEONFX_OANDA_ACCOUNT || (await client.firstAccount());
-      log(`Connecting to OANDA practice account ${maskId(account)}: loading real price history...`);
-      const om = await OandaMarket.create(client, account, (m) => log(m, 'warn'));
-      om.start(1000);
-      oanda = { client, account, market: om };
-      log(`OANDA connected: real prices and ${om.candles.EURUSD.H1.length} hourly bars per pair`, 'ok');
-    } catch (e) {
-      brokerError = e instanceof Error ? e.message : String(e);
-      log(`OANDA unavailable: ${brokerError}. Falling back to the simulator`, 'err');
-      notifier.send(`NEONFX · OANDA unavailable: ${brokerError}. Running on the simulator instead.`, 'broker', true);
-    }
+  if (loaded.problem) {
+    log(loaded.problem, 'err');
+    notifier.send(`NEONFX · ${loaded.problem}`, 'state', true);
   }
-  // ---- price source: cTrader demo account (real broker prices)
-  let ctrader: CTraderMarket | null = null;
-  if (!oanda && env.NEONFX_CTRADER_CLIENT_ID && env.NEONFX_CTRADER_CLIENT_SECRET) {
+
+  // ---- price source: the configured broker (real prices, demo only), or the simulator when there is none
+  const feed = new PriceFeed();
+  let sim = null as MarketSim | null;
+  let oanda = null as Connection['oanda'];
+  let ctrader = null as CTraderMarket | null;
+  // Also when only one of them is set: a forgotten value must not put the account on simulated prices.
+  const useCtrader = !!(env.NEONFX_CTRADER_CLIENT_ID || env.NEONFX_CTRADER_CLIENT_SECRET);
+  const brokers = [...(env.NEONFX_OANDA_TOKEN ? ['OANDA'] : []), ...(useCtrader ? ['cTrader'] : [])].join(' or ');
+  const connectOanda = async (token: string): Promise<Connection> => {
+    const client = new OandaClient(resolveBaseUrl(env.NEONFX_OANDA_URL), token);
+    const account = env.NEONFX_OANDA_ACCOUNT || (await client.firstAccount());
+    log(`Connecting to OANDA practice account ${maskId(account)}: loading real price history...`);
+    const market = await OandaMarket.create(client, account, (m) => log(m, 'warn'));
+    market.start(1000);
+    log(`OANDA connected: real prices and ${market.candles.EURUSD.H1.length} hourly bars per pair`, 'ok');
+    return { market, oanda: { client, account, market }, ctrader: null };
+  };
+  const connectCtrader = async (): Promise<Connection> => {
+    if (!env.NEONFX_CTRADER_CLIENT_ID || !env.NEONFX_CTRADER_CLIENT_SECRET) throw new Error('Set both NEONFX_CTRADER_CLIENT_ID and NEONFX_CTRADER_CLIENT_SECRET');
+    const tokens = loadCtraderTokens();
+    if (!tokens) throw new Error('No cTrader tokens: set NEONFX_CTRADER_ACCESS_TOKEN and NEONFX_CTRADER_REFRESH_TOKEN');
+    log('Connecting to cTrader demo account: loading real price history (this takes a minute)...');
+    const market = await CTraderMarket.create({
+      clientId: env.NEONFX_CTRADER_CLIENT_ID,
+      clientSecret: env.NEONFX_CTRADER_CLIENT_SECRET,
+      tokens,
+      account: env.NEONFX_CTRADER_ACCOUNT,
+      url: env.NEONFX_CTRADER_URL,
+      saveTokens: saveCtraderTokens,
+      log: (m) => log(m, 'warn'),
+    });
+    log(`cTrader connected (${market.accountLabel}): real prices and ${market.candles.EURUSD.H1.length} hourly bars per pair`, 'ok');
+    return { market, oanda: null, ctrader: market };
+  };
+  const connectBroker = async (): Promise<Connection> => {
+    if (!env.NEONFX_OANDA_TOKEN) return connectCtrader();
     try {
-      const tokens = loadCtraderTokens();
-      if (!tokens) throw new Error('No cTrader tokens: set NEONFX_CTRADER_ACCESS_TOKEN and NEONFX_CTRADER_REFRESH_TOKEN');
-      log('Connecting to cTrader demo account: loading real price history (this takes a minute)...');
-      ctrader = await CTraderMarket.create({
-        clientId: env.NEONFX_CTRADER_CLIENT_ID,
-        clientSecret: env.NEONFX_CTRADER_CLIENT_SECRET,
-        tokens,
-        account: env.NEONFX_CTRADER_ACCOUNT,
-        url: env.NEONFX_CTRADER_URL,
-        saveTokens: saveCtraderTokens,
-        log: (m) => log(m, 'warn'),
-      });
-      log(`cTrader connected (${ctrader.accountLabel}): real prices and ${ctrader.candles.EURUSD.H1.length} hourly bars per pair`, 'ok');
+      return await connectOanda(env.NEONFX_OANDA_TOKEN);
     } catch (e) {
-      brokerError = e instanceof Error ? e.message : String(e);
-      log(`cTrader unavailable: ${brokerError}. Falling back to the simulator`, 'err');
-      notifier.send(`NEONFX · cTrader unavailable: ${brokerError}. Running on the simulator instead.`, 'broker', true);
+      if (!useCtrader) throw e;
+      log(`OANDA unavailable: ${e instanceof Error ? e.message : String(e)}. Trying cTrader`, 'err');
+      return connectCtrader();
     }
-  }
-  let market: BotMarket;
-  const snap = oanda || ctrader ? null : loadMarketSnapshot();
-  if (oanda) market = oanda.market;
-  else if (ctrader) market = ctrader;
+  };
+  const link = brokers
+    ? new BrokerLink(connectBroker, (error, wait, attempts) => {
+        const msg = `${brokers} unavailable: ${error}. The bot is paused: no prices and no trades, and open positions wait. It tries again in ${Math.round(wait / 60_000)} min`;
+        log(msg, 'err');
+        if (attempts === 1) notifier.send(`NEONFX · ${msg}`, 'broker', true);
+      })
+    : null;
+  const useBroker = (c: Connection) => {
+    oanda = c.oanda;
+    ctrader = c.ctrader;
+    feed.use(c.market);
+  };
+  const first = link ? await link.attempt() : null;
+  const snap = link ? null : loadMarketSnapshot();
+  if (first) useBroker(first);
+  else if (link) feed.waitingFor = brokers;
   else {
     const seed = snap ? snap.seed : await chooseSeed(saved);
     const s = new MarketSim(seed, Date.now(), randomSeed(), snap ?? undefined);
     sim = s;
-    market = {
+    feed.use({
       get time() {
+        return s.time;
+      },
+      get lastPrice() {
         return s.time;
       },
       label: `SIM · ${s.seed.label}`,
@@ -273,39 +288,48 @@ async function main(): Promise<void> {
       series: (x, tf) => s.series(x, tf),
       isOpen: () => s.isOpen(),
       advanceTo: (n, f) => s.advanceTo(n, f),
-    };
+    });
   }
-  log(`Price source: ${market.label}`);
+  log(`Price source: ${feed.label}`);
   const engine = new TradingEngine(parseState(saved.account) ?? freshState(), {
-    quote: (s) => market.quote(s),
-    mid: market.mid,
-    now: () => market.time,
-    isOpen: () => market.isOpen(),
+    quote: (s) => feed.quote(s),
+    mid: feed.mid,
+    now: () => feed.time,
+    isOpen: () => feed.isOpen(),
+    closedReason: () => feed.closedReason(),
   });
   if (snap && sim) {
     const behind = (Date.now() - snap.time) / 3_600_000;
     log(`Market history restored (${sim.candles.EURUSD.H1.length} hourly bars). Simulating the ${behind.toFixed(1)} hours the bot was off...`);
     sim.advanceTo(Date.now(), () => engine.onTick());
   }
-  const mirror =
-    oanda && flag(env.NEONFX_OANDA_TRADE, false)
-      ? new OandaMirror(
-          oanda.client,
-          oanda.account,
-          saved.mirror ?? freshMirrorState(),
-          engine,
-          market.mid,
-          Math.max(1, Number(env.NEONFX_OANDA_MAX_UNITS) || 100_000),
-          (m, important) => {
-            log(m, important ? 'err' : 'info');
-            if (important) notifier.send(`NEONFX · ${m}`, 'broker', true);
-          },
-        )
-      : null;
-  if (mirror) {
-    await mirror.refreshAccount();
-    log(`OANDA order mirroring ON: account ${mirror.currency} NAV ${mirror.nav ?? '?'}`, 'ok');
-  } else if (oanda) log('OANDA order mirroring OFF (prices only). Set NEONFX_OANDA_TRADE=on to copy trades to the practice account');
+  /** Copies paper trades to the OANDA practice account. Only there when that is switched on. */
+  let mirror = null as OandaMirror | null;
+  const startMirror = async () => {
+    if (!oanda || mirror) return;
+    if (!flag(env.NEONFX_OANDA_TRADE, false)) {
+      log('OANDA order mirroring OFF (prices only). Set NEONFX_OANDA_TRADE=on to copy trades to the practice account');
+      return;
+    }
+    const m = new OandaMirror(
+      oanda.client,
+      oanda.account,
+      saved.mirror ?? freshMirrorState(),
+      engine,
+      feed.mid,
+      Math.max(1, Number(env.NEONFX_OANDA_MAX_UNITS) || 100_000),
+      (msg, important) => {
+        log(msg, important ? 'err' : 'info');
+        if (important) notifier.send(`NEONFX · ${msg}`, 'broker', true);
+      },
+    );
+    mirror = m;
+    await m.refreshAccount();
+    log(`OANDA order mirroring ON: account ${m.currency} NAV ${m.nav ?? '?'}`, 'ok');
+    setInterval(() => void m.syncStops(), 15_000);
+    setInterval(() => void m.refreshAccount(), 60_000);
+  };
+  if (first) await startMirror();
   const apState = parseAutopilotState(saved.autopilot) ?? freshAutopilotState();
   // Auto-trading is locked ON unless NEONFX_AUTO_LOCK=off: the bot is meant to trade 24/7.
   const AUTO_LOCK = flag(env.NEONFX_AUTO_LOCK, true);
@@ -313,7 +337,7 @@ async function main(): Promise<void> {
   apState.config.lab = flag(env.NEONFX_LAB, true);
   if (env.NEONFX_MODE === 'strict' || env.NEONFX_MODE === 'explore') apState.config.mode = env.NEONFX_MODE;
   // auto: on real prices only strategies that also passed the holdout; on the simulator any validated one.
-  else if (env.NEONFX_MODE === 'auto') apState.config.mode = market.real ? 'strict' : 'explore';
+  else if (env.NEONFX_MODE === 'auto') apState.config.mode = link ? 'strict' : 'explore';
   if (env.NEONFX_RISK && Number(env.NEONFX_RISK) > 0) apState.config.riskPct = Math.min(2, Number(env.NEONFX_RISK));
   if (env.NEONFX_TF === 'H1' || env.NEONFX_TF === 'H4') apState.config.tf = env.NEONFX_TF;
   // More strategies at once = more trades = data sooner; each strategy keeps its own rules.
@@ -335,7 +359,7 @@ async function main(): Promise<void> {
   let retested = 0;
   let labRate = 0;
   let req = 0;
-  const pending = new Map<number, (r: { ok: boolean; detail: string }) => void>();
+  const pending = new Map<number, (r: LessonCheck & { on?: string }) => void>();
   const labIn = createLabHost((m: LabOut) => {
     if (m.type === 'progress') {
       hof = m.hof;
@@ -349,28 +373,45 @@ async function main(): Promise<void> {
         retested = 0;
       }
     } else {
-      pending.get(m.req)?.({ ok: m.ok, detail: m.detail });
+      pending.get(m.req)?.({ ok: m.ok, detail: m.detail, refuted: m.refuted, on: m.on });
       pending.delete(m.req);
     }
   });
+  let labCommission = engine.state.settings.commissionPerLot;
   labIn({
     type: 'init',
     seed: randomSeed(),
-    commission: engine.state.settings.commissionPerLot,
+    commission: labCommission,
     hof: saved.lab?.hof ?? [],
     stats: saved.lab?.stats ?? {},
     blacklist: apState.blacklist,
     // A leaderboard three times the number of strategies, so there is always a choice.
     hofSize: Math.max(12, apState.config.maxDeployments * 3),
   });
+  /**
+   * The lab scores with the account's commission. When that has changed, its scores are void at
+   * once and are made again. Called where it is changed and before the autopilot looks at a
+   * score, so another way to change it can't be missed.
+   */
+  const syncLabSettings = () => {
+    const commission = engine.state.settings.commissionPerLot;
+    if (Object.is(commission, labCommission)) return;
+    const before = labCommission;
+    labCommission = commission;
+    labIn({ type: 'settings', commission });
+    log(`LAB commission changed from ${before} to ${commission} per lot per side: ${labStats?.retest ?? 0} rules to re-test first`);
+  };
   let dataLabel = '';
-  // The lab compares the prices themselves (see dataIdentity), so this can run as often as needed:
-  // the same prices change nothing, and new ones always get through.
+  let labPairs = 0;
+  // The lab compares the prices and settings themselves (see scoreIdentity), so this can run as
+  // often as needed: the same prices change nothing, and new ones always get through.
   const refreshData = () => {
-    const d = chooseLabData({ tf: apState.config.tf, universe: apState.config.universe, mid: market.mid, market, ctrader, files: () => realDatasets(market.mid) });
+    const { tf, universe } = apState.config;
+    const d = chooseLabData({ tf, universe, mid: feed.mid, market: feed, ctrader, waiting: !!link && !feed.ready, files: () => realDatasets(tf, feed.mid) });
     const before = labStats?.dataId;
     apState.config.labData = d.labData;
     dataLabel = d.label;
+    labPairs = d.datasets.length;
     labIn({ type: 'data', datasets: d.datasets, kind: d.kind, label: d.label, source: d.source, provisional: d.provisional });
     if (labStats && labStats.dataId !== before) {
       const until = labStats.lastBar ? new Date(labStats.lastBar).toISOString() : 'none';
@@ -379,51 +420,73 @@ async function main(): Promise<void> {
   };
   refreshData();
   labIn({ type: 'run', on: apState.config.lab, duty: DUTY });
-  if (ctrader) {
-    // Fetch the long research history in the background (a few minutes), and again every day.
-    // Until the first load works, no new strategy is chosen, so a failure is retried soon.
-    const research = () =>
-      ctrader
-        .loadResearch()
-        .then((bars) => {
-          if (bars) {
-            log(`cTrader research history loaded: ${bars}+ hourly bars per pair`, 'ok');
-            refreshData();
-          }
-          return DAY;
-        })
-        .catch((e) => {
-          log(`cTrader research history not loaded (${e instanceof Error ? e.message : String(e)}); the lab keeps its current data and tries again in 15 minutes`, 'warn');
-          return 15 * 60_000;
-        })
-        .then((wait) => void setTimeout(() => void research(), wait));
-    void research();
-  }
+  /** Why the last load of the research history failed ('' = it did not). */
+  let researchError = '';
+  /** Fetches the long research history in the background (a few minutes), and again every day. */
+  const research = (c: CTraderMarket, failures = 0): void => {
+    void c
+      .loadResearch()
+      .then((bars) => {
+        if (bars) {
+          researchError = '';
+          log(`cTrader research history loaded: ${bars}+ hourly bars per pair`, 'ok');
+          refreshData();
+        }
+        return { wait: DAY, failed: 0 };
+      })
+      .catch((e) => {
+        // Until the first load works, no new strategy is chosen. So it is tried again, each time a bit later.
+        researchError = e instanceof Error ? e.message : String(e);
+        const wait = researchRetry(failures + 1, c.online);
+        log(`cTrader research history not loaded (${researchError}); the lab keeps its current data and tries again in ${Math.round(wait / 60_000)} minutes`, 'warn');
+        return { wait, failed: failures + 1 };
+      })
+      .then(({ wait, failed }) => void setTimeout(() => research(c, failed), wait));
+  };
 
   const autopilot = new Autopilot(apState, {
     engine,
-    series: (s, tf) => market.series(s, tf),
-    quote: (s) => market.quote(s),
-    mid: market.mid,
-    now: () => market.time,
+    series: (s, tf) => feed.series(s, tf),
+    quote: (s) => feed.quote(s),
+    mid: feed.mid,
+    now: () => feed.time,
     validate: (lesson: Lesson, genomes: Genome[]) =>
       new Promise((resolve) => {
         const id = ++req;
         pending.set(id, resolve);
         labIn({ type: 'validate', req: id, lesson, genomes });
       }),
+    settings: () => labStats?.settingsId,
+    punctual: true,
     log: (msg, kind) => {
       log(msg, kind);
-      if (/^AUTOPILOT (deployed|promoted|demoted|benched|learned|upgrade)/.test(msg)) notifier.send(`NEONFX · ${msg.slice(10)}`, 'autopilot', true);
+      if (/^AUTOPILOT (deployed|promoted|demoted|benched|learned|drops a lesson|upgrade)/.test(msg)) notifier.send(`NEONFX · ${msg.slice(10)}`, 'autopilot', true);
     },
   });
-  // Explanations for trades from before the bot recorded them (rebuilt from this price history).
-  const backfilled = autopilot.backfillNotes();
-  if (backfilled) log(`Trade notes: rebuilt the reasons for ${backfilled} earlier trade(s)`);
+  /** What can only start once there are prices. */
+  const withPrices = () => {
+    if (ctrader) research(ctrader);
+    // Explanations for trades from before the bot recorded them (rebuilt from this price history).
+    const backfilled = autopilot.backfillNotes();
+    if (backfilled) log(`Trade notes: rebuilt the reasons for ${backfilled} earlier trade(s)`);
+  };
+  if (feed.ready) withPrices();
+  else
+    link?.keepTrying((c) => {
+      useBroker(c);
+      log(`Price source: ${feed.label}. The bot goes on`, 'ok');
+      notifier.send(`NEONFX · Connected after ${link.attempts} attempts: ${feed.label}. The bot goes on.`, 'broker', true);
+      refreshData();
+      withPrices();
+      void startMirror();
+    });
   // A restart must look like a change to a terminal that is already open.
   const notesBase = Date.now();
 
+  const saveSoon = soon(persist);
   engine.on((e: EngineEvent) => {
+    // A trade is on disk right away, and not up to 30 seconds later.
+    if (e.type !== 'modify' && e.type !== 'margin-call') saveSoon();
     if (e.type === 'open') {
       const p = e.position;
       const msg = `FILLED #${p.id} ${p.side.toUpperCase()} ${unitsToLots(p.units)} ${displaySymbol(p.symbol)} @ ${p.entry} SL ${p.sl ?? '-'} TP ${p.tp ?? '-'}`;
@@ -448,7 +511,7 @@ async function main(): Promise<void> {
 
   // ---- equity history and daily report
   const equityLog: [number, number][] = Array.isArray(saved.equity) ? saved.equity.slice(-24 * 180) : [];
-  let report = saved.report ?? { day: tradingDayKey(market.time), equity: engine.metrics().equity, trades: engine.state.history.length };
+  let report = saved.report ?? { day: tradingDayKey(feed.time), equity: engine.metrics().equity, trades: engine.state.history.length };
   const sendDailyReport = () => {
     const m = engine.metrics();
     const closed = engine.state.history.slice(Math.min(report.trades, engine.state.history.length));
@@ -468,10 +531,12 @@ async function main(): Promise<void> {
     ].join('\n');
     log(text.replace(/\n/g, ' | '));
     notifier.send(text, 'report', true);
-    report = { day: tradingDayKey(market.time), equity: m.equity, trades: engine.state.history.length };
+    report = { day: tradingDayKey(feed.time), equity: m.equity, trades: engine.state.history.length };
   };
   setInterval(() => {
-    const now = market.time;
+    // Without prices there is no equity to note or report.
+    if (!feed.ready || engine.unpriced().length) return;
+    const now = feed.time;
     const hour = Math.floor(now / 3_600_000) * 3_600_000;
     if (!equityLog.length || equityLog[equityLog.length - 1][0] < hour) {
       equityLog.push([hour, Math.round(engine.metrics().equity * 100) / 100]);
@@ -481,40 +546,44 @@ async function main(): Promise<void> {
   }, 60_000);
 
   // ---- persistence
-  const persist = () => {
+  let saveError = '';
+  function persist(): void {
     const data: Saved = {
       version: 1,
       savedAt: Date.now(),
       account: engine.state,
       autopilot: autopilot.state,
-      market: { t: market.time, rates: sim ? sim.snapshotRates() : (saved.market?.rates ?? null) },
-      mirror: mirror?.state,
+      market: { t: feed.time, rates: sim ? sim.snapshotRates() : (saved.market?.rates ?? null) },
+      // Without a connection the links to the practice trades are kept as they were.
+      mirror: mirror?.state ?? saved.mirror,
       lab: { hof: hofToSave, stats: labStats ?? {} },
       equity: equityLog,
       report,
     };
-    try {
-      writeFileSync(STATE_FILE + '.tmp', JSON.stringify(data));
-      renameSync(STATE_FILE + '.tmp', STATE_FILE);
-    } catch (e) {
-      log(`Could not save state: ${e instanceof Error ? e.message : String(e)}`, 'err');
-    }
-  };
+    stateFile.save(data);
+    if (stateFile.error === saveError) return;
+    saveError = stateFile.error;
+    if (!saveError) return log('The state is saved again', 'ok');
+    log(`Could not save state: ${saveError}`, 'err');
+    notifier.send(`NEONFX · Could not save state: ${saveError}`, 'state', true);
+  }
 
   // ---- loops
   let banned = 0;
   let watching = '-';
   setInterval(() => {
-    market.advanceTo(Date.now(), () => engine.onTick());
-    autopilot.onTick();
+    feed.advanceTo(Date.now(), () => engine.onTick());
+    // Only on complete and current prices: a bar that is still to be repaired gives false signals.
+    if (feed.isOpen()) autopilot.onTick();
   }, 1000);
   setInterval(() => {
     if (AUTO_LOCK && !apState.config.enabled) {
       apState.config.enabled = true;
       log('Autopilot was off; switched back ON (auto-trading is locked on)', 'warn');
     }
+    syncLabSettings();
     // The lab keeps a score on the data in use for every strategy that trades, so a candidate
-    // is only ever compared with it on the same prices.
+    // is only ever compared with it on the same prices and settings.
     const trading = autopilot.liveDeployments();
     const key = trading.map((d) => d.id).join(' ');
     if (key !== watching) {
@@ -522,6 +591,7 @@ async function main(): Promise<void> {
       labIn({ type: 'watch', genomes: trading.map((d) => d.genome) });
     }
     if (apState.config.enabled) autopilot.sync(usableBoard(hof, labStats), labStats?.tested ?? 0, usableBoard(watched, labStats));
+    void autopilot.recheckLessons(scoreId(labStats));
     if (apState.blacklist.length > banned) {
       labIn({ type: 'ban', ids: apState.blacklist.slice(banned) });
       banned = apState.blacklist.length;
@@ -530,25 +600,82 @@ async function main(): Promise<void> {
   setInterval(refreshData, 30 * 60_000);
   setInterval(persist, 30_000);
   setInterval(() => sim && saveMarketSnapshot(sim), 60 * 60_000);
-  if (mirror) {
-    setInterval(() => void mirror.syncStops(), 15_000);
-    setInterval(() => void mirror.refreshAccount(), 60_000);
-  }
   setInterval(() => {
     const m = engine.metrics();
     log(
-      `HEARTBEAT equity ${money(m.equity)} · ${engine.state.positions.length} open · ${autopilot.liveDeployments().length} strategies live · lab ${labStats?.tested ?? 0} tested (${labRate}/min), best ${labStats && Number.isFinite(labStats.bestScore) ? labStats.bestScore.toFixed(2) : '-'}`,
+      `HEARTBEAT ${feed.ready ? '' : `${feed.label} · `}equity ${money(m.equity)} · ${engine.state.positions.length} open · ${autopilot.liveDeployments().length} strategies live · lab ${labStats?.tested ?? 0} tested (${labRate}/min), best ${labStats && Number.isFinite(labStats.bestScore) ? labStats.bestScore.toFixed(2) : '-'}`,
     );
   }, 15 * 60_000);
 
   // ---- status server (read-only)
+  const brokerStatus = (): BotStatus['broker'] =>
+    oanda
+      ? {
+          connected: oanda.market.online,
+          label: `practice ${maskId(oanda.account)} · ${mirror ? 'mirroring trades' : 'prices only'}`,
+          mirror: !!mirror,
+          nav: mirror?.nav ?? null,
+          openTrades: mirror?.openTrades ?? 0,
+          error: oanda.market.error || mirror?.error || '',
+        }
+      : ctrader
+        ? { connected: ctrader.online, label: `${ctrader.label} · prices only`, mirror: false, nav: null, openTrades: 0, error: ctrader.error }
+        : link
+          ? { connected: false, label: `${brokers}: not connected`, mirror: false, nav: null, openTrades: 0, error: link.error }
+          : null;
+  const health = () => {
+    const b = brokerStatus();
+    const live = autopilot.liveDeployments();
+    const items = healthChecks({
+      now: Date.now(),
+      broker: b && {
+        name: oanda ? 'OANDA' : ctrader ? 'cTrader' : brokers,
+        connected: b.connected,
+        // OANDA's address can only be that of practice accounts (resolveBaseUrl).
+        demo: ctrader ? ctrader.demo : !!oanda,
+        mirror: b.mirror,
+        error: b.error,
+        nextTry: link?.nextTry ?? 0,
+      },
+      prices: { last: feed.lastPrice, open: feed.isOpen(), closedReason: feed.closedReason() },
+      lab: {
+        running: apState.config.lab,
+        perMinute: labRate,
+        data: labStats && { kind: labStats.dataKind, pairs: labPairs, provisional: labStats.provisional, retest: labStats.retest, lastBar: labStats.lastBar },
+        error: researchError,
+        // With the broker's own history the files are not used at all.
+        skipped: ctrader?.researchReady ? [] : [...skippedFiles].map(([name, why]) => `${name} (${why})`),
+      },
+      autopilot: {
+        enabled: apState.config.enabled,
+        active: live.filter((d) => d.status === 'active').length,
+        probation: live.filter((d) => d.status === 'probation').length,
+        benched: apState.blacklist.length,
+      },
+      account: {
+        open: engine.state.positions.length,
+        unpriced: engine.unpriced(),
+        locked: engine.state.guard.enabled && engine.state.day.locked ? engine.state.day.lockReason : '',
+        risk: engine.openRisk(),
+      },
+      save: { at: stateFile.savedAt, error: stateFile.error, problem: loaded.problem },
+    });
+    return { state: worst(items), items };
+  };
   const status = (): BotStatus => {
     const m = engine.metrics();
+    const board = usableBoard(hof, labStats);
+    const checkedOn = scoreId(labStats);
+    const round = (x: number, d = 1000) => Math.round(x * d) / d;
     return {
       time: new Date().toISOString(),
       uptimeSec: Math.round(process.uptime()),
-      feed: market.label,
-      marketOpen: market.isOpen(),
+      feed: feed.label,
+      marketOpen: feed.isOpen(),
+      closedReason: feed.closedReason(),
+      lastPrice: feed.lastPrice,
+      health: health(),
+      risk: engine.openRisk(),
       equityHistory: equityLog.slice(-24 * 30),
       account: { ...m, marginLevel: Number.isFinite(m.marginLevel) ? m.marginLevel : null, trades: engine.state.history.length },
       positions: engine.state.positions.map((p) => ({
@@ -578,9 +705,19 @@ async function main(): Promise<void> {
           avgR: Math.round(liveMean(d.live) * 100) / 100,
           net: Math.round(d.live.net * 100) / 100,
           riskPct: d.status === 'benched' ? 0 : autopilot.riskFor(d),
+          expectedR: round(d.expected.valMeanR),
+          backtestR: ((e) => (e ? round(e.val.meanR) : null))(autopilot.current(d)),
         })),
-        lessons: apState.lessons.map((l) => ({ lesson: l.label, status: l.status, detail: l.detail })),
+        lessons: apState.lessons.map((l) => ({
+          lesson: l.label,
+          status: l.status,
+          detail: l.detail,
+          ...(l.check ? { check: { at: l.check.at, result: l.check.result, current: l.check.on === checkedOn } } : {}),
+        })),
         counters: apState.counters,
+        benched: apState.blacklist.length,
+        lastSwap: apState.swapped ?? null,
+        swapLook: autopilot.swapLook,
       },
       lab: {
         running: apState.config.lab,
@@ -592,9 +729,12 @@ async function main(): Promise<void> {
         lastBar: labStats?.lastBar,
         provisional: labStats?.provisional,
         retest: labStats?.retest,
+        // Not known, and not zero, while no score may decide anything.
+        ...(checkedOn === undefined ? {} : { validated: board.filter((e) => e.validated).length, robust: board.filter((e) => e.robust).length }),
+        evidence: evidenceOf(board, labStats?.tested ?? 0),
         // Only what may decide something is shown as a result: no score that waits for a re-test
         // and nothing scored on stand-in prices.
-        best: usableBoard(hof, labStats).slice(0, 12).map((e) => ({
+        best: board.slice(0, 12).map((e) => ({
           strategy: e.desc,
           score: Math.round(e.score * 100) / 100,
           trainR: Math.round(e.train.meanR * 1000) / 1000,
@@ -602,22 +742,11 @@ async function main(): Promise<void> {
           holdoutR: Math.round(e.hold.meanR * 1000) / 1000,
           pairsPositive: e.breadthN ? `${Math.round(e.breadth * e.breadthN)}/${e.breadthN}` : '-',
           robust: e.robust,
+          holdoutT: round(tValue(e.hold), 100),
+          why: autopilot.whyNot(e),
         })),
       },
-      broker: oanda
-        ? {
-            connected: !oanda.market.error,
-            label: `practice ${maskId(oanda.account)} · ${mirror ? 'mirroring trades' : 'prices only'}`,
-            mirror: !!mirror,
-            nav: mirror?.nav ?? null,
-            openTrades: mirror?.openTrades ?? 0,
-            error: oanda.market.error || mirror?.error || '',
-          }
-        : ctrader
-          ? { connected: !ctrader.error, label: `${ctrader.label} · prices only`, mirror: false, nav: null, openTrades: 0, error: ctrader.error }
-          : brokerError
-            ? { connected: false, label: env.NEONFX_CTRADER_CLIENT_ID ? 'cTrader unavailable' : 'OANDA unavailable', mirror: false, nav: null, openTrades: 0, error: brokerError }
-            : null,
+      broker: brokerStatus(),
       log: recent.slice(-40),
       summary: (() => {
         const hist = engine.state.history;
@@ -634,7 +763,7 @@ async function main(): Promise<void> {
           dayLockReason: engine.state.day.lockReason,
           nextDecision: bucketStart(now, tf) + TF_MS[tf],
           marketOpensAt: open ? null : nextFxChange(now),
-          realPrices: market.real,
+          realPrices: feed.real,
           labData: dataLabel,
         };
       })(),
@@ -654,17 +783,26 @@ async function main(): Promise<void> {
   };
   const page = () => {
     const s = status();
+    const at = (ms: number) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+    const COLOR = { ok: '#00f0b5', unknown: '#8f88bf', warn: '#ffc23d', fail: '#ff2f7d' };
+    const checks = (s.health?.items ?? [])
+      .map((i) => `<tr><td>${escapeHtml(i.label)}</td><td style="color:${COLOR[i.state]}">${i.state.toUpperCase()}</td><td>${escapeHtml(i.text)}</td></tr>`)
+      .join('');
+    const ap = s.autopilot;
+    const count = (status: string) => ap.deployments.filter((d) => d.status === status).length;
+    const ev = s.lab.evidence;
     const row = (cells: (string | number)[]) => `<tr>${cells.map((c) => `<td>${escapeHtml(String(c))}</td>`).join('')}</tr>`;
     return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="15"><title>NEONFX bot</title>
 <style>body{margin:0;padding:16px;background:#07060d;color:#ece9ff;font:13px/1.45 ui-monospace,Menlo,monospace}h1{font:700 18px system-ui;color:#2de2ff;margin:0 0 4px}h2{font:600 12px system-ui;letter-spacing:.14em;text-transform:uppercase;color:#8f88bf;margin:18px 0 6px}table{border-collapse:collapse;width:100%;max-width:1100px}td{border-bottom:1px solid #2a2452;padding:4px 8px;vertical-align:top}.wrap{overflow-x:auto}pre{white-space:pre-wrap;color:#8f88bf;font-size:11px}</style></head><body>
 <h1>NEONFX bot</h1><div>${escapeHtml(s.time)} · up ${Math.round(s.uptimeSec / 60)} min · ${escapeHtml(s.feed)} · paper trading</div>
-${s.marketOpen ? '' : '<div style="color:#ffc23d">FX market closed for the weekend: prices are frozen until Sunday 17:00 New York.</div>'}
+${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason() ?? 'FX market closed for the weekend: prices are frozen until Sunday 17:00 New York.')}</div>`}
+<h2>Checks</h2><div class="wrap"><table>${checks}</table></div>
 <h2>Equity (hourly, last 30 days)</h2>${sparkline(s.equityHistory)}
 <h2>Account</h2><div class="wrap"><table>${row(['Equity', money(s.account.equity)])}${row(['Balance', money(s.account.balance)])}${row(['Floating', moneySigned(s.account.floating)])}${row(['Day P/L', moneySigned(s.account.dayPnl)])}${row(['Closed trades', s.account.trades])}</table></div>
 <h2>Positions</h2><div class="wrap"><table>${s.positions.map((p) => row([`#${p.id}`, displaySymbol(p.symbol), p.side, p.lots, p.entry, `SL ${p.sl ?? '-'}`, `TP ${p.tp ?? '-'}`, moneySigned(p.pl), p.autopilot ? 'autopilot' : 'manual'])).join('') || row(['none'])}</table></div>
-<h2>Autopilot (${s.autopilot.enabled ? 'ON' : 'OFF'}, ${escapeHtml(s.autopilot.mode)}, ${escapeHtml(s.autopilot.timeframe)})</h2><div class="wrap"><table>${s.autopilot.deployments.map((d) => row([d.strategy, d.status, `${d.liveTrades} trades`, `${d.avgR}R`, moneySigned(d.net), `${d.riskPct}%`, d.note])).join('') || row(['waiting for the lab'])}</table></div>
-<h2>Lessons</h2><div class="wrap"><table>${s.autopilot.lessons.map((l) => row([l.status, l.lesson, l.detail])).join('') || row(['none yet'])}</table></div>
-<h2>Lab (${escapeHtml(s.lab.data)})</h2><div>generation ${s.lab.generation} · ${s.lab.tested} tested · ${s.lab.perMinute}/min</div><div class="wrap"><table>${s.lab.best.map((b) => row([b.strategy, `score ${b.score}`, `train ${b.trainR}R`, `valid ${b.validR}R`, `holdout ${b.holdoutR}R`, b.robust ? 'robust' : ''])).join('')}</table></div>
+<h2>Autopilot (${s.autopilot.enabled ? 'ON' : 'OFF'}, ${escapeHtml(s.autopilot.mode)}, ${escapeHtml(s.autopilot.timeframe)})</h2><div class="wrap"><table>${s.autopilot.deployments.map((d) => row([d.strategy, d.status, `paper ${d.liveTrades} trades, ${d.avgR}R`, `promised ${d.expectedR}R`, `backtest now ${typeof d.backtestR === 'number' ? `${d.backtestR}R` : '-'}`, moneySigned(d.net), `${d.riskPct}%`, d.note])).join('') || row(['waiting for the lab'])}${row(['In numbers', `${count('active')} active, ${count('probation')} on probation, ${ap.benched ?? 0} benched for good`])}${row(['Last swap', ap.lastSwap ? `${at(ap.lastSwap.at)}: ${ap.lastSwap.in} for ${ap.lastSwap.out}. ${ap.lastSwap.note}` : 'none yet'])}${row(['Last look for a swap', ap.swapLook ? `${at(ap.swapLook.at)}: ${ap.swapLook.reason}` : 'not yet'])}</table></div>
+<h2>Lessons</h2><div class="wrap"><table>${s.autopilot.lessons.map((l) => row([l.status, l.lesson, l.detail, l.check ? `checked ${at(l.check.at)}: ${l.check.result}${l.check.current ? '' : ' (on earlier prices or costs)'}` : 'not checked on known data'])).join('') || row(['none yet'])}</table></div>
+<h2>Lab (${escapeHtml(s.lab.data)})</h2><div>generation ${s.lab.generation} · ${s.lab.tested} tested · ${s.lab.perMinute}/min · ${s.lab.validated ?? '-'} validated, of which ${s.lab.robust ?? '-'} also passed the extra check</div><div>${ev ? `Luck bar after ${ev.tries} rules: t ${ev.bar.toFixed(2)} on the last part of the data. Best here: ${ev.best?.toFixed(2) ?? '-'}, above it: ${ev.above}. The extra check helps to choose, so it is no independent evidence.` : ''}</div><div class="wrap"><table>${s.lab.best.map((b) => row([b.strategy, `score ${b.score}`, `train ${b.trainR}R`, `valid ${b.validR}R`, `extra check ${b.holdoutR}R (t ${b.holdoutT})`, b.robust ? 'robust' : '', b.why || 'trades now'])).join('')}</table></div>
 <h2>Log</h2><pre>${escapeHtml(s.log.slice().reverse().join('\n'))}</pre></body></html>`;
   };
   const access = loadOrCreateToken(DATA, env.NEONFX_TOKEN);
@@ -692,7 +830,8 @@ ${s.marketOpen ? '' : '<div style="color:#ffc23d">FX market closed for the weeke
   ].find((f): f is string => !!f && existsSync(f));
   let terminalHtml: string | null = null;
   const terminal = () => {
-    if (!terminalFile) return null;
+    // The terminal needs prices and bars. Without them the plain page shows what the bot waits for.
+    if (!terminalFile || !feed.ready) return null;
     try {
       terminalHtml ??= readFileSync(terminalFile, 'utf8');
     } catch {
@@ -701,23 +840,25 @@ ${s.marketOpen ? '' : '<div style="color:#ffc23d">FX market closed for the weeke
     return terminalHtml;
   };
   const rows = (cs: readonly Candle[]): CandleRow[] => cs.map((c) => [c.t, c.o, c.h, c.l, c.c, c.v]);
-  const quotes = () => INSTRUMENTS.map((i) => market.quote(i.symbol)).filter((q): q is Quote => !!q);
+  const quotes = () => INSTRUMENTS.map((i) => feed.quote(i.symbol)).filter((q): q is Quote => !!q);
   const marketDump = (): MarketDump => ({
-    time: market.time,
-    label: market.label,
-    real: market.real,
-    open: market.isOpen(),
+    time: feed.time,
+    label: feed.label,
+    real: feed.real,
+    open: feed.isOpen(),
+    closed: feed.closedReason(),
     quotes: quotes(),
-    candles: Object.fromEntries(INSTRUMENTS.map((i) => [i.symbol, { H1: rows(market.series(i.symbol, 'H1')), M1: rows(market.series(i.symbol, 'M1')) }])),
+    candles: Object.fromEntries(INSTRUMENTS.map((i) => [i.symbol, { H1: rows(feed.series(i.symbol, 'H1')), M1: rows(feed.series(i.symbol, 'M1')) }])),
   });
   const live = (from: number): LiveDump => {
     const st = engine.state;
     const historyFrom = from <= st.history.length ? from : 0;
     return {
-      time: market.time,
-      label: market.label,
-      real: market.real,
-      open: market.isOpen(),
+      time: feed.time,
+      label: feed.label,
+      real: feed.real,
+      open: feed.isOpen(),
+      closed: feed.closedReason(),
       quotes: quotes(),
       state: { ...st, history: st.history.slice(historyFrom) },
       historyFrom,
@@ -774,6 +915,7 @@ ${s.marketOpen ? '' : '<div style="color:#ffc23d">FX market closed for the weeke
         engine.state.guard = { ...op.guard };
         engine.state.settings.leverage = op.leverage;
         engine.state.settings.commissionPerLot = op.commissionPerLot;
+        syncLabSettings();
         log(`Risk settings changed from the terminal: guard ${op.guard.enabled ? 'ON' : 'OFF'}, max risk ${op.guard.maxRiskPct}%, daily limit ${op.guard.dailyLossPct}%, max ${op.guard.maxPositions} positions, leverage 1:${op.leverage}`);
         out = { ok: true };
         break;
@@ -782,7 +924,7 @@ ${s.marketOpen ? '' : '<div style="color:#ffc23d">FX market closed for the weeke
     return out;
   };
   createServer((rq, rs) =>
-    handleRequest(rq, rs, { token: access.token, status, page, control, terminal, market: marketDump, live, notes: notesDump, engine: engineOp, research: researchDump }),
+    handleRequest(rq, rs, { token: access.token, status, page, control, terminal, market: () => (feed.ready ? marketDump() : null), live, notes: notesDump, engine: engineOp, research: researchDump }),
   )
     .on('error', (e) => log(`Status server: ${e.message}`, 'err'))
     .listen(PORT, HOST, () =>
@@ -798,6 +940,7 @@ ${s.marketOpen ? '' : '<div style="color:#ffc23d">FX market closed for the weeke
     log(`${sig}: saving state and stopping`);
     persist();
     if (sim) saveMarketSnapshot(sim);
+    link?.stop();
     oanda?.market.stop();
     ctrader?.stop();
     notifier.send(`NEONFX bot stopped (${sig}). Equity ${money(engine.metrics().equity)}. State saved.`, 'stop', true);
@@ -814,7 +957,7 @@ ${s.marketOpen ? '' : '<div style="color:#ffc23d">FX market closed for the weeke
     void notifier.flush(4000).finally(() => process.exit(1));
   });
   notifier.send(
-    `NEONFX bot started · equity ${money(engine.metrics().equity)} · autopilot ${apState.config.enabled ? 'ON' : 'OFF'} · lab ${apState.config.lab ? 'ON' : 'OFF'} · ${market.isOpen() ? 'market open' : 'market closed (weekend)'}`,
+    `NEONFX bot started · equity ${money(engine.metrics().equity)} · autopilot ${apState.config.enabled ? 'ON' : 'OFF'} · lab ${apState.config.lab ? 'ON' : 'OFF'} · ${feed.isOpen() ? 'market open' : (feed.closedReason() ?? 'market closed (weekend)')}`,
     'start',
     true,
   );
