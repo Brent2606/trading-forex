@@ -949,13 +949,14 @@ describe('each file that may hold a state, when something else adds or changes i
         disk.before = null;
         if (steps < 0) continue;
         if (steps < at) break;
+        // Also when it was saved, and something turned up at the renewal of the copy: then it did not all work.
+        expect([name, at, ok]).toEqual([name, at, !r.file.held]);
         // From then on the state file is not saved any more either, and no unfinished write stays behind.
         if (name !== MAIN && mainWas.length) expect([name, at, bytes(MAIN).equals(mainWas)]).toEqual([name, at, true]);
         if (r.file.held) expect(names().filter((n) => n.endsWith('.tmp') && n !== name)).toEqual([]);
         // Right now or at the next look, and never after something was written over it.
         const noticed = r.file.held || r.file.changed();
         expect([name, at, noticed, bytes(name).equals(theirs)]).toEqual([name, at, true, true]);
-        if (!ok) expect(r.file.held).toBe(true);
         expect([r.save(() => {}), r.file.held, r.file.lost]).toEqual([false, true, false]);
         held++;
         const mine = contents().some((c) => c.includes('"not saved yet"'));
