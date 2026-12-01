@@ -2406,6 +2406,9 @@ html:not(.no-webgl):not(.fx-off) .floor {
   background: var(--warn);
   box-shadow: 0 0 10px rgb(255 194 61 / 0.5);
 }
+.led.bad {
+  background: var(--down);
+}
 .hud small {
   display: block;
   font: 600 9.5px/1 var(--font-display);

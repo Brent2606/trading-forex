@@ -13,10 +13,13 @@
  * <data>/ctrader-tokens.json (the environment values are only the starting point).
  * Live accounts and the live endpoint are deliberately refused.
  */
-import { aggregate, applyTick, TIMEFRAMES, type Candle, type Timeframe } from '../src/core/candles';
+import { bucketStart, type Candle, type Timeframe } from '../src/core/candles';
+import { MAX_HOLE, MAX_MISSING, seriesProblem } from '../src/core/dataQuality';
 import { getInstrument, INSTRUMENTS } from '../src/core/instruments';
 import type { MidLookup, Quote } from '../src/core/rates';
 import { isFxOpen } from '../src/core/time';
+import { addPrice, buildSeries, lastBarBefore, repairSeries, type PairSeries } from './bars';
+import { brokerClosedReason, type BotMarket } from './feed';
 
 export const CTRADER_DEMO = 'wss://demo.ctraderapi.com:5036';
 
@@ -51,7 +54,12 @@ const PERIOD = { M1: 1, H1: 9 } as const;
 const PRICE_SCALE = 100_000;
 const MIN = 60_000;
 
-const DAY = 86_400_000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+/** Without a price for this long, trading pauses. */
+const STALE = 2 * MIN;
+/** Hourly bars at the end of the live series that have to be sound before the bot starts. */
+const RECENT = 600;
 
 /** Demo endpoint, or a local ws:// URL for testing. The live endpoint is refused. */
 export function resolveCtraderUrl(override?: string): string {
@@ -220,9 +228,10 @@ export class CTraderClient {
 
   /** Historical requests are limited to 5 per second per connection: keep them 250 ms apart. */
   async history(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const wait = this.lastHistory + this.historyGapMs - Date.now();
-    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-    this.lastHistory = Date.now();
+    // Each request books its own moment, so two loads at once keep to the limit together.
+    const now = Date.now();
+    this.lastHistory = Math.max(now, this.lastHistory + this.historyGapMs);
+    if (this.lastHistory > now) await new Promise((r) => setTimeout(r, this.lastHistory - now));
     return this.request(PT.TRENDBARS_REQ, payload);
   }
 }
@@ -276,13 +285,15 @@ interface SymbolInfo {
 // Real-price market: cTrader spots and trendbars behind the simulator's interface.
 // ---------------------------------------------------------------------------
 
-export class CTraderMarket {
+export class CTraderMarket implements BotMarket {
   readonly real = true;
   label = 'cTrader demo · real prices';
   time = Date.now();
   error = '';
   accountLabel = '';
-  readonly candles: Record<string, Record<Timeframe, Candle[]>> = {};
+  /** The account in use was checked not to be a live one, on an endpoint that is not for live accounts. */
+  demo = false;
+  readonly candles: Record<string, PairSeries> = {};
   private readonly quotes: Record<string, Quote> = {};
   private readonly symbols = new Map<number, SymbolInfo>();
   private client: CTraderClient | null = null;
@@ -291,6 +302,19 @@ export class CTraderMarket {
   private fresh = false;
   private stopped = false;
   private reconnectDelay = 2_000;
+  /** A connection is being made: when that fails, the attempt itself sees to the next one. */
+  private connecting = false;
+  private retry: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * When the prices stopped, while the bars since then are still to be fetched (0 = none are).
+   * Until they are in, the series have a hole and nothing is traded on them.
+   */
+  private missedFrom = 0;
+  private repairing: Promise<void> | null = null;
+  /** When the last price of each pair came in, by this computer's clock. */
+  private readonly seen = new Map<string, number>();
+  /** When the bars in use were last fetched: they are complete up to then, also without a price yet. */
+  private loadedAt = 0;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly log: (m: string) => void;
 
@@ -301,10 +325,30 @@ export class CTraderMarket {
   /** Connects, authorizes a demo account, loads history for the 16 pairs and subscribes to prices. */
   static async create(cfg: CTraderConfig): Promise<CTraderMarket> {
     const m = new CTraderMarket(cfg);
-    await m.connectAndAuth(true);
-    await m.loadHistory(cfg.h1Bars ?? 5000, cfg.m1Bars ?? 1440);
-    await m.subscribe();
-    return m;
+    m.connecting = true;
+    try {
+      await m.connectAndAuth(true);
+      await m.loadHistory(cfg.h1Bars ?? 5000, cfg.m1Bars ?? 1440);
+      if (bucketStart(Date.now(), 'H1') !== bucketStart(m.loadedAt, 'H1')) {
+        // An hour ended while the history was loaded: its bar may not be complete yet.
+        m.missedFrom = m.loadedAt;
+        await m.repair();
+      }
+      await m.subscribe();
+      m.conn();
+      m.connecting = false;
+      return m;
+    } catch (e) {
+      // Nobody gets this market: leave no connection behind that stays open or reconnects.
+      m.stop();
+      throw e;
+    }
+  }
+
+  /** The connection, or an error when it was lost. */
+  private conn(): CTraderClient {
+    if (!this.client) throw new CTraderError('Not connected to cTrader', 'DISCONNECTED');
+    return this.client;
   }
 
   private async connectAndAuth(first: boolean): Promise<void> {
@@ -340,6 +384,7 @@ export class CTraderMarket {
         );
       }
       this.accountId = num(acc.ctidTraderAccountId);
+      this.demo = acc.isLive !== true;
       await client.request(PT.ACCOUNT_AUTH_REQ, { ctidTraderAccountId: this.accountId, accessToken: this.cfg.tokens.accessToken });
       this.accountLabel = `${String(acc.brokerTitleShort ?? 'demo')} ${String(acc.traderLogin ?? this.accountId)}`;
       this.label = `cTrader demo · ${this.accountLabel}`;
@@ -353,7 +398,7 @@ export class CTraderMarket {
   }
 
   private async refreshTokens(): Promise<void> {
-    const r = await this.client!.request(PT.REFRESH_TOKEN_REQ, { refreshToken: this.cfg.tokens.refreshToken });
+    const r = await this.conn().request(PT.REFRESH_TOKEN_REQ, { refreshToken: this.cfg.tokens.refreshToken });
     const accessToken = String(r.accessToken ?? '');
     const refreshToken = String(r.refreshToken ?? '');
     if (!accessToken || !refreshToken) throw new CTraderError('cTrader returned no new token', 'REFRESH_FAILED');
@@ -378,7 +423,7 @@ export class CTraderMarket {
   }
 
   private async loadSymbols(): Promise<void> {
-    const list = await this.client!.request(PT.SYMBOLS_LIST_REQ, { ctidTraderAccountId: this.accountId, includeArchivedSymbols: false });
+    const list = await this.conn().request(PT.SYMBOLS_LIST_REQ, { ctidTraderAccountId: this.accountId, includeArchivedSymbols: false });
     const found = new Map<string, number>();
     for (const s of (list.symbol as Record<string, unknown>[] | undefined) ?? []) {
       if (s.enabled === false) continue;
@@ -390,7 +435,7 @@ export class CTraderMarket {
     const missing = INSTRUMENTS.filter((i) => !found.has(i.symbol)).map((i) => i.symbol);
     if (missing.length) throw new CTraderError(`The broker does not offer: ${missing.join(', ')}`, 'MISSING_SYMBOLS');
     const ids = [...found.values()];
-    const detail = await this.client!.request(PT.SYMBOL_BY_ID_REQ, { ctidTraderAccountId: this.accountId, symbolId: ids });
+    const detail = await this.conn().request(PT.SYMBOL_BY_ID_REQ, { ctidTraderAccountId: this.accountId, symbolId: ids });
     const digitsById = new Map<number, number>();
     for (const s of (detail.symbol as Record<string, unknown>[] | undefined) ?? []) digitsById.set(num(s.symbolId), num(s.digits));
     for (const [symbol, symbolId] of found) {
@@ -405,7 +450,7 @@ export class CTraderMarket {
     let to = Date.now();
     for (let i = 0; i < maxRequests && byTime.size < want; i++) {
       const from = to - windowMs;
-      const r = await this.client!.history({ ctidTraderAccountId: this.accountId, symbolId: info.symbolId, period, fromTimestamp: from, toTimestamp: to });
+      const r = await this.conn().history({ ctidTraderAccountId: this.accountId, symbolId: info.symbolId, period, fromTimestamp: from, toTimestamp: to });
       for (const b of (r.trendbar as Record<string, unknown>[] | undefined) ?? []) {
         const c = trendbarToCandle(b, info.digits);
         if (c) byTime.set(c.t, c);
@@ -431,9 +476,11 @@ export class CTraderMarket {
     const next: Record<string, Candle[]> = {};
     for (const info of this.symbols.values()) {
       if (this.stopped) return 0;
-      if (!this.client) throw new CTraderError('Not connected to cTrader', 'DISCONNECTED');
+      this.conn();
       const c = await this.bars(info, PERIOD.H1, h1Bars, 35 * DAY, Math.ceil(h1Bars / 500) + 8);
       if (c.length < 3000) throw new CTraderError(`cTrader returned only ${c.length} hourly bars of research history for ${info.symbol}`, 'SHORT_HISTORY');
+      const problem = seriesProblem(c, 'H1', { maxHole: MAX_HOLE, maxMissing: MAX_MISSING, now: Date.now(), maxAge: MAX_HOLE, maxAhead: HOUR });
+      if (problem) throw new CTraderError(`The research history of ${info.symbol} can't be used: ${problem}`, 'BAD_HISTORY');
       next[info.symbol] = c;
       min = Math.min(min, c.length);
     }
@@ -443,18 +490,15 @@ export class CTraderMarket {
   }
 
   private async loadHistory(h1: number, m1: number): Promise<void> {
+    this.loadedAt = Date.now();
     for (const info of this.symbols.values()) {
       const hours = await this.bars(info, PERIOD.H1, h1, 35 * DAY, Math.ceil(h1 / 500) + 4);
       const minutes = await this.bars(info, PERIOD.M1, m1, 2 * DAY, 6);
       if (hours.length < 300) throw new CTraderError(`cTrader returned only ${hours.length} hourly bars for ${info.symbol}`, 'SHORT_HISTORY');
-      this.candles[info.symbol] = {
-        M1: minutes,
-        M5: aggregate(minutes, 'M5'),
-        M15: aggregate(minutes, 'M15'),
-        H1: hours,
-        H4: aggregate(hours, 'H4'),
-        D1: aggregate(hours, 'D1'),
-      };
+      // Only the part that signals look at: an old hole says nothing about the trades of now.
+      const problem = seriesProblem(hours.slice(-RECENT), 'H1', { maxHole: MAX_HOLE, now: Date.now(), maxAge: MAX_HOLE, maxAhead: HOUR });
+      if (problem) throw new CTraderError(`The price history of ${info.symbol} can't be used: ${problem}`, 'BAD_HISTORY');
+      this.candles[info.symbol] = buildSeries(hours, minutes);
       // Seed a quote from the last close so the bot has a price before the first spot arrives.
       const last = hours[hours.length - 1];
       const inst = getInstrument(info.symbol);
@@ -465,8 +509,49 @@ export class CTraderMarket {
     }
   }
 
+  /**
+   * Fetches the bars since the prices stopped, for every pair, and only then puts them in place.
+   * Throws when that fails: then the hole stays known, and trading waits.
+   */
+  private repair(): Promise<void> {
+    this.repairing ??= this.fetchMissed().finally(() => (this.repairing = null));
+    return this.repairing;
+  }
+
+  private async fetchMissed(): Promise<void> {
+    if (!this.missedFrom) return;
+    const fixed: { symbol: string; hours: Candle[]; minutes: Candle[]; at: number }[] = [];
+    let started: number;
+    do {
+      started = Date.now();
+      fixed.length = 0;
+      for (const info of this.symbols.values()) {
+        // From the bar in which the prices stopped. Cut short then, it has to come from the broker as well.
+        const from = lastBarBefore(this.candles[info.symbol].H1, this.missedFrom);
+        const want = Math.ceil((Date.now() - from) / HOUR) + 1;
+        const at = Date.now();
+        const bars = await this.bars(info, PERIOD.H1, want, Math.min(35 * DAY, want * HOUR), Math.ceil(want / 840));
+        const hours = bars.filter((c) => c.t >= from);
+        // Without that bar the answer does not join up with the bars in use.
+        if (hours[0]?.t !== from) throw new CTraderError(`cTrader returned no ${info.symbol} bar of ${new Date(from).toISOString()}`, 'MISSING_BARS');
+        fixed.push({ symbol: info.symbol, hours, minutes: await this.bars(info, PERIOD.M1, this.cfg.m1Bars ?? 1440, 2 * DAY, 6), at });
+      }
+      // When an hour ended meanwhile, some of its bars were fetched before they were complete.
+    } while (bucketStart(Date.now(), 'H1') !== bucketStart(started, 'H1'));
+    this.conn();
+    for (const x of fixed) this.candles[x.symbol] = repairSeries(this.candles[x.symbol], x.hours, x.minutes, (this.seen.get(x.symbol) ?? 0) > x.at);
+    this.log(`cTrader: the bars missed since ${new Date(this.missedFrom).toISOString()} are in`);
+    this.missedFrom = 0;
+    this.loadedAt = started;
+  }
+
+  /** The bars in use are complete up to this moment. */
+  private completeTo(): number {
+    return Math.max(this.lastSpot, this.loadedAt);
+  }
+
   private async subscribe(): Promise<void> {
-    await this.client!.request(PT.SUBSCRIBE_SPOTS_REQ, {
+    await this.conn().request(PT.SUBSCRIBE_SPOTS_REQ, {
       ctidTraderAccountId: this.accountId,
       symbolId: [...this.symbols.keys()],
       subscribeToSpotTimestamp: true,
@@ -499,9 +584,16 @@ export class CTraderMarket {
     const ts = num(p.timestamp);
     const t = Number.isFinite(ts) && ts > 0 ? ts : Date.now();
     this.quotes[info.symbol] = { symbol: info.symbol, bid, ask, mid: (bid + ask) / 2, spread: Math.round(((ask - bid) / inst.pip) * 10) / 10, t };
-    if (bid !== prev?.bid) for (const tf of TIMEFRAMES) applyTick(this.candles[info.symbol][tf], t, bid, tf, 1);
-    this.time = Date.now();
-    this.lastSpot = this.time;
+    if (bid !== prev?.bid) addPrice(this.candles[info.symbol], t, bid, 1);
+    const now = Date.now();
+    // No prices for so long that trading was paused: bars may be missing, also when the connection stayed.
+    if (now - this.completeTo() >= STALE && !this.missedFrom) {
+      this.missedFrom = this.completeTo();
+      this.repair().catch((e) => this.repairFailed(e));
+    }
+    this.time = now;
+    this.lastSpot = now;
+    this.seen.set(info.symbol, now);
     this.fresh = true;
     if (this.error) {
       this.log('cTrader prices are flowing again');
@@ -509,26 +601,56 @@ export class CTraderMarket {
     }
   }
 
+  /** Bars are still missing: connect again, which fetches them before any price comes in. */
+  private repairFailed(e: unknown): void {
+    if (this.stopped || this.connecting || !this.client) return;
+    this.log(`cTrader: the missed bars could not be fetched (${e instanceof Error ? e.message : String(e)})`);
+    this.drop();
+    this.onDisconnect('missed bars not fetched');
+  }
+
+  private drop(): void {
+    this.client?.close();
+    this.client = null;
+  }
+
   private onDisconnect(reason: string): void {
     this.client = null;
-    if (this.stopped) return;
+    if (!this.missedFrom) this.missedFrom = this.completeTo();
+    // One attempt at a time: one that is under way fails by itself and then comes back here.
+    if (this.stopped || this.connecting || this.retry) return;
     if (!this.error) this.error = `cTrader ${reason}`;
     const delay = this.reconnectDelay;
     this.reconnectDelay = Math.min(this.reconnectDelay * 2, 5 * MIN);
     this.log(`cTrader ${reason}; reconnecting in ${Math.round(delay / 1000)}s. Trading pauses until prices return`);
-    const t = setTimeout(() => void this.reconnect(), delay);
-    t.unref?.();
+    this.retry = setTimeout(() => {
+      this.retry = null;
+      void this.reconnect();
+    }, delay);
+    this.retry.unref?.();
   }
 
+  /** Connects again and fetches the missed bars before any new price is asked for. */
   private async reconnect(): Promise<void> {
-    if (this.stopped || this.client) return;
+    if (this.stopped || this.client || this.connecting) return;
+    this.connecting = true;
+    let failed = '';
     try {
       await this.connectAndAuth(false);
+      await this.repair();
       await this.subscribe();
+      this.conn();
       this.reconnectDelay = 2_000;
+      this.error = '';
       this.log('cTrader reconnected');
     } catch (e) {
-      this.error = e instanceof Error ? e.message : String(e);
+      failed = e instanceof Error ? e.message : String(e);
+      this.drop();
+    }
+    this.connecting = false;
+    if (this.stopped) this.stop();
+    else if (failed) {
+      this.error = failed;
       this.onDisconnect('reconnect failed');
     }
   }
@@ -543,9 +665,27 @@ export class CTraderMarket {
     return this.candles[symbol][tf];
   }
 
-  /** Trading allowed only while connected, during FX hours, with a price seen in the last 2 minutes. */
+  /** Connected and signed in, with nothing left to do before prices can come in. */
+  get online(): boolean {
+    return this.client !== null && !this.connecting;
+  }
+
+  get lastPrice(): number {
+    return this.lastSpot;
+  }
+
+  /** A price was seen in the last 2 minutes. */
+  private isFresh(): boolean {
+    return Date.now() - this.lastSpot < STALE;
+  }
+
+  /** Trading allowed only while connected, during FX hours, with complete bars and a price seen in the last 2 minutes. */
   isOpen(): boolean {
-    return this.client !== null && Date.now() - this.lastSpot < 2 * MIN && isFxOpen(Date.now());
+    return this.online && !this.missedFrom && this.isFresh() && isFxOpen(Date.now());
+  }
+
+  closedReason(): string | null {
+    return brokerClosedReason('cTrader', { connected: this.online, repairing: this.missedFrom > 0, fresh: this.isFresh() });
   }
 
   /** Calls onStep once when new prices arrived since the last call. */
@@ -558,8 +698,8 @@ export class CTraderMarket {
   stop(): void {
     this.stopped = true;
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
-    this.client?.close();
-    this.client = null;
+    if (this.retry) clearTimeout(this.retry);
+    this.drop();
   }
 }
 

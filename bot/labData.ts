@@ -1,5 +1,7 @@
-import { aggregate, type Candle, type Timeframe } from '../src/core/candles';
-import { marketDatasets } from '../src/core/datasets';
+import { aggregate, TF_MS, type Candle, type Timeframe } from '../src/core/candles';
+import type { CsvImport } from '../src/core/csv';
+import { MAX_HOLE, MAX_MISSING, seriesProblem } from '../src/core/dataQuality';
+import { csvDataset, marketDatasets, ratesFromData } from '../src/core/datasets';
 import type { Dataset } from '../src/core/lab';
 import type { MidLookup } from '../src/core/rates';
 
@@ -23,6 +25,8 @@ export interface LabSources {
   mid: MidLookup;
   market: { label: string; real: boolean; series(symbol: string, tf: Timeframe): readonly Candle[] };
   ctrader: { label: string; researchReady: boolean; research: Readonly<Record<string, Candle[]>> } | null;
+  /** A broker is configured and not connected: nothing here comes from the prices the bot will trade on. */
+  waiting?: boolean;
   /** Reads the price files in the history folder (slow, so only called when needed). */
   files: () => { datasets: Dataset[]; names: string[] };
 }
@@ -30,7 +34,8 @@ export interface LabSources {
 /**
  * Best source first: years of the broker's own hourly bars (the prices the bot trades on), then
  * the price files, then the broker's shorter live series, then the simulator. With cTrader
- * connected, everything but its own long history is provisional.
+ * connected, everything but its own long history is provisional. While the bot still waits for
+ * its broker, everything is.
  */
 export function chooseLabData(s: LabSources): LabData {
   const { tf, universe, mid, market, ctrader } = s;
@@ -45,14 +50,68 @@ export function chooseLabData(s: LabSources): LabData {
       labData: 'sim',
     };
   }
-  const provisional = ctrader !== null;
-  const prefix = provisional ? 'temporary until the cTrader history is loaded: ' : '';
+  const waiting = !!s.waiting;
+  const provisional = ctrader !== null || waiting;
+  const prefix = waiting ? 'temporary until the broker is connected: ' : provisional ? 'temporary until the cTrader history is loaded: ' : '';
   const files = s.files();
   if (files.datasets.length) {
     return { datasets: files.datasets, kind: 'real', label: `${prefix}real data: ${files.names.join(', ')}`, source: 'files', provisional, labData: 'csv' };
   }
+  if (waiting) return { datasets: [], kind: 'real', label: `${prefix}no prices`, source: 'none', provisional, labData: 'sim' };
   const datasets = marketDatasets((x, t) => market.series(x, t), tf, universe, mid);
   return market.real
     ? { datasets, kind: 'real', label: `${prefix}${market.label} ${tf}, ${datasets.length} pairs (real prices)`, source: `live ${tf} · ${market.label}`, provisional, labData: 'sim' }
     : { datasets, kind: 'sim', label: `simulated ${tf}, ${datasets.length} pairs`, source: `simulated ${tf}`, provisional, labData: 'sim' };
+}
+
+/**
+ * The price files as data for the lab: one file per pair, in the lab's timeframe. A file that
+ * would give scores that mean nothing is left out, with the reason: bars that are longer than
+ * the lab's, a second file of the same pair, or bars that can't be right (see seriesProblem).
+ */
+export function fileDatasets(
+  files: readonly { name: string; csv: CsvImport }[],
+  tf: Timeframe,
+  mid: MidLookup,
+  now: number,
+): { datasets: Dataset[]; names: string[]; skipped: { name: string; why: string }[] } {
+  const skipped: { name: string; why: string }[] = [];
+  const usable: { name: string; csv: CsvImport }[] = [];
+  for (const { name, csv } of files) {
+    const skip = (why: string) => void skipped.push({ name, why });
+    if (!(csv.barMs > 0) || csv.barMs > TF_MS[tf] || TF_MS[tf] % csv.barMs !== 0) {
+      skip(`its bars of ${Math.round(csv.barMs / 60_000)} minutes can't be used for ${tf}`);
+      continue;
+    }
+    const candles = csv.barMs === TF_MS[tf] ? csv.candles : aggregate(csv.candles, tf);
+    const problem = seriesProblem(candles, tf, { maxHole: MAX_HOLE, maxMissing: MAX_MISSING, now, maxAhead: 24 * 3_600_000 });
+    if (problem) {
+      skip(problem);
+      continue;
+    }
+    const last = (c: CsvImport) => c.candles[c.candles.length - 1].t;
+    const twin = csv.symbol ? usable.findIndex((x) => x.csv.symbol === csv.symbol) : -1;
+    const next = { name, csv: { ...csv, candles } };
+    if (twin < 0) usable.push(next);
+    else if (last(csv) > last(usable[twin].csv)) {
+      skipped.push({ name: usable[twin].name, why: `${name} has newer bars of ${csv.symbol}` });
+      usable[twin] = next;
+    } else skip(`${usable[twin].name} already has bars of ${csv.symbol}`);
+  }
+  // Conversion rates from the files themselves, so the same files always give the same scores.
+  const rate = ratesFromData(
+    usable.map(({ csv }) => [csv.symbol, csv.candles] as const),
+    mid,
+  );
+  const datasets: Dataset[] = [];
+  const names: string[] = [];
+  for (const { name, csv } of usable) {
+    try {
+      datasets.push(csvDataset(csv, rate));
+      names.push(`${name} (${csv.candles.length} bars)`);
+    } catch (e) {
+      skipped.push({ name, why: e instanceof Error ? e.message : String(e) });
+    }
+  }
+  return { datasets, names, skipped };
 }

@@ -1,9 +1,10 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { soon, StateFile } from '../bot/stateFile';
 import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, parseState, TradingEngine, type AccountState } from '../src/core/account';
+import { load, loadValid, save } from '../src/core/storage';
 import { FakeMarket } from './helpers';
 
 /** The bot's state survives damage: nothing unreadable is overwritten, and nothing bad is written. */
@@ -205,5 +206,46 @@ describe('saving soon after something happened', () => {
     save();
     await new Promise((r) => setImmediate(r));
     expect(seen).toHaveLength(2);
+  });
+});
+
+describe('the account in the browser', () => {
+  const store = new Map<string, string>();
+  beforeEach(() => {
+    store.clear();
+    vi.stubGlobal('localStorage', { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) });
+  });
+  afterEach(() => void vi.unstubAllGlobals());
+
+  it('is used when it is valid, and there is nothing to keep when there is none', () => {
+    expect(loadValid('account', parseState)).toEqual({ value: null, kept: false });
+    save('account', account(123));
+    expect(loadValid('account', parseState)).toMatchObject({ value: { balance: 123 }, kept: false });
+    expect([...store.keys()]).toEqual(['neonfx:account']);
+  });
+
+  it.each([
+    ['cut off', '{"version":1,"bal'],
+    ['with a balance that went wrong', JSON.stringify({ ...freshState(), balance: NaN })],
+    ['null', 'null'],
+    ['empty', ''],
+  ])('%s: is kept as it was when a new one takes its place', (_name, text) => {
+    store.set('neonfx:account', text);
+    expect(loadValid('account', parseState)).toEqual({ value: null, kept: true });
+    save('account', account(5));
+    expect(load<AccountState>('account')?.balance).toBe(5);
+    expect(store.get('neonfx:account-unreadable')).toBe(text);
+  });
+
+  it('does not stop the page when the storage is blocked or a check throws', () => {
+    store.set('neonfx:account', '{}');
+    const broken = () => {
+      throw new Error('bad');
+    };
+    expect(loadValid('account', broken)).toEqual({ value: null, kept: true });
+    vi.stubGlobal('localStorage', { getItem: broken, setItem: broken });
+    expect(loadValid('account', parseState)).toEqual({ value: null, kept: false });
+    vi.stubGlobal('localStorage', { getItem: () => '{}', setItem: broken });
+    expect(loadValid('account', parseState)).toEqual({ value: null, kept: false });
   });
 });

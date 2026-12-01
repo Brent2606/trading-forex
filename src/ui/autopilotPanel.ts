@@ -1,3 +1,4 @@
+import { EXTRA_CHECK } from '../core/evidence';
 import { liveMean, MIN_TESTED_BEFORE_DEPLOY, type Autopilot, type AutopilotConfig, type Deployment } from '../core/autopilot';
 import { bucketStart, TF_MS, type Timeframe } from '../core/candles';
 import { csvDataset, marketDatasets } from '../core/datasets';
@@ -235,7 +236,7 @@ export function initAutopilotPanel(app: App, ap: Autopilot, lab: LabClient): Aut
       })
       .join('');
     $('ap-hof').innerHTML =
-      `<thead><tr><th>#</th><th>Strategy</th><th class="r" title="First 60% of history: what evolution optimises">Train</th><th class="r" title="Next 20%: ranks the leaderboard">Valid</th><th class="r" title="Last 20%: never used for ranking">Holdout</th><th class="r" title="Pairs profitable out-of-sample (robust needs 60%)">Pairs +</th><th class="r">Score</th><th></th></tr></thead>` +
+      `<thead><tr><th>#</th><th>Strategy</th><th class="r" title="First 60% of history: what evolution optimises">Train</th><th class="r" title="Next 20%: ranks the leaderboard">Valid</th><th class="r" title="${EXTRA_CHECK}">Extra check</th><th class="r" title="Pairs profitable out-of-sample (robust needs 60%)">Pairs +</th><th class="r">Score</th><th></th></tr></thead>` +
       `<tbody>${rows || '<tr><td colspan="8" class="dim">No strategy has passed the first filters yet. The lab keeps searching.</td></tr>'}</tbody>`;
   }
 

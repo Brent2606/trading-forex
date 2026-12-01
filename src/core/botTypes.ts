@@ -1,5 +1,7 @@
-import type { AccountState, GuardSettings, OrderRequest } from './account';
+import type { AccountState, GuardSettings, OpenRisk, OrderRequest } from './account';
+import type { Evidence } from './evidence';
 import type { TradeNote } from './explain';
+import type { HealthItem, HealthState } from './health';
 import type { Quote } from './rates';
 
 /** A candle as a compact array: [time, open, high, low, close, volume]. */
@@ -11,6 +13,8 @@ export interface MarketDump {
   label: string;
   real: boolean;
   open: boolean;
+  /** Why trading is not possible, when the market is not simply closed (missing in older bots). */
+  closed?: string | null;
   quotes: Quote[];
   /** Hourly and minute history per pair; the terminal aggregates the other timeframes. */
   candles: Record<string, { H1: CandleRow[]; M1: CandleRow[] }>;
@@ -22,6 +26,8 @@ export interface LiveDump {
   label: string;
   real: boolean;
   open: boolean;
+  /** Why trading is not possible, when the market is not simply closed (missing in older bots). */
+  closed?: string | null;
   quotes: Quote[];
   /** The bot's account; `history` holds only the trades after index `historyFrom`. */
   state: AccountState;
@@ -59,6 +65,14 @@ export interface BotStatus {
   uptimeSec: number;
   feed: string;
   marketOpen: boolean;
+  /** Why trading is not possible, when the market is not simply closed. */
+  closedReason?: string | null;
+  /** When the last price came in (UTC ms, 0 = none yet). */
+  lastPrice?: number;
+  /** What the bot checks about itself, and the worst of it (missing in older bots, and so not known). */
+  health?: { state: HealthState; items: HealthItem[] };
+  /** What is lost when every open position is stopped out now. */
+  risk?: OpenRisk;
   equityHistory: [number, number][];
   account: {
     balance: number;
@@ -77,9 +91,28 @@ export interface BotStatus {
     enabled: boolean;
     mode: string;
     timeframe: string;
-    deployments: { strategy: string; status: string; note: string; liveTrades: number; avgR: number; net: number; riskPct: number }[];
-    lessons: { lesson: string; status: string; detail: string }[];
+    deployments: {
+      strategy: string;
+      status: string;
+      note: string;
+      liveTrades: number;
+      avgR: number;
+      net: number;
+      riskPct: number;
+      /** Three separate things: the average R per trade that history promised when it was chosen, ... */
+      expectedR?: number;
+      /** ... what a backtest with the prices and costs of now says (null while there is none), ... */
+      backtestR?: number | null;
+      /** ... and, above, what the paper trades show: `avgR` over `liveTrades`. */
+    }[];
+    /** `check`: the last check against history (missing when there was none on known data). */
+    lessons: { lesson: string; status: string; detail: string; check?: { at: number; result: string; current: boolean } }[];
     counters: Record<string, number>;
+    /** Benched on their own results: they don't come back. */
+    benched?: number;
+    lastSwap?: { at: number; out: string; in: string; note: string } | null;
+    /** The last time the autopilot looked for a swap, and what came of it. */
+    swapLook?: { at: number; swapped: boolean; reason: string } | null;
   };
   lab: {
     running: boolean;
@@ -94,7 +127,13 @@ export interface BotStatus {
     provisional?: boolean;
     /** Rules still waiting for a new score after a change of prices. */
     retest?: number;
-    best: { strategy: string; score: number; trainR: number; validR: number; holdoutR: number; pairsPositive: string; robust: boolean }[];
+    /** Rules on the leaderboard that passed the checks on the validation data, and those that also passed the extra check. */
+    validated?: number;
+    robust?: number;
+    /** What the results say after so many tries (see evidenceOf). */
+    evidence?: Evidence;
+    /** `why`: why it does not trade ('' when it does). `holdoutT`: its t-value on the last part of the data. */
+    best: { strategy: string; score: number; trainR: number; validR: number; holdoutR: number; pairsPositive: string; robust: boolean; holdoutT?: number; why?: string }[];
   };
   broker: { connected: boolean; label: string; mirror: boolean; nav: number | null; openTrades: number; error: string } | null;
   log: string[];

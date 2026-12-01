@@ -10,10 +10,12 @@
  * simulator. Real-money accounts are deliberately not supported.
  */
 import type { ClosedTrade, Position, TradingEngine } from '../src/core/account';
-import { aggregate, applyTick, TIMEFRAMES, type Candle, type Timeframe } from '../src/core/candles';
+import type { Candle, Timeframe } from '../src/core/candles';
 import { ACCOUNT_CCY, CURRENCIES, getInstrument, INSTRUMENTS, type Ccy } from '../src/core/instruments';
 import { convert, type MidLookup, type Quote } from '../src/core/rates';
 import { isFxOpen } from '../src/core/time';
+import { addPrice, buildSeries, lastBarBefore, repairSeries, type PairSeries } from './bars';
+import { brokerClosedReason, type BotMarket } from './feed';
 
 export const OANDA_PRACTICE = 'https://api-fxpractice.oanda.com';
 const OANDA_LIVE_HOSTS = ['api-fxtrade.oanda.com', 'stream-fxtrade.oanda.com'];
@@ -144,40 +146,43 @@ export class OandaClient {
 // Real-price market: OANDA quotes and candles behind the simulator's interface.
 // ---------------------------------------------------------------------------
 
-export class OandaMarket {
+/** After this long without an answer the bars may miss prices: they are fetched again. */
+const MISSED = 60_000;
+/** Time between attempts to fetch them. */
+const REPAIR_EVERY = 60_000;
+
+export class OandaMarket implements BotMarket {
   readonly label = 'OANDA practice · real prices';
   readonly real = true;
   time = Date.now();
   error = '';
-  readonly candles: Record<string, Record<Timeframe, Candle[]>> = {};
+  readonly candles: Record<string, PairSeries> = {};
   private readonly quotes: Record<string, Quote> = {};
   private tradeable = false;
   private lastOk = 0;
   private fresh = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private failures = 0;
+  /** When the prices stopped, while the bars since then are still to be fetched (0 = none are). */
+  private missedFrom = 0;
+  private repairing = false;
+  private nextRepair = 0;
 
   private constructor(
     private readonly client: OandaClient,
     private readonly account: string,
     private readonly log: (m: string) => void,
+    private readonly m1Bars: number,
   ) {}
 
   /** Loads ~5000 hourly and 1440 minute bars per pair, then the current prices. */
   static async create(client: OandaClient, account: string, log: (m: string) => void, h1 = 5000, m1 = 1440): Promise<OandaMarket> {
-    const m = new OandaMarket(client, account, log);
+    const m = new OandaMarket(client, account, log, m1);
     for (const inst of INSTRUMENTS) {
       const hours = await client.candles(toOanda(inst.symbol), 'H1', h1);
       const minutes = await client.candles(toOanda(inst.symbol), 'M1', m1);
       if (hours.length < 300) throw new OandaError(`OANDA returned only ${hours.length} hourly bars for ${inst.symbol}`, 0);
-      m.candles[inst.symbol] = {
-        M1: minutes,
-        M5: aggregate(minutes, 'M5'),
-        M15: aggregate(minutes, 'M15'),
-        H1: hours,
-        H4: aggregate(hours, 'H4'),
-        D1: aggregate(hours, 'D1'),
-      };
+      m.candles[inst.symbol] = buildSeries(hours, minutes);
     }
     await m.poll();
     if (!Object.keys(m.quotes).length) throw new OandaError(m.error || 'No prices from OANDA', 0);
@@ -194,9 +199,50 @@ export class OandaMarket {
     return this.candles[symbol][tf];
   }
 
-  /** Trading allowed only on fresh, tradeable prices during market hours. */
+  get lastPrice(): number {
+    return this.lastOk;
+  }
+
+  /** OANDA answered in the last 15 seconds. */
+  get online(): boolean {
+    return Date.now() - this.lastOk < 15_000;
+  }
+
+  /** Trading allowed only on fresh, tradeable prices and complete bars during market hours. */
   isOpen(): boolean {
-    return this.tradeable && Date.now() - this.lastOk < 15_000 && isFxOpen(Date.now());
+    return this.tradeable && this.online && !this.missedFrom && isFxOpen(Date.now());
+  }
+
+  closedReason(): string | null {
+    return brokerClosedReason('OANDA', { connected: this.online, repairing: this.missedFrom > 0, fresh: this.tradeable });
+  }
+
+  /**
+   * Fetches the bars since the prices stopped, for every pair, and only then puts them in place.
+   * When that fails the hole stays known, trading waits, and it is tried again.
+   */
+  private async repair(): Promise<void> {
+    if (this.repairing || Date.now() < this.nextRepair) return;
+    this.repairing = true;
+    this.nextRepair = Date.now() + REPAIR_EVERY;
+    try {
+      const fixed: { symbol: string; hours: Candle[]; minutes: Candle[] }[] = [];
+      for (const { symbol } of INSTRUMENTS) {
+        const from = lastBarBefore(this.candles[symbol].H1, this.missedFrom);
+        const count = Math.min(5000, Math.ceil((Date.now() - from) / 3_600_000) + 1);
+        const hours = (await this.client.candles(toOanda(symbol), 'H1', count)).filter((c) => c.t >= from);
+        if (hours[0]?.t !== from) throw new OandaError(`OANDA returned no ${symbol} bar of ${new Date(from).toISOString()}`, 0);
+        fixed.push({ symbol, hours, minutes: await this.client.candles(toOanda(symbol), 'M1', this.m1Bars) });
+      }
+      // Prices are asked for every second, so those in use are newer than the bars.
+      for (const x of fixed) this.candles[x.symbol] = repairSeries(this.candles[x.symbol], x.hours, x.minutes, true);
+      this.log(`OANDA: the bars missed since ${new Date(this.missedFrom).toISOString()} are in`);
+      this.missedFrom = 0;
+    } catch (e) {
+      this.log(`OANDA: the missed bars could not be fetched (${e instanceof Error ? e.message : String(e)}); trying again in a minute`);
+    } finally {
+      this.repairing = false;
+    }
   }
 
   start(intervalMs = 1000): void {
@@ -233,12 +279,17 @@ export class OandaMarket {
         const prev = this.quotes[symbol];
         this.quotes[symbol] = { symbol, bid, ask, mid: (bid + ask) / 2, spread: Math.round(((ask - bid) / inst.pip) * 10) / 10, t };
         if (!prev || prev.t !== t) {
-          for (const tf of TIMEFRAMES) applyTick(this.candles[symbol][tf], t, bid, tf, prev && prev.bid !== bid ? 1 : 0);
+          addPrice(this.candles[symbol], t, bid, prev && prev.bid !== bid ? 1 : 0);
         }
       }
       this.tradeable = tradeable;
       this.time = Date.now();
+      if (this.lastOk && this.time - this.lastOk >= MISSED && !this.missedFrom) {
+        this.missedFrom = this.lastOk;
+        this.nextRepair = 0;
+      }
       this.lastOk = this.time;
+      if (this.missedFrom) void this.repair();
       this.fresh = true;
       if (this.failures > 2) this.log('OANDA prices are flowing again');
       this.failures = 0;
