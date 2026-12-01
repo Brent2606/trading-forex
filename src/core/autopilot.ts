@@ -1,10 +1,10 @@
 import type { ClosedTrade, Position, TradingEngine } from './account';
-import type { Candle, Timeframe } from './candles';
+import { TF_MS, type Candle, type Timeframe } from './candles';
 import { atr } from './indicators';
 import { explainEntry, rebuildEntry, type TradeNote } from './explain';
 import { ALL_SESSIONS, computeFeatures, contextAt, describeGenome, similarSignal, SESSION_NAMES, signalAt, VOL_NAMES, type Genome, type TradeContext } from './genome';
 import { findInstrument, getInstrument, INSTRUMENTS, lotsToUnits } from './instruments';
-import { dataOf, type Evaluation } from './lab';
+import { dataOf, gateMisses, type Evaluation, type LessonCheck } from './lab';
 import { pipValuePerLot, type MidLookup, type Quote } from './rates';
 import { lotsForRisk } from './risk';
 
@@ -52,6 +52,26 @@ export interface LiveStats {
   maxDdR: number;
 }
 
+/**
+ * What a strategy's paper results are held against after the score settings (such as the
+ * commission) changed: a promise made with the settings of now, and the trades since then.
+ */
+export interface Basis {
+  /** The settings both are made with (see settingsIdentity). */
+  settings: string;
+  /** Mean result per validation trade; null until the lab has scored the strategy with these settings. */
+  valMeanR: number | null;
+  /** Paper trades closed with these settings, since the last change of status. */
+  live: LiveStats;
+}
+
+/**
+ * A strategy that trades. Three things are kept apart:
+ *
+ *   `expected`          what history promised when it was chosen; never changed afterwards
+ *   Autopilot.current   what a backtest says now, on the data and settings in use; not saved
+ *   `live`, `stage`     what it really did in the paper account
+ */
 export interface Deployment {
   id: string;
   genome: Genome;
@@ -63,6 +83,10 @@ export interface Deployment {
    * deployed before this was recorded: its old score then compares with nothing.
    */
   scoredOn?: string;
+  /** The score settings `expected` was made with (see settingsIdentity). Missing when not known. */
+  settings?: string;
+  /** Only after the score settings changed: see Basis. */
+  basis?: Basis;
   since: number;
   status: 'probation' | 'active' | 'benched';
   note: string;
@@ -98,6 +122,20 @@ export interface Lesson {
   status: 'pending' | 'active' | 'rejected' | 'expired';
   createdAt: number;
   detail: string;
+  /**
+   * The last check against history: on which prices and settings, and what came of it. History
+   * of other prices or settings is no evidence for now, so the lesson is then checked again
+   * (recheckLessons). Missing when it was never checked that way.
+   */
+  check?: { on: string; at: number; result: 'confirmed' | 'refuted' | 'unclear'; detail: string };
+}
+
+/** The last swap that was made. */
+export interface SwapRecord {
+  at: number;
+  out: string;
+  in: string;
+  note: string;
 }
 
 export interface AutopilotState {
@@ -115,6 +153,8 @@ export interface AutopilotState {
   counters: { signals: number; orders: number; rejected: number; skipped: number; vetoed: number };
   /** Last time a probation strategy was swapped for a stronger candidate. */
   lastSwap: number;
+  /** What that swap was. Missing when it was made before this was recorded. */
+  swapped?: SwapRecord;
 }
 
 export type ApLogKind = 'ok' | 'warn' | 'err' | 'info';
@@ -125,9 +165,19 @@ export interface AutopilotDeps {
   quote(symbol: string): Quote | undefined;
   mid: MidLookup;
   now(): number;
-  /** Tests a lesson against historical data. */
-  validate(lesson: Lesson, genomes: Genome[]): Promise<{ ok: boolean; detail: string }>;
+  /** Tests a lesson against historical data. `on`: the prices and settings it was tested with. */
+  validate(lesson: Lesson, genomes: Genome[]): Promise<LessonCheck & { on?: string }>;
   log(msg: string, kind: ApLogKind): void;
+  /**
+   * The score settings in use (LabStats.settingsId), undefined while they are not known. When
+   * this is left out altogether, they are taken to be always the same.
+   */
+  settings?(): string | undefined;
+  /**
+   * Open new trades only when the next bar has just begun, as the backtest does. After a
+   * restart or a gap in the prices the signal of the last bar may be long past.
+   */
+  punctual?: boolean;
 }
 
 export const DEFAULT_AUTOPILOT: AutopilotConfig = {
@@ -145,6 +195,10 @@ export const DEFAULT_AUTOPILOT: AutopilotConfig = {
 };
 
 const COUNTABLE = new Set(['sl', 'tp', 'trail', 'signal', 'stopout', 'guard']);
+/** With `punctual`: a new trade opens within this share of the bar, or not at all. */
+const ENTRY_WINDOW = 0.25;
+/** A lesson check that gave no answer is not asked for again before this time has passed. */
+const RECHECK_AFTER = 3_600_000;
 const JOURNAL_CAP = 600;
 const NOTES_CAP = 800;
 const LESSON_TTL = 21 * 86_400_000;
@@ -179,14 +233,12 @@ export function scoreToBeat(score: number): number {
  * True when a candidate's score is clearly better than a strategy's score on the same data: at
  * or above scoreToBeat(score). Never with a lower or an equal score.
  *
- * Scores that are not ordinary numbers: a strategy that gets no score at all (−Infinity) makes
- * room for any candidate that has one; a candidate without a score replaces nothing; and what
- * is not a number compares with nothing.
+ * It takes two ordinary numbers. No score (−Infinity) is not a bad score: it means that there
+ * is nothing to compare, so a candidate never beats a strategy without one, and a candidate
+ * without one beats nothing.
  */
 export function clearlyBetter(candidate: number, score: number): boolean {
-  if (!Number.isFinite(candidate)) return false;
-  if (score === -Infinity) return true;
-  return Number.isFinite(score) && candidate >= scoreToBeat(score);
+  return Number.isFinite(candidate) && Number.isFinite(score) && candidate >= scoreToBeat(score);
 }
 
 export function emptyLive(): LiveStats {
@@ -301,6 +353,17 @@ export class Autopilot {
    * loaded from a saved state was scored by an earlier run, whose costs may have been others.
    */
   private readonly deployedThisRun = new Set<string>();
+  /** What a backtest says now about the strategies that trade, and the settings it was made with. */
+  private now = new Map<string, Evaluation>();
+  private nowWith: string | undefined;
+  /** Why the last look for a swap changed nothing, or what it changed (for the dashboard). */
+  swapLook: { at: number; swapped: boolean; reason: string } | null = null;
+  /** What a candidate had to score at that look, and against which strategy. */
+  private swapBar: { needed: number; desc: string } | null = null;
+  /** Lessons that are being checked against history now. */
+  private readonly checking = new Set<string>();
+  private rechecking = false;
+  private recheckAfter = 0;
   private learning: Promise<void> | null = null;
   private rerun = false;
 
@@ -315,6 +378,14 @@ export class Autopilot {
 
   liveDeployments(): Deployment[] {
     return this.state.deployments.filter((d) => d.status !== 'benched');
+  }
+
+  /**
+   * What a backtest says about a strategy on the data and settings in use now. Null while the
+   * lab has no such score, so an old result is never shown or used as one of now.
+   */
+  current(d: Deployment): Evaluation | null {
+    return (this.nowWith === this.deps.settings?.() && this.now.get(d.id)) || null;
   }
 
   /** Money risked per trade (% of equity) for a deployment. */
@@ -343,8 +414,10 @@ export class Autopilot {
    * (Lab.watched). They let a candidate be compared with such a strategy on the same prices.
    */
   sync(hof: readonly Evaluation[], tested = Infinity, scored: readonly Evaluation[] = []): void {
-    if (tested < MIN_TESTED_BEFORE_DEPLOY) return;
     const st = this.state;
+    this.now = new Map(scored.map((e) => [e.id, e]));
+    this.nowWith = this.deps.settings?.();
+    if (tested < MIN_TESTED_BEFORE_DEPLOY) return;
     this.retireBenched();
     const live = this.liveDeployments();
     let free = this.config.maxDeployments - live.length;
@@ -393,19 +466,53 @@ export class Autopilot {
     return beside.filter((x) => x.strategy === g.strategy).length < perFamily;
   }
 
+  /**
+   * What a rule did in the paper account before, as far back as the journal goes. A rule that
+   * comes back keeps it: otherwise its losses would be forgotten every time it was swapped out.
+   */
+  private recordOf(id: string): LiveStats {
+    const live = emptyLive();
+    for (const j of this.state.journal) if (j.dep === id) addLive(live, j.r, j.net);
+    return live;
+  }
+
+  /**
+   * Why a rule on the leaderboard does not trade now, or '' when it does (for the dashboard).
+   * It follows the same steps as sync() and maybeSwap().
+   */
+  whyNot(e: Evaluation): string {
+    const live = this.liveDeployments();
+    if (live.some((d) => d.id === e.id)) return '';
+    if (this.state.blacklist.includes(e.id)) return 'Benched before, on its own results';
+    if (this.state.deployments.some((d) => d.id === e.id)) return 'Leaving: waits for its position to close';
+    const missed = gateMisses(e);
+    if (!e.validated) return `Not validated: ${missed.validated.join('; ') || 'checks on history not passed'}`;
+    if (this.config.mode === 'strict' && !e.robust) return `Strict mode also asks for the last check: ${missed.robust.join('; ') || 'not passed'}`;
+    const twin = live.find((d) => similarSignal(d.genome, e.genome));
+    if (twin) return `The same bet as ${twin.desc}`;
+    if (!this.fits(e.genome, live.map((d) => d.genome))) return 'Its family already has its share of the places';
+    if (live.length < this.config.maxDeployments) return 'A place is free: it is among the next to be chosen';
+    if (!this.swapBar) return 'All places are taken, and no strategy can make room now';
+    return e.score >= this.swapBar.needed
+      ? `Strong enough to replace ${this.swapBar.desc}; at most one is replaced every ten minutes`
+      : `All places are taken: it takes a score of ${this.swapBar.needed.toFixed(2)} to replace ${this.swapBar.desc}`;
+  }
+
   /** Puts a rule to work on probation. The caller has made sure that it fits and that there is a place. */
   private deploy(e: Evaluation): Deployment {
+    const settings = this.deps.settings?.();
     const d: Deployment = {
       id: e.id,
       genome: e.genome,
       desc: describeGenome(e.genome),
       expected: { valMeanR: e.val.meanR, holdMeanR: e.hold.meanR, score: e.score, robust: e.robust },
       scoredOn: dataOf(e),
+      ...(settings === undefined ? {} : { settings }),
       since: this.deps.now(),
       status: 'probation',
       stage: emptyLive(),
       note: e.robust ? 'Passed every historical test; now proving itself live' : 'Validated in history, not on the holdout; small risk',
-      live: emptyLive(),
+      live: this.recordOf(e.id),
     };
     this.state.deployments.push(d);
     this.deployedThisRun.add(d.id);
@@ -421,11 +528,19 @@ export class Autopilot {
    * for the strategy on that data (`scored`). Failing that, it is the score the strategy was
    * deployed with, but only when that was in this run and on the same data: then nothing it was
    * made of has changed. A score from other data, or from an earlier run, is never used.
+   *
+   * A strategy with too few validation trades for a score is compared on the same measure over
+   * the trades it has (Evaluation.estimate, with `trades`). So one trade more or less hardly
+   * changes the comparison. With too few trades even for that there is nothing to compare.
    */
-  private scoreOn(d: Deployment, data: string, scored: readonly Evaluation[]): number | null {
+  private scoreOn(d: Deployment, data: string, scored: readonly Evaluation[]): { score: number; trades?: number } | null {
     const now = scored.find((e) => e.id === d.id && dataOf(e) === data);
-    if (now) return now.score;
-    return this.deployedThisRun.has(d.id) && d.scoredOn === data ? d.expected.score : null;
+    if (now) {
+      if (Number.isFinite(now.score)) return { score: now.score };
+      return now.estimate !== undefined && Number.isFinite(now.estimate) ? { score: now.estimate, trades: now.val.n } : null;
+    }
+    const then = d.expected.score;
+    return this.deployedThisRun.has(d.id) && d.scoredOn === data && Number.isFinite(then) ? { score: then } : null;
   }
 
   /**
@@ -441,39 +556,49 @@ export class Autopilot {
   private maybeSwap(eligible: Evaluation[], scored: readonly Evaluation[]): void {
     const now = this.deps.now();
     if (now - this.state.lastSwap < SWAP_EVERY) return;
+    const look = (reason: string, swapped = false) => void (this.swapLook = { at: now, swapped, reason });
+    this.swapBar = null;
     const live = this.liveDeployments();
     // More strategies than places (the limit was lowered): a strategy that left would not be replaced.
-    if (live.length > this.config.maxDeployments) return;
+    if (live.length > this.config.maxDeployments) return look('There are more strategies than places, so none is replaced');
+    if (!eligible.length) return look('The leaderboard has no candidate now');
     const untested = live.filter((d) => d.status === 'probation' && d.live.n < 5 && this.openOf(d.id).length === 0);
+    if (!untested.length) return look('No strategy can make room: each has traded five times, is active or has an open position');
     for (const candidate of eligible) {
       if (live.some((d) => similarSignal(d.genome, candidate.genome) && d.live.n >= 5)) continue;
       const data = dataOf(candidate);
       const comparable = untested
-        .map((d) => ({ d, score: this.scoreOn(d, data, scored) }))
-        .filter((x): x is { d: Deployment; score: number } => x.score !== null)
-        .sort((a, b) => (a.score < b.score ? -1 : a.score > b.score ? 1 : 0));
+        .map((d) => ({ d, by: this.scoreOn(d, data, scored) }))
+        .filter((x): x is { d: Deployment; by: { score: number; trades?: number } } => x.by !== null)
+        .sort((a, b) => a.by.score - b.by.score);
       if (!comparable.length) {
-        if (untested.length && this.heldOn !== data) {
+        const known = untested.some((d) => scored.some((e) => e.id === d.id && dataOf(e) === data));
+        const why = known ? 'have too few trades in history for a fair comparison' : 'have no score on the prices in use yet';
+        if (this.heldOn !== data) {
           this.heldOn = data;
-          this.deps.log(`AUTOPILOT holds back a swap: ${untested.length} strategies on probation have no score on the prices in use yet`, 'info');
+          this.deps.log(`AUTOPILOT holds back a swap: ${untested.length} strategies on probation ${why}`, 'info');
         }
-        return;
+        return look(`${untested.length} strategies on probation ${why}`);
       }
-      const { d: replaceable, score } = comparable[0];
+      const { d: replaceable, by } = comparable[0];
       // Could the candidate trade beside the strategies that stay? If not, it replaces nothing.
       const staying = live.filter((d) => d !== replaceable).map((d) => d.genome);
       if (!this.fits(candidate.genome, staying)) continue;
-      if (!clearlyBetter(candidate.score, score)) return;
+      if (!clearlyBetter(candidate.score, by.score)) {
+        this.swapBar = { needed: scoreToBeat(by.score), desc: replaceable.desc };
+        return look(`The best candidate scores ${candidate.score.toFixed(2)}; it takes ${this.swapBar.needed.toFixed(2)} to replace ${replaceable.desc} (${by.score.toFixed(2)})`);
+      }
+      const scores = `score ${candidate.score.toFixed(2)} vs ${by.score.toFixed(2)}`;
       replaceable.status = 'benched';
-      replaceable.note = Number.isFinite(score)
-        ? `Replaced by a stronger candidate (score ${candidate.score.toFixed(2)} vs ${score.toFixed(2)})`
-        : `Replaced by a stronger candidate (score ${candidate.score.toFixed(2)}; this one no longer gets a score on the same prices)`;
+      replaceable.note = `Replaced by a stronger candidate (${scores}${by.trades === undefined ? '' : `, estimated from ${by.trades} validation trades`})`;
       this.state.lastSwap = now;
       this.deps.log(`AUTOPILOT upgrade: ${replaceable.desc} makes room for a stronger candidate`, 'info');
       this.retireBenched();
-      this.deploy(candidate);
-      return;
+      const came = this.deploy(candidate);
+      this.state.swapped = { at: now, out: replaceable.desc, in: came.desc, note: replaceable.note };
+      return look(replaceable.note, true);
     }
+    look('No candidate fits beside the strategies that stay (the same bet, or a full family)');
   }
 
   private openOf(depId: string): Position[] {
@@ -501,11 +626,14 @@ export class Autopilot {
       this.state.lastBar[key] = closed.t;
       // On first sight, just remember the bar: acting on an old bar would enter late.
       if (seen === undefined || !live.length) continue;
-      this.onBar(symbol, series.slice(Math.max(0, series.length - 1 - SLICE), series.length - 1), live);
+      const age = this.deps.now() - series[series.length - 1].t;
+      const late = !!this.deps.punctual && age > TF_MS[c.tf] * ENTRY_WINDOW;
+      this.onBar(symbol, series.slice(Math.max(0, series.length - 1 - SLICE), series.length - 1), live, late ? age : 0);
     }
   }
 
-  private onBar(symbol: string, slice: Candle[], live: Deployment[]): void {
+  /** `late`: how long ago the bar after this one began, when that is too long to open a trade (else 0). */
+  private onBar(symbol: string, slice: Candle[], live: Deployment[], late = 0): void {
     const inst = getInstrument(symbol);
     const f = computeFeatures(slice);
     const i = slice.length - 1;
@@ -526,6 +654,11 @@ export class Autopilot {
       }
       if (!side) continue;
       this.state.counters.signals++;
+      if (late) {
+        this.state.counters.skipped++;
+        this.deps.log(`AUTOPILOT skipped ${side.toUpperCase()} ${symbol}: the moment to enter was ${Math.round(late / 60_000)} minutes ago`, 'info');
+        continue;
+      }
       const ctx = contextAt(f, slice, i, side, q.spread > inst.spread * 1.5);
       const veto = this.state.lessons.find((l) => l.status === 'active' && lessonMatches(l.key, ctx));
       if (veto) {
@@ -667,8 +800,10 @@ export class Autopilot {
     });
     if (this.state.journal.length > JOURNAL_CAP) this.state.journal.splice(0, this.state.journal.length - JOURNAL_CAP);
     if (dep) {
+      const basis = this.basisOf(dep);
       addLive(dep.live, t.r, t.net);
       addLive(dep.stage, t.r, t.net);
+      if (basis) addLive(basis.live, t.r, t.net);
       this.judge(dep);
     }
     if (++this.sinceLearn >= 10) {
@@ -677,7 +812,34 @@ export class Autopilot {
     }
   }
 
-  /** Promotion and benching rules. */
+  /**
+   * The basis for comparing paper results with history, or null when the score settings are
+   * still those the strategy was chosen with: then `expected` and `stage` are that basis.
+   *
+   * With other settings (such as a higher commission) the promise of then says nothing about
+   * the trades of now, and the trades of before the change say nothing about a promise of now.
+   * So from the first look after a change on, only new trades count, against a promise made
+   * with the settings of now. Until there is one, nothing is held against the strategy here.
+   */
+  private basisOf(d: Deployment): Basis | null {
+    if (!this.deps.settings) return null;
+    const settings = this.deps.settings();
+    if (settings === undefined) return { settings: '', valMeanR: null, live: emptyLive() };
+    if (!d.basis && d.settings === settings) return null;
+    if (d.basis?.settings !== settings) {
+      d.basis = { settings, valMeanR: d.settings === settings ? d.expected.valMeanR : null, live: emptyLive() };
+    }
+    if (d.basis.valMeanR === null) {
+      const now = this.current(d);
+      if (now && Number.isFinite(now.estimate ?? now.score)) d.basis.valMeanR = now.val.meanR;
+    }
+    return d.basis;
+  }
+
+  /**
+   * Promotion and benching rules. Benching and promotion go by paper results alone, whatever
+   * history said. Only going back from active to probation compares the two (see basisOf).
+   */
   judge(d: Deployment): void {
     if (d.status === 'benched') return;
     const l = d.live;
@@ -700,17 +862,23 @@ export class Autopilot {
       d.status = 'active';
       d.note = `Promoted: +${sMean.toFixed(2)}R average over ${st.n} live trades`;
       d.stage = emptyLive();
+      if (d.basis) d.basis.live = emptyLive();
       this.deps.log(`AUTOPILOT promoted ${d.desc} to full risk (${d.note})`, 'ok');
       return;
     }
-    // Decay: still alive, but live results are clearly below what history promised.
-    if (d.status === 'active' && st.n >= 20) {
-      const sd = Math.sqrt(Math.max((st.sumR2 - st.n * sMean * sMean) / (st.n - 1), 1e-12));
-      const tGap = (sMean - d.expected.valMeanR) / (sd / Math.sqrt(st.n));
+    // Decay: still alive, but live results are clearly below what history promises.
+    const basis = this.basisOf(d);
+    const since = basis ? basis.live : st;
+    const promise = basis ? basis.valMeanR : d.expected.valMeanR;
+    if (d.status === 'active' && promise !== null && since.n >= 20) {
+      const got = liveMean(since);
+      const sd = Math.sqrt(Math.max((since.sumR2 - since.n * got * got) / (since.n - 1), 1e-12));
+      const tGap = (got - promise) / (sd / Math.sqrt(since.n));
       if (tGap <= -2) {
         d.status = 'probation';
-        d.note = `Demoted: live ${sMean.toFixed(2)}R is well below its historical ${d.expected.valMeanR.toFixed(2)}R. Back to small risk`;
+        d.note = `Demoted: live ${got.toFixed(2)}R is well below its historical ${promise.toFixed(2)}R. Back to small risk`;
         d.stage = emptyLive();
+        if (d.basis) d.basis.live = emptyLive();
         this.deps.log(`AUTOPILOT demoted ${d.desc}: ${d.note}`, 'warn');
       }
     }
@@ -737,15 +905,88 @@ export class Autopilot {
     return this.learning;
   }
 
-  private async learnInner(): Promise<void> {
-    const st = this.state;
-    const now = this.deps.now();
-    for (const l of st.lessons) {
-      if (l.status === 'active' && now - l.createdAt > LESSON_TTL) {
+  private expireLessons(): void {
+    for (const l of this.state.lessons) {
+      if (l.status === 'active' && this.deps.now() - l.createdAt > LESSON_TTL) {
         l.status = 'expired';
         this.deps.log(`AUTOPILOT lesson expired, will be re-learned if still true: ${l.label}`, 'info');
       }
     }
+  }
+
+  /**
+   * Checks the lessons in force again when their last check was on other prices or settings
+   * than `on` (LabStats.dataId, once nothing waits for a re-test): that check is no evidence
+   * for now. It also picks up a lesson whose first check was cut off by a restart.
+   *
+   * A lesson stays in force while it is checked, and also when history can't tell. It only goes
+   * when history has enough of these trades and they made money. A check does not make a
+   * lesson last longer: that still goes by the paper trades it was learned from.
+   */
+  async recheckLessons(on: string | undefined): Promise<void> {
+    this.expireLessons();
+    if (!on || this.rechecking || this.deps.now() < this.recheckAfter) return;
+    const due = this.state.lessons.filter((l) => !this.checking.has(l.id) && (l.status === 'pending' || (l.status === 'active' && l.key.f !== 'spread' && l.check?.on !== on)));
+    this.rechecking = true;
+    try {
+      for (const l of due) {
+        if (l.status === 'pending') await this.firstCheck(l);
+        else if (l.status === 'active') await this.recheck(l);
+      }
+    } finally {
+      this.rechecking = false;
+    }
+  }
+
+  private async recheck(l: Lesson): Promise<void> {
+    const res = await this.ask(l);
+    if (l.status !== 'active') return; // it expired meanwhile
+    if (!res.on) {
+      this.recheckAfter = this.deps.now() + RECHECK_AFTER;
+      return;
+    }
+    this.note(l, res);
+    if (res.refuted) {
+      l.status = 'rejected';
+      l.detail = `${l.detail}. Checked again: ${res.detail}`;
+      this.deps.log(`AUTOPILOT drops a lesson: ${l.label}. ${res.detail}`, 'info');
+    }
+  }
+
+  /** Asks for a check against history. An answer without `on` means that it was not checked. */
+  private async ask(l: Lesson): Promise<LessonCheck & { on?: string }> {
+    const genomes = this.liveDeployments().map((d) => d.genome);
+    this.checking.add(l.id);
+    try {
+      return await this.deps.validate(l, genomes.length ? genomes : this.state.retired.slice(0, 3).map((d) => d.genome));
+    } catch (e) {
+      return { ok: false, detail: `Could not check history: ${e instanceof Error ? e.message : String(e)}` };
+    } finally {
+      this.checking.delete(l.id);
+    }
+  }
+
+  private note(l: Lesson, res: LessonCheck & { on?: string }): void {
+    if (res.on) l.check = { on: res.on, at: this.deps.now(), result: res.ok ? 'confirmed' : res.refuted ? 'refuted' : 'unclear', detail: res.detail };
+  }
+
+  /** The check that decides whether a new lesson comes into force. */
+  private async firstCheck(l: Lesson): Promise<void> {
+    if (l.key.f === 'spread') {
+      // History has no spread data: require stronger live evidence instead.
+      const ok = l.t <= -2;
+      this.settle(l, ok, ok ? 'Strong live evidence (history has no spread data)' : 'Not enough live evidence yet');
+      return;
+    }
+    const res = await this.ask(l);
+    this.note(l, res);
+    this.settle(l, res.ok, res.detail);
+  }
+
+  private async learnInner(): Promise<void> {
+    const st = this.state;
+    const now = this.deps.now();
+    this.expireLessons();
     const entries = st.journal.slice(-300);
     if (entries.length < 25) return;
     const keys: LessonKey[] = [
@@ -786,19 +1027,7 @@ export class Autopilot {
       st.lessons.unshift(lesson);
       st.lessons.length = Math.min(st.lessons.length, 20);
       this.deps.log(`AUTOPILOT suspects a pattern: ${lesson.label} (${lesson.detail}). Checking history...`, 'info');
-      if (key.f === 'spread') {
-        // History has no spread data: require stronger live evidence instead.
-        const ok = t <= -2;
-        this.settle(lesson, ok, ok ? 'Strong live evidence (history has no spread data)' : 'Not enough live evidence yet');
-        continue;
-      }
-      const genomes = this.liveDeployments().map((d) => d.genome);
-      try {
-        const res = await this.deps.validate(lesson, genomes.length ? genomes : this.state.retired.slice(0, 3).map((d) => d.genome));
-        this.settle(lesson, res.ok, res.detail);
-      } catch (e) {
-        this.settle(lesson, false, `Could not check history: ${e instanceof Error ? e.message : String(e)}`);
-      }
+      await this.firstCheck(lesson);
     }
   }
 

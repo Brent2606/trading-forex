@@ -32,7 +32,7 @@ import { csvDataset, ratesFromData } from '../src/core/datasets';
 import { escapeHtml, money, moneySigned } from '../src/core/format';
 import type { Genome } from '../src/core/genome';
 import { displaySymbol, FALLBACK_RATES, INSTRUMENTS, unitsToLots } from '../src/core/instruments';
-import { usableBoard, type Dataset, type Evaluation, type LabStats } from '../src/core/lab';
+import { scoreId, usableBoard, type Dataset, type Evaluation, type LabStats, type LessonCheck } from '../src/core/lab';
 import { createLabHost, type LabOut } from '../src/core/labHost';
 import { isValidSnapshot, MarketSim, sanitizeRates, type MarketSeed, type MarketSnapshot } from '../src/core/market';
 import { randomSeed } from '../src/core/rng';
@@ -335,7 +335,7 @@ async function main(): Promise<void> {
   let retested = 0;
   let labRate = 0;
   let req = 0;
-  const pending = new Map<number, (r: { ok: boolean; detail: string }) => void>();
+  const pending = new Map<number, (r: LessonCheck & { on?: string }) => void>();
   const labIn = createLabHost((m: LabOut) => {
     if (m.type === 'progress') {
       hof = m.hof;
@@ -349,7 +349,7 @@ async function main(): Promise<void> {
         retested = 0;
       }
     } else {
-      pending.get(m.req)?.({ ok: m.ok, detail: m.detail });
+      pending.get(m.req)?.({ ok: m.ok, detail: m.detail, refuted: m.refuted, on: m.on });
       pending.delete(m.req);
     }
   });
@@ -426,9 +426,11 @@ async function main(): Promise<void> {
         pending.set(id, resolve);
         labIn({ type: 'validate', req: id, lesson, genomes });
       }),
+    settings: () => labStats?.settingsId,
+    punctual: true,
     log: (msg, kind) => {
       log(msg, kind);
-      if (/^AUTOPILOT (deployed|promoted|demoted|benched|learned|upgrade)/.test(msg)) notifier.send(`NEONFX · ${msg.slice(10)}`, 'autopilot', true);
+      if (/^AUTOPILOT (deployed|promoted|demoted|benched|learned|drops a lesson|upgrade)/.test(msg)) notifier.send(`NEONFX · ${msg.slice(10)}`, 'autopilot', true);
     },
   });
   // Explanations for trades from before the bot recorded them (rebuilt from this price history).
@@ -537,6 +539,7 @@ async function main(): Promise<void> {
       labIn({ type: 'watch', genomes: trading.map((d) => d.genome) });
     }
     if (apState.config.enabled) autopilot.sync(usableBoard(hof, labStats), labStats?.tested ?? 0, usableBoard(watched, labStats));
+    void autopilot.recheckLessons(scoreId(labStats));
     if (apState.blacklist.length > banned) {
       labIn({ type: 'ban', ids: apState.blacklist.slice(banned) });
       banned = apState.blacklist.length;

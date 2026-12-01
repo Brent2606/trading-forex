@@ -1,6 +1,6 @@
 import { lessonMatches, type Lesson } from './autopilot';
 import type { Genome } from './genome';
-import { DEFAULT_LAB, Lab, validateLessonOnHistory, type Dataset, type Evaluation, type LabStats } from './lab';
+import { DEFAULT_LAB, Lab, validateLessonOnHistory, type Dataset, type Evaluation, type LabStats, type LessonCheck } from './lab';
 
 /** Messages into the lab host (a Web Worker in the browser, in-process in the 24/7 bot). */
 export type LabIn =
@@ -20,7 +20,8 @@ export type LabOut =
    * none had one). Scores in a message with an older number are from before a later change.
    */
   | { type: 'progress'; stats: LabStats; hof: Evaluation[]; saved: Evaluation[]; watched: Evaluation[]; running: boolean; rate: number; change: number }
-  | { type: 'validated'; req: number; ok: boolean; detail: string };
+  /** `on`: the prices and settings the lesson was checked with (LabStats.dataId). Missing when it was not checked. */
+  | ({ type: 'validated'; req: number; on?: string } & LessonCheck);
 
 /** What a lesson check is told when the real prices did not come in time. */
 export const NO_REAL_HISTORY = 'No real price history to check against yet: not confirmed for now';
@@ -49,7 +50,7 @@ export function createLabHost(post: (m: LabOut) => void, slice = 250, lessonWait
   const waiting = new Set<Check>();
   const validate = (m: Check) => {
     const r = validateLessonOnHistory(m.genomes, lab.data(), lab.scoreSettings(), (ctx) => lessonMatches(m.lesson.key, ctx));
-    post({ type: 'validated', req: m.req, ...r });
+    post({ type: 'validated', req: m.req, ...r, on: lab.stats.dataId });
   };
   const check = (m: Check) => {
     if (!lab.stats.provisional) return validate(m);

@@ -56,6 +56,52 @@ describe('Dutch translation', () => {
     expect(tr('something unknown')).toBe('something unknown');
   });
 
+  it('translates every reason why a strategy is not swapped or chosen, also in a list', () => {
+    setLang('nl');
+    const d = 'EMA 10/50 cross · SL 1.5×ATR · TP 2R';
+    const nl = 'EMA 10/50-kruising · SL 1.5×ATR · TP 2R';
+    expect(tr(`The best candidate scores 0.74; it takes 2.86 to replace ${d} (2.21)`)).toBe(`De beste kandidaat scoort 0.74; er is 2.86 nodig om ${nl} (2.21) te vervangen`);
+    expect(tr('Replaced by a stronger candidate (score 3.00 vs 2.00, estimated from 37 validation trades)')).toBe(
+      'Vervangen door een sterkere kandidaat (score 3.00 tegen 2.00, geschat uit 37 validatietrades)',
+    );
+    expect(tr('Replaced by a stronger candidate (score 3.00 vs 2.00)')).toBe('Vervangen door een sterkere kandidaat (score 3.00 tegen 2.00)');
+    expect(tr('Not validated: no profit on the validation data; 3 validation trades (needs 40); profit factor 0.50 (needs 1.10)')).toBe(
+      'Niet gevalideerd: geen winst op de validatiedata; 3 validatietrades (40 nodig); winstfactor 0.50 (1.10 nodig)',
+    );
+    expect(tr('Strict mode also asks for the last check: SQN 0.80 (needs 1.00); profitable on 2 of 5 pairs (needs 60%)')).toBe(
+      'Strenge modus vraagt ook de extra controle: SQN 0.80 (1.00 nodig); winst op 2 van de 5 paren (60% nodig)',
+    );
+    expect(tr(`All places are taken: it takes a score of 2.60 to replace ${d}`)).toBe(`Alle plekken zijn bezet: er is een score van 2.60 nodig om ${nl} te vervangen`);
+    expect(tr('AUTOPILOT drops a lesson: Avoid entries in the Asia session. History disagrees: those 45 trades made +3.1R in total')).toBe(
+      'AUTOPILOT laat een les vallen: Vermijd instappen in de Azië-sessie. Historie spreekt het tegen: die 45 trades leverden in totaal +3.1R op',
+    );
+    expect(
+      tr('Live: 10 trades averaged -0.90R vs 0.10R otherwise. History agrees: those 45 trades lost -3.1R in total. Checked again: History disagrees: those 40 trades made +1.0R in total'),
+    ).toBe(
+      'Live: 10 trades gemiddeld -0.90R tegen 0.10R anders. Historie bevestigt: die 45 trades verloren in totaal -3.1R. Opnieuw gecontroleerd: Historie spreekt het tegen: die 40 trades leverden in totaal +1.0R op',
+    );
+    expect(tr('AUTOPILOT skipped BUY EURUSD: the moment to enter was 22 minutes ago')).toBe('AUTOPILOT slaat over: KOOP EURUSD: het instapmoment was 22 minuten geleden');
+    for (const s of [
+      'AUTOPILOT holds back a swap: 1 strategies on probation have too few trades in history for a fair comparison',
+      'There are more strategies than places, so none is replaced',
+      'The leaderboard has no candidate now',
+      'No strategy can make room: each has traded five times, is active or has an open position',
+      '1 strategies on probation have no score on the prices in use yet',
+      'No candidate fits beside the strategies that stay (the same bet, or a full family)',
+      'Benched before, on its own results',
+      'Leaving: waits for its position to close',
+      `The same bet as ${d}`,
+      'Its family already has its share of the places',
+      'A place is free: it is among the next to be chosen',
+      'All places are taken, and no strategy can make room now',
+      `Strong enough to replace ${d}; at most one is replaced every ten minutes`,
+      "No valid price for EURUSD: the account can't be valued, so no new orders",
+      'No price to convert EURJPY with',
+      'A stop loss or take profit must be a valid price',
+    ])
+      expect(tr(s)).not.toMatch(/\b(the|places|swap|price|with|replace|strategies|bet|waits)\b/i);
+  });
+
   it('translates multi-line bot messages, keeping indentation', () => {
     setLang('nl');
     expect(trLines('NEONFX daily report (paper trading)\nStrategies:\n  none deployed')).toBe('NEONFX dagrapport (papierhandel)\nStrategieën:\n  geen ingezet');

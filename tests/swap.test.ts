@@ -168,12 +168,15 @@ describe('a candidate on other prices than the strategy on probation', () => {
     expect(trading(ap)).toContain(genomeId(old));
   });
 
-  it('swaps out a strategy that no longer gets a score at all on those prices', () => {
-    const { ap } = autopilot();
+  it('never swaps out a strategy because it gets no score on those prices: that says nothing against it', () => {
+    const { ap, m } = autopilot();
     ap.sync([scoreOf(old, 9, A)]);
-    ap.sync([scoreOf(candidate, 0.3, B)], Infinity, [scoreOf(old, -Infinity, B, { validated: false, robust: false })]);
-    expect(trading(ap)).toEqual([genomeId(candidate)]);
-    expect(ap.state.retired[0].note).toBe('Replaced by a stronger candidate (score 0.30; this one no longer gets a score on the same prices)');
+    for (const offered of [0.3, 9, 500]) {
+      m.t += 11 * 60_000;
+      ap.sync([scoreOf(candidate, offered, B)], Infinity, [scoreOf(old, -Infinity, B, { validated: false, robust: false })]);
+      expect(trading(ap)).toEqual([genomeId(old)]);
+    }
+    expect(ap.state.retired).toEqual([]);
   });
 });
 
@@ -495,10 +498,11 @@ describe('the lab scores the strategies that trade on the prices in use', () => 
 describe('the bot loop: lab and autopilot through a change of prices', () => {
   /**
    * The margin a candidate has to clear, written out here and not taken from the autopilot: the
-   * strategy's score plus 0.10 plus a quarter of the size of that score. A strategy that gets
-   * no score at all makes room for any candidate that has one.
+   * strategy's score plus 0.10 plus a quarter of the size of that score. A strategy with too
+   * few trades for a score goes by its estimate, and without one there is no comparison.
    */
-  const clears = (candidate: number, score: number) => score === -Infinity || candidate >= score + 0.25 * Math.abs(score) + 0.1;
+  const clears = (candidate: number, score: number) => Number.isFinite(score) && candidate >= score + 0.25 * Math.abs(score) + 0.1;
+  const worth = (e: Evaluation) => (Number.isFinite(e.score) ? e.score : e.estimate!);
 
   /** One round of the bot (bot/main.ts): tell the lab which strategies trade, then let the autopilot choose. */
   function round(lab: Lab, ap: Autopilot): void {
@@ -532,7 +536,7 @@ describe('the bot loop: lab and autopilot through a change of prices', () => {
       const board = ap.eligible(usableBoard(lab.hof(), lab.stats));
       const best = board.find((e) => !similarSignal(e.genome, first.genome) || first.live.n < 5);
       const onB = evaluateGenome(first.genome, lab.data(), CFG);
-      const fair = !!best && clears(best.score, onB.score);
+      const fair = !!best && clears(best.score, worth(onB));
       const oldRule = !!best && clears(best.score, first.expected.score);
       if (fair !== oldRule) oldRuleDiffers++;
 

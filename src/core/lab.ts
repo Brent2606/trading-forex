@@ -1,6 +1,6 @@
 import { runBacktest } from './backtest';
 import type { Candle } from './candles';
-import { dataIdentity, scoreIdentity } from './dataId';
+import { dataIdentity, scoreIdentity, settingsIdentity } from './dataId';
 import {
   computeFeatures,
   contextAt,
@@ -68,6 +68,13 @@ export interface Evaluation {
   fitness: number;
   /** Hall-of-fame rank: consistency across train and validation. */
   score: number;
+  /**
+   * The same measure for a rule that has too few validation trades for a score (−Infinity) but
+   * enough to say something (plainMinValTrades); otherwise equal to the score. It ranks and
+   * picks nothing. It only serves to compare a strategy that trades with a candidate: one trade
+   * fewer takes the score away, but hardly changes this.
+   */
+  estimate?: number;
   /** Share of pairs (with 3+ out-of-sample trades) that were profitable out-of-sample. */
   breadth: number;
   breadthN: number;
@@ -92,6 +99,8 @@ export interface LabStats {
   dataVersion: number;
   /** Identity of the prices and the score settings in use, together (see scoreIdentity). */
   dataId: string;
+  /** Identity of the score settings in use, whatever the prices (see settingsIdentity). */
+  settingsId: string;
   /** Start of the newest closed bar in use (UTC ms), 0 without data. */
   lastBar: number;
   /** The data only stands in until the broker's long history is loaded. */
@@ -119,6 +128,11 @@ export function dataOf(e: Pick<Evaluation, 'dataId' | 'dataVersion'>): string {
 export function usableBoard(hof: readonly Evaluation[], stats: LabStats | null): Evaluation[] {
   if (!stats || stats.provisional || stats.retest > 0) return [];
   return hof.filter((e) => e.dataVersion === stats.dataVersion && (e.dataId === undefined || e.dataId === stats.dataId));
+}
+
+/** What the scores that may decide something are made with (LabStats.dataId). Undefined while there are none. */
+export function scoreId(stats: LabStats | null): string | undefined {
+  return !stats || stats.provisional || stats.retest > 0 ? undefined : stats.dataId;
 }
 
 export interface LabConfig {
@@ -229,6 +243,26 @@ export function gates(
   return { validated, robust };
 }
 
+/** Which of the checks in gates() a rule did not pass, in words (for the dashboard). */
+export function gateMisses(
+  e: Pick<Evaluation, 'train' | 'val' | 'hold' | 'breadth' | 'breadthN'>,
+  s: Omit<ScoreSettings, 'commissionPerLot' | 'stopSlipAtr' | 'cautious' | 'minTrades'> = STANDARD_SCORE,
+): { validated: string[]; robust: string[] } {
+  const n2 = (x: number) => (Number.isFinite(x) ? x.toFixed(2) : '-');
+  const validated: string[] = [];
+  if (!(e.train.meanR > 0)) validated.push('no profit on the training data');
+  if (!(e.val.meanR > 0)) validated.push('no profit on the validation data');
+  if (!(e.val.n >= s.minValTrades)) validated.push(`${e.val.n} validation trades (needs ${s.minValTrades})`);
+  if (!(e.val.pf >= s.minProfitFactor)) validated.push(`profit factor ${n2(e.val.pf)} (needs ${s.minProfitFactor.toFixed(2)})`);
+  const robust: string[] = [];
+  if (!(e.hold.meanR > 0)) robust.push('no profit on the last part of the data');
+  if (!(e.hold.n >= s.minHoldTrades)) robust.push(`${e.hold.n} trades on the last part of the data (needs ${s.minHoldTrades})`);
+  const low = Math.min(e.train.sqn, e.val.sqn);
+  if (!(low >= s.minSqn)) robust.push(`SQN ${n2(low)} (needs ${s.minSqn.toFixed(2)})`);
+  if (!(e.breadthN < s.minPairs || e.breadth >= s.minPairShare)) robust.push(`profitable on ${Math.round(e.breadth * e.breadthN)} of ${e.breadthN} pairs (needs ${Math.round(s.minPairShare * 100)}%)`);
+  return { validated, robust };
+}
+
 /** Extra veto on an entry (used to test "lessons" against history). */
 export type ExtraFilter = (ctx: TradeContext) => boolean;
 
@@ -330,7 +364,9 @@ export function scoreGenome(g: Genome, datasets: readonly Dataset[], s: ScoreSet
   const vSqn = s.cautious ? cautiousSqn(seg.val, s) : val.sqn;
   const fitness = tSqn - penalty;
   // Only strategies that can be validated are ranked, so the leaderboard holds deployable ones.
-  const score = train.n < s.minTrainTrades || val.n < (s.cautious ? s.minValTrades : s.plainMinValTrades) ? -Infinity : Math.min(tSqn, vSqn);
+  const both = Math.min(tSqn, vSqn);
+  const score = train.n < s.minTrainTrades || val.n < (s.cautious ? s.minValTrades : s.plainMinValTrades) ? -Infinity : both;
+  const estimate = Number.isFinite(score) || (train.n >= s.minTrainTrades && val.n >= s.plainMinValTrades) ? both : -Infinity;
   const counted = seg.perSet.filter((p) => p.oosN >= s.minPairTrades);
   const breadthN = counted.length;
   const breadth = breadthN ? counted.filter((p) => p.oosSum > 0).length / breadthN : NaN;
@@ -343,6 +379,7 @@ export function scoreGenome(g: Genome, datasets: readonly Dataset[], s: ScoreSet
     hold,
     fitness,
     score,
+    estimate,
     breadth,
     breadthN,
     ...gates(train, val, hold, breadth, breadthN, s),
@@ -381,6 +418,7 @@ export class Lab {
     bars: 0,
     dataVersion: 0,
     dataId: '',
+    settingsId: '',
     lastBar: 0,
     provisional: false,
     retest: 0,
@@ -415,6 +453,7 @@ export class Lab {
     this.rng = new Rng(seed);
     this.cfg = { ...cfg };
     this.settings = scoreSettings(this.cfg);
+    this.stats.settingsId = settingsIdentity(this.settings);
   }
 
   /** The settings the scores of now are made with. */
@@ -440,6 +479,7 @@ export class Lab {
     const now = scoreSettings(this.cfg);
     if (sameSettings(now, this.settings)) return false;
     this.settings = now;
+    this.stats.settingsId = settingsIdentity(now);
     if (this.given) this.load(this.given.datasets, this.given.source, this.stats.provisional);
     this.countRetests();
     return true;
@@ -744,18 +784,29 @@ export function checkLessonOnHistory(
   return { before, after, removed: nBefore - nAfter };
 }
 
+/** What history says about a lesson. */
+export interface LessonCheck {
+  ok: boolean;
+  detail: string;
+  /**
+   * True when history has enough of these trades and they made money. Not `ok` without this
+   * only means that history can't tell, which says nothing against the lesson.
+   */
+  refuted?: boolean;
+}
+
 /** Lesson validator shared by the browser worker and the 24/7 bot. */
 export function validateLessonOnHistory(
   genomes: readonly Genome[],
   datasets: readonly Dataset[],
   settings: ScoreSettings | number,
   blocks: (ctx: TradeContext) => boolean,
-): { ok: boolean; detail: string } {
+): LessonCheck {
   if (!genomes.length || !datasets.length) return { ok: false, detail: 'No strategies or history to check against' };
   const { before, after, removed } = checkLessonOnHistory(genomes, datasets, settings, blocks);
   const vetoed = before - after;
   if (removed < 10) return { ok: false, detail: `History has only ${removed} such trades: not enough to confirm` };
   return vetoed < 0
     ? { ok: true, detail: `History agrees: those ${removed} trades lost ${vetoed.toFixed(1)}R in total` }
-    : { ok: false, detail: `History disagrees: those ${removed} trades made ${vetoed >= 0 ? '+' : ''}${vetoed.toFixed(1)}R in total` };
+    : { ok: false, refuted: true, detail: `History disagrees: those ${removed} trades made ${vetoed >= 0 ? '+' : ''}${vetoed.toFixed(1)}R in total` };
 }

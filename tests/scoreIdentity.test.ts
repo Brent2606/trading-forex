@@ -542,9 +542,10 @@ describe('the autopilot after a change of the commission, on the same prices', (
       }
       const set = scoreSettings(lab.cfg);
       expect(set.commissionPerLot).toBe(commissionPerLot);
-      const now = scoreGenome(first.genome, A, set).score;
+      const own = scoreGenome(first.genome, A, set);
+      const now = Number.isFinite(own.score) ? own.score : own.estimate!;
       const best = ap.eligible(usableBoard(lab.hof(), lab.stats))[0];
-      const swap = !!best && (now === -Infinity || scoreGenome(best.genome, A, set).score >= now + 0.25 * Math.abs(now) + 0.1);
+      const swap = !!best && Number.isFinite(now) && scoreGenome(best.genome, A, set).score >= now + 0.25 * Math.abs(now) + 0.1;
       round(lab, ap);
       expect(trading(ap)).toEqual([swap ? best.id : first.id]);
       if (swap) swaps++;
@@ -715,7 +716,7 @@ describe('the lab host', () => {
   }, 60_000);
 
   it('checks a lesson with the commission of now', () => {
-    const { out, send } = host(0);
+    const { out, send, now } = host(0);
     const rule = (strategy: string, params: Record<string, number>): Genome => normalize({ strategy, params, slAtr: 1.5, tpAtr: 3, trend: 0, exitOnOpposite: false, sessions: ALL_SESSIONS, vol: 0 });
     const genomes = [rule('ema-cross', { fast: 5, slow: 20 }), rule('donchian', { period: 10 }), rule('macd-cross', { fast: 8, slow: 30, signal: 9 }), rule('rsi-revert', { period: 5, lower: 30, upper: 70 })];
     const lesson: Lesson = { id: 'vol:1', key: { f: 'vol', v: 1 }, label: 'x', n: 10, meanR: -1, restMeanR: 0, t: -2, status: 'pending', createdAt: 0, detail: '' };
@@ -725,9 +726,12 @@ describe('the lab host', () => {
       return out.find((m) => m.type === 'validated' && m.req === req);
     };
     expect([expected(0).ok, expected(60).ok]).toEqual([false, true]); // the commission turns the verdict around
-    expect(check(1)).toEqual({ type: 'validated', req: 1, ...expected(0) });
+    // Each answer says which prices and settings it is about.
+    const before = now().stats.dataId;
+    expect(check(1)).toEqual({ type: 'validated', req: 1, ...expected(0), on: before });
     send({ type: 'settings', commission: 60 });
-    expect(check(2)).toEqual({ type: 'validated', req: 2, ...expected(60) });
+    expect(now().stats.dataId).not.toBe(before);
+    expect(check(2)).toEqual({ type: 'validated', req: 2, ...expected(60), on: now().stats.dataId });
   });
 });
 

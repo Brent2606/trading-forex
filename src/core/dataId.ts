@@ -8,6 +8,7 @@ import { Sha256 } from './sha256';
  */
 export const DATA_LAYOUT = 'neonfx-data-1';
 export const SCORE_LAYOUT = 'neonfx-score-1';
+export const SETTINGS_LAYOUT = 'neonfx-settings-1';
 
 /**
  * What identifies price data (dataIdentity), or price data together with the settings a rule is
@@ -131,10 +132,30 @@ export function dataIdentity(source: string, datasets: readonly Dataset[]): Data
  */
 export function scoreIdentity(data: DataIdentity, settings: ScoreSettings): DataIdentity {
   const h = new HashInput();
-  const names = settingNames(settings);
   h.text(SCORE_LAYOUT);
   h.text(SCORE_RULES);
   h.text(data.hash);
+  putSettings(h, settings);
+  const d = { source: data.source, pairs: data.pairs, bars: data.bars, lastBar: data.lastBar, hash: h.hex() };
+  return { id: idOf(d), ...d };
+}
+
+/**
+ * Identifies how a rule is scored, whatever the data: the calculation and every score setting.
+ * The data is another one every day, so scoreIdentity can't tell whether the costs or the other
+ * settings have changed. The hash is SHA-256 over the layout name, the name of the calculation
+ * and the settings, written as in scoreIdentity.
+ */
+export function settingsIdentity(settings: ScoreSettings): string {
+  const h = new HashInput();
+  h.text(SETTINGS_LAYOUT);
+  h.text(SCORE_RULES);
+  putSettings(h, settings);
+  return h.hex();
+}
+
+function putSettings(h: HashInput, settings: ScoreSettings): void {
+  const names = settingNames(settings);
   h.number(names.length);
   for (const name of names) {
     // Only numbers and booleans have a place in this layout: another type doesn't compile here.
@@ -142,6 +163,4 @@ export function scoreIdentity(data: DataIdentity, settings: ScoreSettings): Data
     h.text(name);
     h.number(Number(value));
   }
-  const d = { source: data.source, pairs: data.pairs, bars: data.bars, lastBar: data.lastBar, hash: h.hex() };
-  return { id: idOf(d), ...d };
 }

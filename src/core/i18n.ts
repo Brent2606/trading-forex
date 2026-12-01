@@ -549,6 +549,11 @@ const dur = (s: string) => s.replace(/(\d+)h/g, '$1u');
 const side = (s: string) => (s === 'BUY' ? 'KOOP' : s === 'SELL' ? 'VERKOOP' : s);
 
 /** Strategy descriptions: "EMA 20/50 cross · SL 2×ATR · TP 3×ATR · EMA200 trend · ..." */
+/** A list of reasons, separated by semicolons. */
+function parts(s: string): string {
+  return s.split('; ').map(tr).join('; ');
+}
+
 function desc(s: string): string {
   return s
     .split(' · ')
@@ -675,10 +680,12 @@ const RULES: Rule[] = [
   [/^AUTOPILOT #(\d+) closed by hand \((.+)\); not counted in learning$/, (id, r) => `AUTOPILOT #${id} handmatig gesloten (${r}); telt niet mee voor het leren`],
   [/^AUTOPILOT suspects a pattern: (.+) \((.+)\)\. Checking history\.\.\.$/, (l, d) => `AUTOPILOT vermoedt een patroon: ${tr(l)} (${tr(d)}). Historie wordt gecontroleerd...`],
   [/^AUTOPILOT (learned|rejected): (.+?)\. (.+)$/, (k, l, d) => `AUTOPILOT ${k === 'learned' ? 'leerde' : 'verwierp'}: ${tr(l)}. ${tr(d)}`],
+  [/^AUTOPILOT drops a lesson: (.+?)\. (.+)$/, (l, d) => `AUTOPILOT laat een les vallen: ${tr(l)}. ${tr(d)}`],
   [/^AUTOPILOT lesson expired, will be re-learned if still true: (.+)$/, (l) => `AUTOPILOT les verlopen, wordt opnieuw geleerd als hij nog klopt: ${tr(l)}`],
   [/^AUTOPILOT timeframe (.+): previous strategies stopped, the lab re-tests on (.+) data$/, (a, b) => `AUTOPILOT tijdframe ${a}: vorige strategieën gestopt, het lab test opnieuw op ${b}-data`],
   [/^Avoid entries in the (.+) session$/, (s) => `Vermijd instappen in de ${tr(s)}-sessie`],
   [/^Avoid entries in (low|normal|high) volatility$/, (v) => `Vermijd instappen bij ${v === 'low' ? 'lage' : v === 'high' ? 'hoge' : 'normale'} volatiliteit`],
+  [/^(.+)\. Checked again: (.+)$/, (a, b) => `${tr(a)}. Opnieuw gecontroleerd: ${tr(b)}`],
   [/^Live: (\d+) trades averaged (.+?) vs (.+?) otherwise(?:\. (.+))?$/, (n, a, b, rest) => `Live: ${n} trades gemiddeld ${a} tegen ${b} anders${rest ? `. ${tr(rest)}` : ''}`],
   [/^History agrees: those (\d+) trades lost (.+) in total$/, (n, r) => `Historie bevestigt: die ${n} trades verloren in totaal ${r}`],
   [/^History disagrees: those (\d+) trades made (.+) in total$/, (n, r) => `Historie spreekt het tegen: die ${n} trades leverden in totaal ${r} op`],
@@ -690,9 +697,40 @@ const RULES: Rule[] = [
   [/^live average (.+) over (\d+) trades is significantly negative$/, (a, n) => `live gemiddelde ${a} over ${n} trades is significant negatief`],
   [/^(\d+) losses in a row$/, (n) => `${n} verliezen op rij`],
   [/^drawdown of (.+)$/, (d) => `drawdown van ${d}`],
+  [/^Replaced by a stronger candidate \(score (.+) vs (.+), estimated from (\d+) validation trades\)$/, (a, b, n) => `Vervangen door een sterkere kandidaat (score ${a} tegen ${b}, geschat uit ${n} validatietrades)`],
   [/^Replaced by a stronger candidate \(score (.+) vs (.+)\)$/, (a, b) => `Vervangen door een sterkere kandidaat (score ${a} tegen ${b})`],
   [/^Replaced by a stronger candidate \(score (.+); this one no longer gets a score on the same prices\)$/, (a) => `Vervangen door een sterkere kandidaat (score ${a}; deze krijgt op dezelfde koersen geen score meer)`],
   [/^AUTOPILOT holds back a swap: (\d+) strategies on probation have no score on the prices in use yet$/, (n) => `AUTOPILOT wacht met vervangen: ${n} strategieën op proef hebben nog geen score op de koersen in gebruik`],
+  [/^AUTOPILOT holds back a swap: (\d+ strategies on probation have too few trades .+)$/, (r) => `AUTOPILOT wacht met vervangen: ${tr(r)}`],
+  [/^(\d+) strategies on probation have no score on the prices in use yet$/, (n) => `${n} strategieën op proef hebben nog geen score op de koersen in gebruik`],
+  [/^(\d+) strategies on probation have too few trades in history for a fair comparison$/, (n) => `${n} strategieën op proef hebben te weinig trades in de historie voor een eerlijke vergelijking`],
+  [/^There are more strategies than places, so none is replaced$/, () => 'Er zijn meer strategieën dan plekken, dus er wordt niets vervangen'],
+  [/^The leaderboard has no candidate now$/, () => 'De ranglijst heeft nu geen kandidaat'],
+  [/^No strategy can make room: .+$/, () => 'Geen strategie kan plaatsmaken: elke heeft al vijf keer gehandeld, is actief of heeft een open positie'],
+  [/^No candidate fits beside the strategies that stay .+$/, () => 'Geen kandidaat past naast de strategieën die blijven (dezelfde gok of een volle familie)'],
+  [/^The best candidate scores (.+); it takes (.+) to replace (.+) \((.+?)\)$/, (a, b, d, n) => `De beste kandidaat scoort ${a}; er is ${b} nodig om ${desc(d)} (${n}) te vervangen`],
+  [/^Benched before, on its own results$/, () => 'Eerder gebankt op eigen resultaten'],
+  [/^Leaving: waits for its position to close$/, () => 'Vertrekt zodra de positie dicht is'],
+  [/^Not validated: (.+)$/, (m) => `Niet gevalideerd: ${parts(m)}`],
+  [/^Strict mode also asks for the last check: (.+)$/, (m) => `Strenge modus vraagt ook de extra controle: ${parts(m)}`],
+  [/^checks on history not passed$/, () => 'controles op de historie niet gehaald'],
+  [/^not passed$/, () => 'niet gehaald'],
+  [/^no profit on the (training data|validation data|last part of the data)$/, (d) => `geen winst op ${d === 'training data' ? 'de trainingsdata' : d === 'validation data' ? 'de validatiedata' : 'het laatste deel van de data'}`],
+  [/^(\d+) validation trades \(needs (\d+)\)$/, (n, m) => `${n} validatietrades (${m} nodig)`],
+  [/^(\d+) trades on the last part of the data \(needs (\d+)\)$/, (n, m) => `${n} trades op het laatste deel van de data (${m} nodig)`],
+  [/^profit factor (.+) \(needs (.+)\)$/, (a, b) => `winstfactor ${a} (${b} nodig)`],
+  [/^SQN (.+) \(needs (.+)\)$/, (a, b) => `SQN ${a} (${b} nodig)`],
+  [/^profitable on (\d+) of (\d+) pairs \(needs (\d+)%\)$/, (a, b, c) => `winst op ${a} van de ${b} paren (${c}% nodig)`],
+  [/^The same bet as (.+)$/, (d) => `Dezelfde gok als ${desc(d)}`],
+  [/^Its family already has its share of the places$/, () => 'Deze familie heeft al haar deel van de plekken'],
+  [/^A place is free: it is among the next to be chosen$/, () => 'Er is een plek vrij: deze komt als een van de eerste in aanmerking'],
+  [/^All places are taken, and no strategy can make room now$/, () => 'Alle plekken zijn bezet en geen strategie kan nu plaatsmaken'],
+  [/^Strong enough to replace (.+); at most one is replaced every ten minutes$/, (d) => `Sterk genoeg om ${desc(d)} te vervangen; hooguit één per tien minuten wordt vervangen`],
+  [/^All places are taken: it takes a score of (.+?) to replace (.+)$/, (n, d) => `Alle plekken zijn bezet: er is een score van ${n} nodig om ${desc(d)} te vervangen`],
+  [/^the moment to enter was (\d+) minutes ago$/, (n) => `het instapmoment was ${n} minuten geleden`],
+  [/^No valid price for (.+): the account can't be valued, so no new orders$/, (s) => `Geen geldige koers voor ${s}: de rekening is niet te waarderen, dus geen nieuwe orders`],
+  [/^No price to convert (.+) with$/, (s) => `Geen koers om ${s} mee om te rekenen`],
+  [/^A stop loss or take profit must be a valid price$/, () => 'Een stop loss of take profit moet een geldige koers zijn'],
   [/^already in a trade on this pair$/, () => 'zit al in een trade op dit paar'],
   [/^max (\d+) autopilot positions open$/, (n) => `max ${n} autopilot-posities open`],
   [/^another strategy holds the opposite side$/, () => 'een andere strategie zit aan de andere kant'],

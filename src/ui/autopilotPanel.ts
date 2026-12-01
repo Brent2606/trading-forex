@@ -163,6 +163,7 @@ export function initAutopilotPanel(app: App, ap: Autopilot, lab: LabClient): Aut
   function syncWithLab(): void {
     lab.watch(ap.liveDeployments().map((d) => d.genome));
     ap.sync(currentHof(), lab.stats?.tested ?? 0, usableBoard(lab.watched, lab.stats));
+    void ap.recheckLessons(lab.scoresOn());
   }
 
   // ------------------------------------------------------------ rendering

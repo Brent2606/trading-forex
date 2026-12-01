@@ -1,8 +1,10 @@
 import type { Lesson } from '../core/autopilot';
 import type { Genome } from '../core/genome';
-import type { Dataset, Evaluation, LabStats } from '../core/lab';
+import { scoreId, type Dataset, type Evaluation, type LabStats, type LessonCheck } from '../core/lab';
 import { createLabHost, type LabIn, type LabOut } from '../core/labHost';
 import LabWorker from './labWorker?worker&inline';
+
+type LessonAnswer = LessonCheck & { on?: string };
 
 /** Makes usableBoard treat the lab's scores as still waiting for a re-test: they decide nothing. */
 const held = (s: LabStats): LabStats => ({ ...s, retest: Math.max(1, s.retest) });
@@ -26,11 +28,12 @@ export class LabClient {
   onProgress: (() => void) | null = null;
   private send: (m: LabIn) => void;
   private req = 0;
-  /** Number of the last change (data or settings) that was sent. */
+  /** Number of the last change (data or settings) that was sent, and of the last one the lab has reported. */
   private change = 0;
+  private reported = 0;
   private commission: number;
   private watching = '';
-  private pending = new Map<number, (r: { ok: boolean; detail: string }) => void>();
+  private pending = new Map<number, (r: LessonAnswer) => void>();
 
   constructor(init: Extract<LabIn, { type: 'init' }>) {
     this.commission = init.commission;
@@ -38,12 +41,13 @@ export class LabClient {
       if (m.type === 'progress') {
         this.hof = m.hof;
         this.watched = m.watched;
+        this.reported = m.change;
         this.stats = m.change === this.change ? m.stats : held(m.stats);
         this.running = m.running;
         this.rate = m.rate;
         this.onProgress?.();
       } else {
-        this.pending.get(m.req)?.({ ok: m.ok, detail: m.detail });
+        this.pending.get(m.req)?.({ ok: m.ok, detail: m.detail, refuted: m.refuted, on: m.on });
         this.pending.delete(m.req);
       }
     };
@@ -99,7 +103,17 @@ export class LabClient {
     this.send({ type: 'watch', genomes });
   }
 
-  validate(lesson: Lesson, genomes: Genome[]): Promise<{ ok: boolean; detail: string }> {
+  /** What the lab's scores are made with now (see scoreId). */
+  scoresOn(): string | undefined {
+    return scoreId(this.stats);
+  }
+
+  /** The settings the lab scores with, or undefined while it may still work with those of before a change. */
+  settingsId(): string | undefined {
+    return this.reported === this.change ? this.stats?.settingsId : undefined;
+  }
+
+  validate(lesson: Lesson, genomes: Genome[]): Promise<LessonAnswer> {
     const req = ++this.req;
     return new Promise((resolve) => {
       this.pending.set(req, resolve);
