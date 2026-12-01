@@ -79,7 +79,8 @@ export function fileDatasets(
   const usable: { name: string; csv: CsvImport }[] = [];
   for (const { name, csv } of files) {
     const skip = (why: string) => void skipped.push({ name, why });
-    if (!(csv.barMs > 0) || csv.barMs > TF_MS[tf] || TF_MS[tf] % csv.barMs !== 0) {
+    // Only bars that fit a whole number of times in one of the lab's: longer ones never do.
+    if (!(csv.barMs > 0) || TF_MS[tf] % csv.barMs !== 0) {
       skip(`its bars of ${Math.round(csv.barMs / 60_000)} minutes can't be used for ${tf}`);
       continue;
     }

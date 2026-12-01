@@ -200,6 +200,9 @@ describe('bars', () => {
 /** The fake broker with bars that differ per hour and minute, and everything that can go wrong. */
 class Broker extends FakeCtrader {
   offline = false;
+  /** Time a connection takes to open, and when each one was asked for. */
+  openMs = 0;
+  asked: number[] = [];
   /** Drops the connection instead of answering this kind of request. */
   dropOn = 0;
   /** What happens to the bars of an answer. */
@@ -209,7 +212,10 @@ class Broker extends FakeCtrader {
   override factory = (url: string) => {
     const ws = new FakeWs(this, url);
     this.sockets.push(ws);
-    queueMicrotask(() => (this.offline ? ws.onerror?.() : ws.onopen?.()));
+    this.asked.push(Date.now());
+    const open = () => (this.offline ? ws.onerror?.() : ws.onopen?.());
+    if (this.openMs) setTimeout(open, this.openMs);
+    else queueMicrotask(open);
     return ws;
   };
   /** Three decimals, as yen pairs have no more. */
@@ -238,7 +244,7 @@ class Broker extends FakeCtrader {
   tick(bid = 1.1): void {
     INSTRUMENTS.forEach((_, i) => this.push(PT.SPOT_EVENT, { symbolId: 100 + i, bid: Math.round(bid * 100_000), ask: Math.round(bid * 100_000) + 10, timestamp: Date.now() }));
   }
-  asked(type: number): number {
+  requests(type: number): number {
     return this.order.filter((t) => t === type).length;
   }
 }
@@ -303,7 +309,7 @@ describe('the cTrader connection', () => {
     expect([m.online, m.error, m.isOpen()]).toEqual([true, '', false]);
     // First the missed bars, then new prices.
     expect(b.order.lastIndexOf(PT.TRENDBARS_REQ)).toBeLessThan(b.order.indexOf(PT.SUBSCRIBE_SPOTS_REQ));
-    expect(b.asked(PT.SUBSCRIBE_SPOTS_REQ)).toBe(1);
+    expect(b.requests(PT.SUBSCRIBE_SPOTS_REQ)).toBe(1);
     b.tick(1.2);
     expect([m.isOpen(), m.closedReason()]).toEqual([true, null]);
     expect(times(m)).toEqual([9, 10, 11, 12, 13, 14]);
@@ -365,7 +371,7 @@ describe('the cTrader connection', () => {
     b.tick();
     b.order = [];
     await quiet(b, 3 * H);
-    expect([m.isOpen(), b.asked(PT.TRENDBARS_REQ), b.sockets.length]).toEqual([true, 0, 1]);
+    expect([m.isOpen(), b.requests(PT.TRENDBARS_REQ), b.sockets.length]).toEqual([true, 0, 1]);
   });
 
   const broken: [string, (b: Broker) => void][] = [
@@ -385,7 +391,7 @@ describe('the cTrader connection', () => {
     breakIt(b);
     await vi.advanceTimersByTimeAsync(30 * MIN);
     expect([m.isOpen(), m.online]).toEqual([false, false]);
-    expect(b.asked(PT.SUBSCRIBE_SPOTS_REQ)).toBe(1); // only the one of the start: no new prices were asked for
+    expect(b.requests(PT.SUBSCRIBE_SPOTS_REQ)).toBe(1); // only the one of the start: no new prices were asked for
     expect(JSON.stringify(m.series('EURUSD', 'H1'))).toBe(before);
     expect(m.error).not.toBe('');
     // It tried about every five minutes, not all the time.
@@ -423,9 +429,9 @@ describe('the cTrader connection', () => {
       b.tick();
       b.last.close();
       b.dropOn = type;
-      // Attempts after 2, 4, 8 and 16 seconds.
-      await vi.advanceTimersByTimeAsync(31_000);
-      expect([type, b.sockets.length]).toEqual([type, 5]);
+      // Attempts after 2, 4, 8, 16 and 32 seconds: one at a time, and each one twice as late.
+      await vi.advanceTimersByTimeAsync(63_000);
+      expect([type, b.asked.map((t) => (t - T0) / 1000)]).toEqual([type, [0, 2, 6, 14, 30, 62]]);
       expect(b.sockets.filter((s) => !s.closed)).toEqual([]);
       b.dropOn = 0;
       await vi.advanceTimersByTimeAsync(10 * MIN);
@@ -473,6 +479,16 @@ describe('the cTrader connection', () => {
     await vi.advanceTimersByTimeAsync(H);
     expect(other.sockets).toHaveLength(2);
     expect(other.sockets.every((s) => s.closed)).toBe(true);
+    // Stopped while the new connection is being opened: there is nothing to close at that moment.
+    const slow = new Broker();
+    m = await connect(slow);
+    slow.openMs = 1000;
+    slow.last.close();
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(slow.sockets).toHaveLength(2);
+    m.stop();
+    await vi.advanceTimersByTimeAsync(H);
+    expect([slow.sockets.length, slow.sockets.every((s) => s.closed), m.online]).toEqual([2, true, false]);
   });
 
   it('has complete bars when an hour ends while the history is loaded at the start', async () => {
