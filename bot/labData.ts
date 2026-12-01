@@ -25,7 +25,7 @@ export interface LabSources {
   mid: MidLookup;
   market: { label: string; real: boolean; series(symbol: string, tf: Timeframe): readonly Candle[] };
   ctrader: { label: string; researchReady: boolean; research: Readonly<Record<string, Candle[]>> } | null;
-  /** A broker is configured and not connected: nothing here comes from the prices the bot will trade on. */
+  /** The bot has no prices: its broker is not connected or not set up. Nothing here comes from the prices it will trade on. */
   waiting?: boolean;
   /** Reads the price files in the history folder (slow, so only called when needed). */
   files: () => { datasets: Dataset[]; names: string[] };
@@ -34,8 +34,8 @@ export interface LabSources {
 /**
  * Best source first: years of the broker's own hourly bars (the prices the bot trades on), then
  * the price files, then the broker's shorter live series, then the simulator. With cTrader
- * connected, everything but its own long history is provisional. While the bot still waits for
- * its broker, everything is.
+ * connected, everything but its own long history is provisional. While the bot has no prices,
+ * everything is.
  */
 export function chooseLabData(s: LabSources): LabData {
   const { tf, universe, mid, market, ctrader } = s;

@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
+import { NO_BROKER } from '../bot/feed';
 import { EXTRA_CHECK, evidenceOf, evidenceText, luckBar, tValue } from '../src/core/evidence';
 import { currentStatus, healthChecks, shownChecks, STATUS_AGE, worst, type HealthInput, type HealthItem, type HealthState } from '../src/core/health';
 import { setLang, tr } from '../src/core/i18n';
@@ -18,6 +19,7 @@ type Deep<T> = { [K in keyof T]?: T[K] extends object | null ? Deep<NonNullable<
 const fine = (): HealthInput => ({
   now: NOW,
   broker: { name: 'cTrader', connected: true, demo: true, mirror: false, error: '', nextTry: 0 },
+  simulator: false,
   prices: { last: NOW - 3000, open: true, closedReason: null },
   lab: { running: true, perMinute: 900, data: { kind: 'real', pairs: 16, provisional: false, retest: 0, lastBar: NOW - 60 * MIN }, error: '', skipped: [] },
   autopilot: { enabled: true, active: 2, probation: 3, benched: 4 },
@@ -46,8 +48,12 @@ describe('the checks of the bot on itself', () => {
     ['trades are copied to a practice account', 'mode', 'warn', { broker: { name: 'OANDA', mirror: true } }, /also copied to the OANDA demo account/],
     ['the broker is not connected', 'broker', 'fail', { broker: { connected: false, error: 'timeout', nextTry: NOW + 5 * MIN } }, /^Not connected with cTrader: timeout\. Next attempt in 5 minutes$/],
     ['the broker is connected with an error', 'broker', 'warn', { broker: { error: 'mirror failed' } }, /mirror failed/],
-    ['there is no broker', 'broker', 'unknown', { broker: null }, /No broker/],
-    ['the prices are simulated', 'prices', 'warn', { broker: null }, /Simulated/],
+    ['there is no broker', 'broker', 'unknown', { broker: null, simulator: true }, /No broker/],
+    ['there is no broker, and no simulator', 'broker', 'fail', { broker: null }, /^No broker is set up, and the simulator is not allowed$/],
+    ['there is no broker, and nothing gives prices', 'prices', 'fail', { broker: null, prices: { last: 0, open: false, closedReason: NO_BROKER } }, /^The bot is paused: no broker is set up.+There was no price yet$/],
+    ['that is so in the weekend', 'prices', 'fail', { now: SATURDAY, broker: null, prices: { last: 0, open: false, closedReason: NO_BROKER } }, /no broker is set up/],
+    ['prices come in, and it is not known from where', 'prices', 'fail', { broker: null }, /not known where/],
+    ['the prices are simulated', 'prices', 'warn', { broker: null, simulator: true }, /Simulated/],
     ['the last price is two minutes old', 'prices', 'fail', { prices: { last: NOW - 2 * MIN } }, /no current prices.*2026-11-25 11:58 UTC/],
     ['the last price is from the future', 'prices', 'fail', { prices: { last: NOW + 2 * MIN } }, /no current prices/],
     ['there was never a price', 'prices', 'fail', { prices: { last: 0 } }, /There was no price yet/],
@@ -80,7 +86,9 @@ describe('the checks of the bot on itself', () => {
     ['nothing was saved yet', 'save', 'unknown', { save: { at: 0 } }, /Nothing was saved/],
     ['the last save is two minutes old', 'save', 'fail', { save: { at: NOW - 2 * MIN } }, /last saved on 2026-11-25 11:58 UTC/],
     ['the last save is from the future', 'save', 'fail', { save: { at: NOW + 2 * MIN } }, /last saved on/],
-    ['the saved state was damaged at the start', 'save', 'warn', { save: { problem: "The saved state can't be used (cut off); it is kept as x. There is no good copy, so this is a new start" } }, /kept as x/],
+    ['the saved state was damaged at the start', 'save', 'warn', { save: { problem: "The saved state can't be used (cut off); it is kept as x. There is no good copy, so this is a new start. Kept here: x" } }, /kept as x/],
+    ['the saved state was gone at the start', 'save', 'warn', { save: { problem: 'The saved state is missing. Restored from neonfx-state.good.json of 2026-11-25T11:00:00.000Z: what happened after that is not in it' } }, /Restored from/],
+    ['the saved state was gone and nothing is saved yet', 'save', 'warn', { save: { at: 0, problem: 'The saved state is missing. Restored from neonfx-state.good.json of 2026-11-25T11:00:00.000Z: what happened after that is not in it' } }, /Restored from/],
     ['there is no file to save to', 'save', 'unknown', { save: null }, /this browser/],
   ];
   it.each(cases)('are not fine when %s', (_name, id, state, over, text) => {
@@ -121,6 +129,14 @@ describe('the checks of the bot on itself', () => {
   it('say how much is at risk, and that nothing is without open positions', () => {
     expect(item('account', {}).text).toBe('2 open, together 0.50% of the equity at risk down to their stops');
     expect(item('account', { account: { open: 0, risk: { pct: 0 } } })).toMatchObject({ state: 'ok', text: 'No open positions' });
+  });
+
+  it('call prices simulated only when they are, and stay paper-safe without a broker', () => {
+    const text = (over: Deep<HealthInput>) => check({ broker: null, ...over }).map((i) => i.text).join();
+    expect(item('mode', { broker: null, simulator: true })).toMatchObject({ state: 'ok', text: 'Paper account on simulated prices, without a broker' });
+    expect(item('mode', { broker: null })).toMatchObject({ state: 'ok', text: 'Paper account. No broker is set up, so no order can be sent' });
+    expect(text({ prices: { last: 0, open: false, closedReason: NO_BROKER } })).not.toMatch(/simulated/i);
+    expect(check({ broker: null, simulator: true }).filter((i) => ['broker', 'prices'].includes(i.id) && i.state === 'ok')).toEqual([]);
   });
 
   it('are paper-safe without a connection, and never call that connected', () => {

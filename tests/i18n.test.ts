@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
+import { NO_BROKER } from '../bot/feed';
 import { detectLang, hasTranslation, setLang, tr, trLines } from '../src/core/i18n';
 import { dateTime } from '../src/core/format';
 
@@ -102,6 +103,36 @@ describe('Dutch translation', () => {
       'A stop loss or take profit must be a valid price',
     ])
       expect(tr(s)).not.toMatch(/\b(the|places|swap|price|with|replace|strategies|bet|waits)\b/i);
+  });
+
+  it('tells in plain Dutch where a saved state came from, and why the bot has no prices', () => {
+    setLang('nl');
+    expect(tr('NEONFX · The saved state is missing. Restored from neonfx-state.good.json of 2026-12-01T10:00:00.000Z: what happened after that is not in it')).toBe(
+      'NEONFX · De bewaarde status ontbreekt. Hersteld uit neonfx-state.good.json van 2026-12-01T10:00:00.000Z: wat daarna is gebeurd, staat er niet in',
+    );
+    expect(
+      tr("The saved state can't be used (the file is empty); it is kept as /app/data/a.json. neonfx-state.good.json can't be used (it is not a saved state); it is kept as /app/data/b.json. Restored from neonfx-state.json.tmp of 2026-12-01T10:00:00.000Z: what happened after that is not in it"),
+    ).toBe(
+      'De bewaarde status is onbruikbaar (het bestand is leeg) en blijft bewaard als /app/data/a.json. neonfx-state.good.json is onbruikbaar (het is geen bewaarde status) en blijft bewaard als /app/data/b.json. Hersteld uit neonfx-state.json.tmp van 2026-12-01T10:00:00.000Z: wat daarna is gebeurd, staat er niet in',
+    );
+    expect(
+      tr('The saved state is missing. Restored from neonfx-state.good.json of 2026-12-01T10:00:00.000Z: what happened after that is not in it. neonfx-state.json.tmp is not used; it is kept as /app/data/c.json. neonfx-state.good.json.tmp is not used; it is kept as /app/data/d.json'),
+    ).toBe(
+      'De bewaarde status ontbreekt. Hersteld uit neonfx-state.good.json van 2026-12-01T10:00:00.000Z: wat daarna is gebeurd, staat er niet in. neonfx-state.json.tmp is niet gebruikt en blijft bewaard als /app/data/c.json. neonfx-state.good.json.tmp is niet gebruikt en blijft bewaard als /app/data/d.json',
+    );
+    expect(tr("The saved state is missing. neonfx-state.good.json can't be used (the account in it is missing or not valid); it is kept as /app/data/b.json. There is no good copy, so this is a new start. Kept here: b.json, c.json")).toBe(
+      'De bewaarde status ontbreekt. neonfx-state.good.json is onbruikbaar (de rekening erin ontbreekt of klopt niet) en blijft bewaard als /app/data/b.json. Er is geen goede kopie, dus de bot begint opnieuw. Hier bewaard: b.json, c.json',
+    );
+    expect(tr('Could not save state: not saved, because it could not be loaded again: the strategies in it are not valid')).toBe(
+      'Status opslaan mislukt: niet opgeslagen, want dit is niet opnieuw te laden: de strategieën erin kloppen niet',
+    );
+    expect(tr(NO_BROKER)).toBe('De bot staat op pauze: er is geen broker ingesteld. Stel er een in, of sta nagemaakte koersen toe met NEONFX_SIMULATOR=on');
+    expect(tr(`NEONFX · ${NO_BROKER}. Until then nothing opens or closes, and open positions wait`)).toBe(
+      'NEONFX · De bot staat op pauze: er is geen broker ingesteld. Stel er een in, of sta nagemaakte koersen toe met NEONFX_SIMULATOR=on. Tot dan opent en sluit er niets en wachten open posities',
+    );
+    for (const s of ['PAUSED · no broker is set up', 'The simulator is on (NEONFX_SIMULATOR): this paper account now trades on made-up prices', 'the file does not hold what was written to it']) {
+      expect(tr(s)).not.toMatch(/\b(no|the|on|prices|paper|file|was|hold)\b/i);
+    }
   });
 
   it('translates multi-line bot messages, keeping indentation', () => {

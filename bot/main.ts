@@ -2,8 +2,9 @@
  * NEONFX 24/7 BOT
  *
  * Headless version of the terminal for an always-on machine (VPS, home server, Raspberry Pi).
- * It runs the simulated market, the paper account, the autopilot and the strategy lab
- * continuously, saves its state to disk, and serves a read-only status page.
+ * It runs the paper account, the autopilot and the strategy lab continuously on the prices of a
+ * demo broker, saves its state to disk, and serves a read-only status page. Without a broker it
+ * is paused. Made-up prices, for trying things out, have to be allowed: NEONFX_SIMULATOR=on.
  *
  *   npm run bot                     # build + start
  *   docker compose up -d            # or run it in Docker with auto-restart
@@ -17,6 +18,7 @@
  *   NEONFX_MAX_STRATEGIES  strategies trading at once, 1–12 (3)
  *   NEONFX_MAX_OPEN        autopilot positions open at once, 1–20 (6)
  *   NEONFX_MAX_PER_CCY     autopilot positions per currency, 1–8 (3)
+ *   NEONFX_SIMULATOR       on|off (off): made-up prices, only when no broker is set up at all
  * Put real OHLC CSV exports in <data>/history/ and the lab researches on those instead.
  * Notifications (Telegram, Discord, Slack, ntfy, webhook): see bot/notify.ts and the README.
  */
@@ -46,7 +48,7 @@ import type { Candle, Timeframe } from '../src/core/candles';
 import type { Quote } from '../src/core/rates';
 import { handleRequest, loadOrCreateToken } from './api';
 import { CTraderMarket, type Tokens } from './ctrader';
-import { BrokerLink, PriceFeed, researchRetry, type BotMarket } from './feed';
+import { BrokerLink, choosePrices, NO_BROKER, PriceFeed, researchRetry, simulatorAllowed, type BotMarket } from './feed';
 import { chooseLabData, fileDatasets } from './labData';
 import { soon, StateFile } from './stateFile';
 import type { BotControl, BotStatus, CandleRow, EngineOp, EngineOpResult, LiveDump, MarketDump, NotesDump } from '../src/core/botTypes';
@@ -208,17 +210,20 @@ async function main(): Promise<void> {
   if (loaded.problem) {
     log(loaded.problem, 'err');
     notifier.send(`NEONFX · ${loaded.problem}`, 'state', true);
-  }
+  } else if (loaded.from === 'new') log('No saved state: this is a new start');
 
-  // ---- price source: the configured broker (real prices, demo only), or the simulator when there is none
+  // ---- price source: a broker (real prices, demo only), or the simulator when that is allowed (see choosePrices)
   const feed = new PriceFeed();
   let sim = null as MarketSim | null;
   let oanda = null as Connection['oanda'];
   let ctrader = null as CTraderMarket | null;
-  // Also when only one of them is set: a forgotten value must not put the account on simulated prices.
-  const useCtrader = !!(env.NEONFX_CTRADER_CLIENT_ID || env.NEONFX_CTRADER_CLIENT_SECRET);
-  const brokers = [...(env.NEONFX_OANDA_TOKEN ? ['OANDA'] : []), ...(useCtrader ? ['cTrader'] : [])].join(' or ');
-  const connectOanda = async (token: string): Promise<Connection> => {
+  const prices = choosePrices(env, existsSync(CTRADER_TOKENS_FILE));
+  const names = prices.from === 'broker' ? prices.brokers : [];
+  const brokers = names.join(' or ');
+  if (brokers && simulatorAllowed(env)) log(`NEONFX_SIMULATOR is ignored: there are settings or saved tokens for ${brokers}, and the simulator never takes the place of a broker`, 'warn');
+  const connectOanda = async (): Promise<Connection> => {
+    const token = env.NEONFX_OANDA_TOKEN;
+    if (!token) throw new Error('Set NEONFX_OANDA_TOKEN');
     const client = new OandaClient(resolveBaseUrl(env.NEONFX_OANDA_URL), token);
     const account = env.NEONFX_OANDA_ACCOUNT || (await client.firstAccount());
     log(`Connecting to OANDA practice account ${maskId(account)}: loading real price history...`);
@@ -245,16 +250,16 @@ async function main(): Promise<void> {
     return { market, oanda: null, ctrader: market };
   };
   const connectBroker = async (): Promise<Connection> => {
-    if (!env.NEONFX_OANDA_TOKEN) return connectCtrader();
+    if (!names.includes('OANDA')) return connectCtrader();
     try {
-      return await connectOanda(env.NEONFX_OANDA_TOKEN);
+      return await connectOanda();
     } catch (e) {
-      if (!useCtrader) throw e;
+      if (!names.includes('cTrader')) throw e;
       log(`OANDA unavailable: ${e instanceof Error ? e.message : String(e)}. Trying cTrader`, 'err');
       return connectCtrader();
     }
   };
-  const link = brokers
+  const link = prices.from === 'broker'
     ? new BrokerLink(connectBroker, (error, wait, attempts) => {
         const msg = `${brokers} unavailable: ${error}. The bot is paused: no prices and no trades, and open positions wait. It tries again in ${Math.round(wait / 60_000)} min`;
         log(msg, 'err');
@@ -267,10 +272,13 @@ async function main(): Promise<void> {
     feed.use(c.market);
   };
   const first = link ? await link.attempt() : null;
-  const snap = link ? null : loadMarketSnapshot();
+  const snap = prices.from === 'simulator' ? loadMarketSnapshot() : null;
   if (first) useBroker(first);
   else if (link) feed.waitingFor = brokers;
-  else {
+  else if (prices.from === 'simulator') {
+    const msg = 'The simulator is on (NEONFX_SIMULATOR): this paper account now trades on made-up prices';
+    log(msg, 'warn');
+    notifier.send(`NEONFX · ${msg}`, 'broker', true);
     const seed = snap ? snap.seed : await chooseSeed(saved);
     const s = new MarketSim(seed, Date.now(), randomSeed(), snap ?? undefined);
     sim = s;
@@ -289,6 +297,10 @@ async function main(): Promise<void> {
       isOpen: () => s.isOpen(),
       advanceTo: (n, f) => s.advanceTo(n, f),
     });
+  } else {
+    const msg = `${NO_BROKER}. Until then nothing opens or closes, and open positions wait`;
+    log(msg, 'err');
+    notifier.send(`NEONFX · ${msg}`, 'broker', true);
   }
   log(`Price source: ${feed.label}`);
   const engine = new TradingEngine(parseState(saved.account) ?? freshState(), {
@@ -337,7 +349,7 @@ async function main(): Promise<void> {
   apState.config.lab = flag(env.NEONFX_LAB, true);
   if (env.NEONFX_MODE === 'strict' || env.NEONFX_MODE === 'explore') apState.config.mode = env.NEONFX_MODE;
   // auto: on real prices only strategies that also passed the holdout; on the simulator any validated one.
-  else if (env.NEONFX_MODE === 'auto') apState.config.mode = link ? 'strict' : 'explore';
+  else if (env.NEONFX_MODE === 'auto') apState.config.mode = sim ? 'explore' : 'strict';
   if (env.NEONFX_RISK && Number(env.NEONFX_RISK) > 0) apState.config.riskPct = Math.min(2, Number(env.NEONFX_RISK));
   if (env.NEONFX_TF === 'H1' || env.NEONFX_TF === 'H4') apState.config.tf = env.NEONFX_TF;
   // More strategies at once = more trades = data sooner; each strategy keeps its own rules.
@@ -407,7 +419,7 @@ async function main(): Promise<void> {
   // often as needed: the same prices change nothing, and new ones always get through.
   const refreshData = () => {
     const { tf, universe } = apState.config;
-    const d = chooseLabData({ tf, universe, mid: feed.mid, market: feed, ctrader, waiting: !!link && !feed.ready, files: () => realDatasets(tf, feed.mid) });
+    const d = chooseLabData({ tf, universe, mid: feed.mid, market: feed, ctrader, waiting: !feed.ready, files: () => realDatasets(tf, feed.mid) });
     const before = labStats?.dataId;
     apState.config.labData = d.labData;
     dataLabel = d.label;
@@ -637,6 +649,7 @@ async function main(): Promise<void> {
         error: b.error,
         nextTry: link?.nextTry ?? 0,
       },
+      simulator: !!sim,
       prices: { last: feed.lastPrice, open: feed.isOpen(), closedReason: feed.closedReason() },
       lab: {
         running: apState.config.lab,

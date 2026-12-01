@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import type * as Fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,6 +9,34 @@ import { load, loadValid, save } from '../src/core/storage';
 import { FakeMarket } from './helpers';
 
 /** The bot's state survives damage: nothing unreadable is overwritten, and nothing bad is written. */
+
+/**
+ * The disk as the bot sees it. `steps` counts its writes, syncs and renames. At step `cutAt` the
+ * power goes out: that write stops halfway, and nothing after it reaches the disk.
+ */
+const disk = vi.hoisted(() => ({ steps: 0, cutAt: Infinity, renamed: null as ((to: string) => void) | null }));
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof Fs>();
+  const step = (last: () => void, run: () => void) => {
+    disk.steps++;
+    if (disk.steps === disk.cutAt) last();
+    if (disk.steps >= disk.cutAt) throw new Error('the power is out');
+    run();
+  };
+  return {
+    ...fs,
+    writeFileSync: (f: Fs.PathOrFileDescriptor, d: string | NodeJS.ArrayBufferView) => {
+      const half = typeof d === 'string' ? d.slice(0, d.length / 2) : Buffer.from(d.buffer, d.byteOffset, d.byteLength >> 1);
+      step(() => fs.writeFileSync(f, half), () => fs.writeFileSync(f, d));
+    },
+    fsyncSync: (fd: number) => step(() => {}, () => fs.fsyncSync(fd)),
+    renameSync: (a: Fs.PathLike, b: Fs.PathLike) => {
+      step(() => {}, () => fs.renameSync(a, b));
+      disk.renamed?.(String(b));
+    },
+  };
+});
+afterEach(() => Object.assign(disk, { steps: 0, cutAt: Infinity, renamed: null }));
 
 interface State {
   account: unknown;
@@ -73,6 +102,7 @@ describe('the state file', () => {
     expect(got.problem).toContain('There is no good copy');
     s.save({ account: account() });
     expect(kept('unreadable').map((n) => readFileSync(join(dir, n), 'utf8')).sort()).toEqual(['also broken', 'broken']);
+    for (const n of kept('unreadable')) expect(got.problem).toContain(n);
   });
 
   it('keeps the same damaged file once, however often the bot restarts', () => {
@@ -89,16 +119,6 @@ describe('the state file', () => {
     mkdirSync(file); // reading this fails, and not because it is missing
     expect(() => open().load()).toThrow();
     expect(existsSync(file)).toBe(true);
-  });
-
-  it('keeps the copy of an earlier state when its file was removed for a new start', () => {
-    open().save({ account: account(1234) });
-    rmSync(file);
-    const s = open();
-    expect(s.load()).toEqual({ data: {}, from: 'new', problem: '' });
-    s.save({ account: account(10_000) });
-    const [old] = kept('before-new-start');
-    expect(balance(JSON.parse(readFileSync(join(dir, old), 'utf8')) as State)).toBe(1234);
   });
 
   it('never writes a state that could not be loaded again, and says why', () => {
@@ -139,6 +159,224 @@ describe('the state file', () => {
     clock += 3_600_000;
     expect(s.save({ account: account(4) })).toBe(true);
     expect(copy()).toBe(3);
+  });
+});
+
+describe('when the state file is gone', () => {
+  const copyFile = () => file.replace('.json', '.good.json');
+  const text = (f: string) => readFileSync(f, 'utf8');
+  /** An account with a history behind it, as an earlier run of the bot left it, and then without its file. */
+  function lost(): string {
+    const s = open();
+    s.save({ account: account(1234) });
+    rmSync(file);
+    utimesSync(s.copy, new Date('2026-11-30T18:00:00Z'), new Date('2026-11-30T18:00:00Z'));
+    return text(s.copy);
+  }
+
+  it('goes on with the good copy, says so with its time, and changes nothing on disk yet', () => {
+    const copy = lost();
+    const got = open().load();
+    expect([got.from, balance(got.data)]).toEqual(['copy', 1234]);
+    expect(got.problem).toBe('The saved state is missing. Restored from neonfx-state.good.json of 2026-11-30T18:00:00.000Z: what happened after that is not in it');
+    expect([names(), text(copyFile())]).toEqual([['neonfx-state.good.json'], copy]);
+  });
+
+  it('comes back with the same account after each restart, saved or not', () => {
+    const copy = lost();
+    for (let k = 0; k < 3; k++) {
+      clock += 30_000;
+      expect(open().load()).toMatchObject({ from: 'copy', data: { account: { balance: 1234 } } });
+      expect([names(), text(copyFile())]).toEqual([['neonfx-state.good.json'], copy]);
+    }
+    const s = open();
+    const { data } = s.load();
+    expect(s.save({ account: { ...(data.account as AccountState), balance: 1240 } })).toBe(true);
+    for (let k = 0; k < 2; k++) expect(open().load()).toMatchObject({ from: 'file', problem: '', data: { account: { balance: 1240 } } });
+  });
+
+  it('leaves the copy alone until the restored state has been saved, and for the first hour', () => {
+    const copy = lost();
+    const s = open();
+    s.load();
+    mkdirSync(`${file}.tmp`); // the first step of a write now fails
+    for (let k = 0; k < 4; k++) {
+      clock += 3_600_000;
+      expect([s.save({ account: account(5) }), existsSync(file), text(copyFile()) === copy]).toEqual([false, false, true]);
+    }
+    const again = open();
+    expect(balance(again.load().data)).toBe(1234);
+    rmdirSync(`${file}.tmp`);
+    expect(again.save({ account: { ...account(), balance: NaN } })).toBe(false);
+    clock += 3_599_000;
+    expect([again.save({ account: account(6) }), text(copyFile()) === copy]).toEqual([true, true]);
+    clock += 1000;
+    expect(again.save({ account: account(7) })).toBe(true);
+    expect([balance(JSON.parse(text(file)) as State), balance(JSON.parse(text(copyFile())) as State)]).toEqual([7, 7]);
+  });
+
+  const broken: [string, string][] = [
+    ['cut off halfway', '{"account":{"version":1,"bal'],
+    ['empty', ''],
+    ['without an account', '{"autopilot":{}}'],
+    ['with a balance that went wrong', JSON.stringify({ account: { ...freshState(), balance: NaN } })],
+  ];
+  it.each(broken)('a copy that is %s: a new start, which is said, and the copy is kept as it is', (_name, content) => {
+    writeFileSync(copyFile(), content);
+    for (let k = 0; k < 2; k++) {
+      const s = open();
+      const got = s.load();
+      expect([got.data, got.from]).toEqual([{}, 'new']);
+      expect(got.problem).toMatch(/^The saved state is missing\. neonfx-state\.good\.json can't be used \(.+\); it is kept as .+\. There is no good copy, so this is a new start\. Kept here: neonfx-state\.good\.unreadable-[0-9a-f]{12}\.json$/);
+      const [aside, ...more] = kept('unreadable');
+      expect([more, text(join(dir, aside)), got.problem.split(aside).length]).toEqual([[], content, 3]);
+      if (!k) continue;
+      for (const b of [8, 9]) {
+        expect(s.save({ account: account(b) })).toBe(true);
+        clock += 3_600_000;
+      }
+      expect([text(join(dir, aside)), balance(JSON.parse(text(copyFile())) as State)]).toEqual([content, 9]);
+    }
+  });
+
+  it('is never a silent new start when something was kept here before', () => {
+    lost();
+    writeFileSync(file, 'broken');
+    writeFileSync(`${file}.tmp`, JSON.stringify({ account: account(77) }));
+    expect(open().load().from).toBe('copy');
+    for (const n of ['neonfx-state.json', 'neonfx-state.good.json', 'neonfx-state.json.tmp']) rmSync(join(dir, n));
+    // Files of something else say nothing about the account.
+    for (const n of ['neonfx.log', 'neonfx-state.txt', 'other-0123456789ab.json']) writeFileSync(join(dir, n), '');
+    const was = names();
+    for (let k = 0; k < 2; k++) {
+      const got = open().load();
+      expect([got.data, got.from]).toEqual([{}, 'new']);
+      expect(got.problem).toBe(`The saved state is missing. There is no good copy, so this is a new start. Kept here: ${[...kept('unused'), ...kept('unreadable')].sort().join(', ')}`);
+      expect([kept('unused').length, kept('unreadable').length, names()]).toEqual([1, 1, was]);
+    }
+    for (const n of [...kept('unused'), ...kept('unreadable')]) rmSync(join(dir, n));
+    expect(open().load()).toEqual({ data: {}, from: 'new', problem: '' });
+  });
+
+  it('does not start when the copy is there but can\'t be read: it may be fine', () => {
+    mkdirSync(copyFile());
+    expect(() => open().load()).toThrow(/neonfx-state\.good\.json/);
+    expect(names()).toEqual(['neonfx-state.good.json']);
+  });
+
+  it.each([
+    ['gone', null],
+    ['damaged', 'broken'],
+  ])('with the file %s and no good copy, a write that only missed its name is used, and kept', (_name, content) => {
+    for (const bad of [null, 'also broken']) {
+      for (const left of [`${file}.tmp`, `${copyFile()}.tmp`]) {
+        for (const n of names()) rmSync(join(dir, n));
+        if (content !== null) writeFileSync(file, content);
+        if (bad !== null) writeFileSync(copyFile(), bad);
+        writeFileSync(left, JSON.stringify({ account: account(77) }));
+        const got = open().load();
+        expect([got.from, balance(got.data)]).toEqual(['copy', 77]);
+        expect(got.problem).toContain(`Restored from ${left.slice(dir.length + 1)} of `);
+        // It is the good copy now, so the next write can't damage it.
+        expect([existsSync(left), balance(JSON.parse(text(copyFile())) as State)]).toEqual([false, 77]);
+        expect(balance(open().load().data)).toBe(77);
+        for (const was of [content, bad]) if (was !== null) expect(kept('unreadable').map((n) => text(join(dir, n)))).toContain(was);
+      }
+    }
+  });
+
+  it('prefers the good copy, and never uses a write that was cut off', () => {
+    lost();
+    writeFileSync(`${file}.tmp`, JSON.stringify({ account: account(77) }));
+    expect(balance(open().load().data)).toBe(1234);
+    rmSync(copyFile());
+    writeFileSync(`${file}.tmp`, JSON.stringify({ account: account(77) }).slice(0, -1));
+    const got = open().load();
+    expect([got.from, got.problem]).toEqual(['new', expect.stringContaining("neonfx-state.json.tmp can't be used")]);
+    expect(kept('unreadable')).toHaveLength(1);
+  });
+
+  it('keeps a finished write that it does not use: the next write would go over it', () => {
+    for (const damaged of [false, true]) {
+      for (const n of names()) rmSync(join(dir, n));
+      lost();
+      if (damaged) writeFileSync(file, 'broken');
+      // Both can hold trades that the copy does not have. One that was cut off holds nothing.
+      const left = [`${file}.tmp`, `${copyFile()}.tmp`].map((f, k) => [f, JSON.stringify({ account: account(77 + k) })]);
+      for (const [f, content] of left) writeFileSync(f, content);
+      for (let k = 0; k < 2; k++) {
+        const s = open();
+        const got = s.load();
+        expect([got.from, balance(got.data)]).toEqual(['copy', 1234]);
+        expect(kept('unused').map((n) => text(join(dir, n))).sort()).toEqual(left.map(([, content]) => content));
+        for (const n of kept('unused')) expect(got.problem).toContain(n);
+        expect(got.problem).toMatch(/of 2026-11-30T18:00:00\.000Z: what happened after that is not in it\. neonfx-state\.json\.tmp is not used; it is kept as .+\. neonfx-state\.good\.json\.tmp is not used; it is kept as /);
+        if (!k) continue;
+        expect(s.save({ account: account(5) })).toBe(true);
+        expect(kept('unused')).toHaveLength(2);
+      }
+    }
+    for (const n of names()) rmSync(join(dir, n));
+    lost();
+    writeFileSync(`${file}.tmp`, '{"account":');
+    expect([open().load().problem.includes('not used'), kept('unused')]).toEqual([false, []]);
+    // The same when the write of the state itself is the one that is used.
+    for (const n of names()) rmSync(join(dir, n));
+    for (const [k, f] of [`${file}.tmp`, `${copyFile()}.tmp`].entries()) writeFileSync(f, JSON.stringify({ account: account(77 + k) }));
+    expect([balance(open().load().data), kept('unused').map((n) => balance(JSON.parse(text(join(dir, n))) as State))]).toEqual([77, [78]]);
+  });
+
+  const begins: [string, () => void][] = [
+    ['the file is gone', () => void lost()],
+    ['the file is damaged', () => (lost(), writeFileSync(file, 'broken'))],
+    ['a newer finished write is left next to the copy', () => (lost(), writeFileSync(`${file}.tmp`, JSON.stringify({ account: account(1237) })))],
+    ['only a finished write is left', () => writeFileSync(`${file}.tmp`, JSON.stringify({ account: account(1234) }))],
+    ['the copy is damaged and a finished write is left', () => (writeFileSync(copyFile(), 'broken'), writeFileSync(`${file}.tmp`, JSON.stringify({ account: account(1234) })))],
+  ];
+  it.each(begins)('%s: the power can go out at any step of the recovery, and the account is never lost', (_name, begin) => {
+    const run = () => {
+      const s = open();
+      const { data } = s.load();
+      for (const add of [1, 2, 3]) {
+        if (!s.save({ account: { ...(data.account as AccountState), balance: 1234 + add } })) throw new Error(s.error);
+        clock += 3_600_000;
+      }
+    };
+    begin();
+    disk.steps = 0;
+    run();
+    const total = disk.steps;
+    expect(total).toBeGreaterThan(12);
+    for (let cut = 1; cut <= total; cut++) {
+      for (const n of names()) rmSync(join(dir, n));
+      begin();
+      Object.assign(disk, { steps: 0, cutAt: cut });
+      try {
+        run();
+      } catch (e) {
+        expect(String(e)).toContain('the power is out');
+      }
+      expect(disk.steps).toBeGreaterThanOrEqual(cut);
+      disk.cutAt = Infinity;
+      const got = open().load();
+      expect([cut, got.from === 'new', [1234, 1235, 1236, 1237].includes(balance(got.data) ?? 0)]).toEqual([cut, false, true]);
+    }
+  });
+});
+
+describe('a disk that does not hold what was written to it', () => {
+  it('is reported, and what it holds never reaches the good copy', () => {
+    const s = open(0); // a copy with every save
+    s.save({ account: account(1) });
+    const copy = readFileSync(s.copy, 'utf8');
+    disk.renamed = (to) => to === file && writeFileSync(file, JSON.stringify({ account: account(666) }));
+    clock += 60_000;
+    expect(s.save({ account: account(2) })).toBe(false);
+    expect([s.error, s.savedAt]).toEqual(['the file does not hold what was written to it', clock - 60_000]);
+    expect(readFileSync(s.copy, 'utf8')).toBe(copy);
+    disk.renamed = null;
+    expect([s.save({ account: account(3) }), s.error]).toEqual([true, '']);
+    expect(balance(JSON.parse(readFileSync(s.copy, 'utf8')) as State)).toBe(3);
   });
 });
 

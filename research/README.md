@@ -14,6 +14,7 @@ They run in their own container next to the bot (`run.sh`, one CPU), not inside 
 | `fx_styles.py` | Do value (purchasing power) and dollar carry improve on carry, alone or together? With the bar the combination had to clear. |
 | `clock_effects.py` | Two effects that follow the clock: the night a broker books three days of interest at once, and moves that recur at the same hours of the day. |
 | `patterns.py` | Seven chart patterns as fixed rules: false breakouts, bounces at levels, range breakouts, a trend pullback. |
+| `holdout_power.ts` | How long does an independent test of the lab's choice have to take, how often would it be wrong, and what is the lab's own holdout worth on prices without any edge? The numbers behind `docs/holdout-voorstel.md`; it changes nothing. |
 | `mt5/NeonfxExport.mq5` + `icm_import.py` | Export a broker's own history from MetaTrader 5 (bars, real spreads from ticks, swap rates) and check it before use. |
 
 ## Findings (26 November 2026, Yahoo Finance history, 16 pairs)

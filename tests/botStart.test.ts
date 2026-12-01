@@ -1,0 +1,226 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { build } from 'vite';
+import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, TradingEngine, type AccountState } from '../src/core/account';
+import { freshAutopilotState, type AutopilotState } from '../src/core/autopilot';
+import type { BotStatus, EngineOpResult, MarketDump } from '../src/core/botTypes';
+import type { HealthItem } from '../src/core/health';
+import { INSTRUMENTS } from '../src/core/instruments';
+import { FakeMarket } from './helpers';
+
+/**
+ * The real bot, built and started as on a server, on a paper account with trades behind it. What
+ * it does with its settings decides which prices open and close those trades. Its connections
+ * to the outside are replaced: every attempt is written to its log and fails. Only its messages
+ * to the owner arrive, also in that log.
+ */
+
+const NO_NETWORK = `data:text/javascript,${encodeURIComponent(`
+  globalThis.fetch = async (url, init) => {
+    if (url === 'http://owner.test/') return console.log('SENT ' + JSON.parse(init.body).text), { ok: true, status: 200 };
+    console.log('OUTSIDE ' + url);
+    throw new Error('no network in a test');
+  };
+  globalThis.WebSocket = class { constructor(url) { console.log('OUTSIDE ' + url); setTimeout(() => this.onerror?.()); } send() {} close() {} };
+`)}`;
+const CTRADER = {
+  NEONFX_CTRADER_CLIENT_ID: 'made-up-id',
+  NEONFX_CTRADER_CLIENT_SECRET: 'made-up-secret',
+  NEONFX_CTRADER_ACCESS_TOKEN: 'made-up-access',
+  NEONFX_CTRADER_REFRESH_TOKEN: 'made-up-refresh',
+};
+const SIM_ON = { NEONFX_SIMULATOR: 'on' };
+const MESSAGES = { NEONFX_WEBHOOK: 'http://owner.test/' };
+
+// Starting a bot takes longer on a slow or busy computer, and most tests do it twice.
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
+
+interface OnDisk {
+  account: AccountState;
+  autopilot: AutopilotState;
+}
+let built = '';
+let dir = '';
+let bot: ChildProcess | null = null;
+let output = '';
+let port = 0;
+
+beforeAll(async () => {
+  built = mkdtempSync(join(tmpdir(), 'neonfx-built-'));
+  await build({ configFile: 'vite.bot.config.ts', logLevel: 'silent', build: { outDir: built, emptyOutDir: false } });
+});
+afterAll(() => rmSync(built, { recursive: true, force: true }));
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'neonfx-bot-'));
+  output = '';
+});
+afterEach(async () => {
+  await stop('SIGKILL');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const path = (name: string) => join(dir, 'data', name);
+const read = (name: string) => readFileSync(path(name), 'utf8');
+const onDisk = () => JSON.parse(read('neonfx-state.json')) as OnDisk;
+
+/** A paper account as a bot on a demo broker's prices leaves it: a closed trade, an open one and a waiting order. */
+function account(): OnDisk {
+  const m = new FakeMarket();
+  const e = new TradingEngine(freshState({ ...DEFAULT_SETTINGS }, DEFAULT_GUARD), m);
+  e.onTick();
+  const buy = (symbol: string) => e.submit({ symbol, side: 'buy', units: 10_000, type: 'market', slPips: 20, tpPips: 40 }).ok;
+  expect([buy('EURUSD'), e.close(e.state.positions[0].id).ok, buy('GBPUSD')]).toEqual([true, true, true]);
+  expect(e.submit({ symbol: 'EURUSD', side: 'buy', units: 10_000, type: 'limit', price: 1.05, slPips: 20 }).ok).toBe(true);
+  const saved: OnDisk = { account: e.state, autopilot: freshAutopilotState() };
+  mkdirSync(path(''), { recursive: true });
+  writeFileSync(path('neonfx-state.json'), JSON.stringify({ version: 1, savedAt: 0, ...saved, market: { t: 0, rates: null }, lab: { hof: [], stats: {} } }));
+  return JSON.parse(JSON.stringify(saved)) as OnDisk;
+}
+/** What only prices can change, and what the bot may not touch without them. */
+const trades = ({ account: a }: OnDisk) => [a.balance, a.positions, a.orders, a.history, a.day, a.nextId];
+
+async function start(env: Record<string, string>): Promise<BotStatus> {
+  // A port that is free now, picked by the system: never one that is in use.
+  const probe = createServer();
+  await new Promise<void>((r) => probe.listen(0, '127.0.0.1', r));
+  port = (probe.address() as AddressInfo).port;
+  await new Promise((r) => probe.close(r));
+  bot = spawn(process.execPath, ['--import', NO_NETWORK, join(built, 'neonfx-bot.mjs')], {
+    cwd: dir,
+    // Nothing of this computer's own settings.
+    env: { PATH: process.env.PATH, NEONFX_DATA: path(''), NEONFX_PORT: String(port), NEONFX_HOST: '127.0.0.1', NEONFX_MODE: 'auto', NEONFX_LAB_DUTY: '0.1', ...env },
+  });
+  for (const s of [bot.stdout, bot.stderr]) s?.on('data', (d: Buffer) => (output += d.toString()));
+  for (const end = Date.now() + 40_000; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+    if (bot.exitCode !== null) break;
+    const s = await status().catch(() => null);
+    if (s) return s;
+  }
+  throw new Error(`The bot did not start:\n${output}`);
+}
+const status = async () => (await (await fetch(`http://127.0.0.1:${port}/status`)).json()) as BotStatus;
+async function api<T>(url: string, body?: unknown): Promise<[number, T]> {
+  const headers = { 'x-neonfx-token': read('neonfx-token.txt').trim() };
+  const r = await fetch(`http://127.0.0.1:${port}${url}`, body ? { method: 'POST', headers, body: JSON.stringify(body) } : { headers });
+  return [r.status, (await r.json()) as T];
+}
+async function stop(signal: NodeJS.Signals): Promise<void> {
+  const b = bot;
+  bot = null;
+  if (!b || b.exitCode !== null || b.signalCode !== null) return;
+  const gone = new Promise((r) => b.once('exit', r));
+  b.kill(signal);
+  await gone;
+}
+const check = (s: BotStatus, id: HealthItem['id']) => s.health!.items.find((i) => i.id === id)!;
+const outside = () => [...output.matchAll(/^OUTSIDE (.+)$/gm)].map((m) => m[1]);
+
+/** The bot runs without prices, says why, and leaves the account alone: also by hand, and over a restart. */
+async function staysPaused(env: Record<string, string>, label: string, reason: RegExp): Promise<BotStatus> {
+  const before = account();
+  let s: BotStatus | null = null;
+  for (let run = 0; run < 2; run++) {
+    s = await start(env);
+    await new Promise((r) => setTimeout(r, 1500)); // past the first rounds of prices and signals
+    s = await status();
+    expect([s.feed, s.marketOpen, s.lastPrice, s.summary?.realPrices]).toEqual([label, false, 0, false]);
+    expect(s.closedReason).toMatch(reason);
+    expect([check(s, 'broker').state, check(s, 'prices').state, s.health!.state]).toEqual(['fail', 'fail', 'fail']);
+    expect(s.health!.items.map((i) => i.text).join()).not.toMatch(/simulated/i);
+    // The lab may go on, but nothing is chosen on what it finds.
+    expect([s.lab.provisional, s.lab.best, s.lab.validated, check(s, 'data').state]).toEqual([true, [], undefined, 'warn']);
+    expect((await api('/api/market'))[0]).toBe(503);
+    const [, live] = await api<{ real: boolean; quotes: unknown[] }>('/api/live?h=0');
+    expect([live.real, live.quotes]).toEqual([false, []]);
+    const id = before.account.positions[0].id;
+    for (const op of [{ op: 'close', id }, { op: 'submit', req: { symbol: 'EURUSD', side: 'buy', units: 1000, type: 'market', slPips: 20 } }]) {
+      expect((await api<EngineOpResult>('/api/engine', op))[1]).toMatchObject({ ok: false });
+    }
+    await stop('SIGTERM');
+    expect(trades(onDisk())).toEqual(trades(before));
+    expect([existsSync(path('neonfx-market.json.gz')), output.includes('Price source: SIM')]).toEqual([false, false]);
+  }
+  expect(output).not.toMatch(/made-up-|Crash|Fatal/);
+  return s!;
+}
+
+describe('a bot with an account that was traded on the prices of a demo broker', () => {
+  it('without any broker setting: pauses, says why and does not fall back on the simulator', async () => {
+    const s = await staysPaused(MESSAGES, 'PAUSED · no broker is set up', /^The bot is paused: no broker is set up/);
+    expect(check(s, 'mode')).toMatchObject({ state: 'ok', text: 'Paper account. No broker is set up, so no order can be sent' });
+    expect([s.broker, s.autopilot.mode]).toEqual([null, 'strict']);
+    expect(output).toMatch(/\[ERR\] The bot is paused: no broker is set up/);
+    expect(output.match(/^SENT NEONFX · The bot is paused: no broker is set up/gm)).toHaveLength(2); // once each start
+    expect(outside()).toEqual([]);
+  });
+
+  it('with the settings of docker-compose.yml and an empty .env: the same', async () => {
+    // As compose fills them in, also the ones that are empty.
+    const compose = readFileSync('docker-compose.yml', 'utf8');
+    const env = Object.fromEntries([...compose.matchAll(/^ {6}(NEONFX_\w+): "(?:\$\{\w+:-(\w*)\}|([^"$]*))"/gm)].map((m) => [m[1], m[2] ?? m[3]]));
+    expect(env).toMatchObject({ NEONFX_SIMULATOR: 'off', NEONFX_OANDA_TOKEN: '', NEONFX_CTRADER_CLIENT_ID: '', NEONFX_CTRADER_REFRESH_TOKEN: '', NEONFX_AUTO: 'on' });
+    await staysPaused({ ...env, NEONFX_LANG: 'en', NEONFX_LAB_DUTY: '0.1' }, 'PAUSED · no broker is set up', /no broker is set up/);
+    expect(outside()).toEqual([]);
+  });
+
+  it('with only part of the cTrader settings: pauses, also when the simulator is allowed', async () => {
+    const s = await staysPaused({ ...SIM_ON, NEONFX_CTRADER_ACCESS_TOKEN: 'made-up-access' }, 'PAUSED · waiting for cTrader', /it waits for cTrader$/);
+    expect(check(s, 'broker').text).toContain('Set both NEONFX_CTRADER_CLIENT_ID and NEONFX_CTRADER_CLIENT_SECRET');
+    expect(output).toMatch(/\[WARN\] NEONFX_SIMULATOR is ignored/);
+    expect(outside()).toEqual([]);
+  });
+
+  it('with cTrader\'s tokens still in the data folder: pauses, also when the simulator is allowed', async () => {
+    mkdirSync(path(''), { recursive: true });
+    writeFileSync(path('ctrader-tokens.json'), '{}');
+    await staysPaused(SIM_ON, 'PAUSED · waiting for cTrader', /it waits for cTrader$/);
+    expect(read('ctrader-tokens.json')).toBe('{}');
+    expect(outside()).toEqual([]);
+  });
+
+  it('when the broker can\'t be reached: pauses, also when the simulator is allowed, and only tries its demo address', async () => {
+    const s = await staysPaused({ ...SIM_ON, ...CTRADER }, 'PAUSED · waiting for cTrader', /it waits for cTrader$/);
+    expect(check(s, 'broker').text).toMatch(/^Not connected with cTrader: Could not connect/);
+    expect([...new Set(outside())]).toEqual(['wss://demo.ctraderapi.com:5036']);
+  });
+});
+
+it('a bot whose state file is gone goes on with the account of the good copy, and shows it', async () => {
+  const before = account();
+  await start({});
+  await stop('SIGTERM');
+  rmSync(path('neonfx-state.json'));
+  const s = await start(MESSAGES);
+  expect([s.account.balance, s.account.trades, s.positions.map((p) => p.id)]).toEqual([before.account.balance, 1, [before.account.positions[0].id]]);
+  const restored = 'The saved state is missing. Restored from neonfx-state.good.json of ';
+  expect(check(s, 'save')).toMatchObject({ state: 'warn', text: expect.stringContaining(restored) }); // at once, before the first save
+  expect([output.includes(`[ERR] ${restored}`), output.includes(`SENT NEONFX · ${restored}`)]).toEqual([true, true]);
+  await stop('SIGTERM');
+  expect(trades(onDisk())).toEqual(trades(before));
+  expect(check(await start({}), 'save').text).not.toMatch(/missing/);
+});
+
+it('a bot with nothing saved says that this is a new start', async () => {
+  expect((await start({})).account).toMatchObject({ balance: DEFAULT_SETTINGS.startBalance, trades: 0 });
+  expect(output).toContain('No saved state: this is a new start');
+});
+
+it('the simulator runs when it is allowed and there is no broker at all, and never looks like real prices', async () => {
+  const s = await start({ ...SIM_ON, ...MESSAGES });
+  expect([s.feed, s.summary?.realPrices, s.broker, s.autopilot.mode]).toEqual([expect.stringMatching(/^SIM · /), false, null, 'explore']);
+  expect(check(s, 'mode').text).toBe('Paper account on simulated prices, without a broker');
+  expect([check(s, 'broker').state, check(s, 'prices').state, s.health!.state].filter((x) => x === 'ok')).toEqual([]);
+  const on = 'The simulator is on (NEONFX_SIMULATOR)';
+  expect([output.includes(`[WARN] ${on}`), output.includes(`SENT NEONFX · ${on}`)]).toEqual([true, true]);
+  const [code, m] = await api<MarketDump>('/api/market');
+  expect([code, m.real, m.quotes.length]).toEqual([200, false, INSTRUMENTS.length]);
+  // Only the reference rates it starts from; no broker.
+  expect(outside().filter((u) => !u.startsWith('https://api.frankfurter.app/'))).toEqual([]);
+  await stop('SIGTERM');
+  expect(existsSync(path('neonfx-market.json.gz'))).toBe(true);
+});

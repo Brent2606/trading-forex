@@ -28,6 +28,9 @@ services:
       # NEONFX_TELEGRAM_CHAT: "${NEONFX_TELEGRAM_CHAT}"
       # NEONFX_NTFY_URL: "https://ntfy.sh/your-long-random-topic"
       # NEONFX_DISCORD_WEBHOOK: "${NEONFX_DISCORD_WEBHOOK}"
+      # Without any broker setting the bot is paused. "on" allows made-up prices instead (for trying
+      # things out, with a data folder of its own). Never used when there are broker settings.
+      NEONFX_SIMULATOR: "${NEONFX_SIMULATOR:-off}"
       # Real prices from an OANDA practice (demo) account. Real-money accounts are not supported.
       NEONFX_OANDA_TOKEN: "${NEONFX_OANDA_TOKEN:-}"
       # cTrader demo account (real broker prices). Values come from /opt/neonfx/.env (neonfx-set-ctrader).

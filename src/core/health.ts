@@ -13,8 +13,10 @@ export interface HealthItem {
 
 export interface HealthInput {
   now: number;
-  /** The configured broker, or null without one (simulated prices). `demo`: that was checked when it connected. */
+  /** The broker that is set up, or null without one. `demo`: that was checked when it connected. */
   broker: { name: string; connected: boolean; demo: boolean; mirror: boolean; error: string; nextTry: number } | null;
+  /** The prices come from the simulator. Without it and without a broker there are none. */
+  simulator: boolean;
   prices: { last: number; open: boolean; closedReason: string | null };
   lab: {
     running: boolean;
@@ -88,25 +90,26 @@ export function shownChecks(items: readonly HealthItem[] | undefined, received: 
   return [{ id: 'status', label: 'Status of the bot', state: 'fail', text: received > 0 ? `No status from the bot since ${when(received)}: what is shown here is old` : 'There is no status from the bot yet' }];
 }
 
-function mode({ broker: b }: HealthInput): [HealthState, string] {
-  if (!b) return ['ok', 'Paper account on simulated prices, without a broker'];
+function mode({ broker: b, simulator }: HealthInput): [HealthState, string] {
+  if (!b) return ['ok', simulator ? 'Paper account on simulated prices, without a broker' : 'Paper account. No broker is set up, so no order can be sent'];
   if (!b.connected) return ['ok', 'Paper account. No broker is connected, so no order can be sent'];
   if (!b.demo) return ['fail', `It is not known that the ${b.name} account is a demo account`];
   return b.mirror ? ['warn', `Paper account. Trades are also copied to the ${b.name} demo account`] : ['ok', `Paper account. The ${b.name} demo account only gives prices: no orders are sent`];
 }
 
-function broker({ broker: b, now }: HealthInput): [HealthState, string] {
-  if (!b) return ['unknown', 'No broker is set up'];
+function broker({ broker: b, simulator, now }: HealthInput): [HealthState, string] {
+  if (!b) return simulator ? ['unknown', 'No broker is set up'] : ['fail', 'No broker is set up, and the simulator is not allowed'];
   if (b.connected) return b.error ? ['warn', b.error] : ['ok', `Connected with ${b.name}`];
   const next = b.nextTry > now ? `. Next attempt in ${ago(b.nextTry - now)}` : '';
   return ['fail', `Not connected with ${b.name}${b.error ? `: ${b.error}` : ''}${next}`];
 }
 
-function prices({ prices: p, now, broker: b }: HealthInput): [HealthState, string] {
+function prices({ prices: p, now, broker: b, simulator }: HealthInput): [HealthState, string] {
   const last = p.last > 0 ? `. Last price: ${when(p.last)}` : '. There was no price yet';
   if (!p.open) return isFxOpen(now) || p.closedReason ? ['fail', `${p.closedReason ?? 'The market is not open'}${last}`] : ['unknown', `The market is closed for the weekend${last}`];
   if (!fresh(p.last, now, PRICE_AGE)) return ['fail', `The market counts as open, but there are no current prices${last}`];
-  return b ? ['ok', `Real prices, the last one ${ago(now - p.last)} ago`] : ['warn', 'Simulated prices: not a market feed'];
+  if (simulator) return ['warn', 'Simulated prices: not a market feed'];
+  return b ? ['ok', `Real prices, the last one ${ago(now - p.last)} ago`] : ['fail', 'Prices come in, but it is not known where from'];
 }
 
 function data({ lab: l, now }: HealthInput): [HealthState, string] {
@@ -148,7 +151,8 @@ function account({ account: a }: HealthInput): [HealthState, string] {
 function save({ save: s, now }: HealthInput): [HealthState, string] {
   if (!s) return ['unknown', 'Kept in this browser'];
   if (s.error) return ['fail', `The state is not saved: ${s.error}`];
-  if (!(s.at > 0)) return ['unknown', 'Nothing was saved yet'];
+  // What happened to the saved state at the start is shown at once, and not after the first save.
+  if (!(s.at > 0)) return s.problem ? ['warn', s.problem] : ['unknown', 'Nothing was saved yet'];
   if (!fresh(s.at, now, SAVE_AGE)) return ['fail', `The state was last saved on ${when(s.at)}`];
   return s.problem ? ['warn', s.problem] : ['ok', `Saved ${ago(now - s.at)} ago`];
 }
