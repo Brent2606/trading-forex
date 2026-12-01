@@ -788,6 +788,7 @@ const RULES: Rule[] = [
   [/^No new prices from (.+): trading waits until they return$/, (b) => `Geen nieuwe koersen van ${b}: handelen wacht tot ze terug zijn`],
   [/^(.+) unavailable: (.+)\. The bot is paused: no prices and no trades, and open positions wait\. It tries again in (\d+) min$/, (b, e, n) => `${b} niet bereikbaar: ${e}. De bot staat op pauze: geen koersen en geen trades, en open posities wachten. Over ${n} min probeert hij het opnieuw`],
   [/^Connected after (\d+) attempts: (.+)\. The bot goes on\.$/, (n, l) => `Verbonden na ${n} pogingen: ${l}. De bot gaat verder.`],
+  [/^(The saved state .+)\. (\S+\.tmp) is not used; it is kept as (.+)$/, (w, f, k) => `${tr(w)}. ${f} is niet gebruikt en blijft bewaard als ${k}`],
   [/^(The saved state .+)\. Restored from (.+) of (\S+): what happened after that is not in it$/, (w, f, at) => `${tr(w)}. Hersteld uit ${f} van ${at}: wat daarna is gebeurd, staat er niet in`],
   [/^(The saved state .+)\. There is no good copy, so this is a new start$/, (w) => `${tr(w)}. Er is geen goede kopie, dus de bot begint opnieuw`],
   [/^(The saved state .+)\. (\S+\.(?:json|tmp)) can't be used \((.+)\); it is kept as (.+)$/, (w, f, why, k) => `${tr(w)}. ${f} is onbruikbaar (${tr(why)}) en blijft bewaard als ${k}`],

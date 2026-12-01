@@ -51,7 +51,8 @@ export class StateFile<T extends object> {
     }
     const problems = [main.missing ? 'The saved state is missing' : `The saved state can't be used (${main.why}); it is kept as ${this.setAside(this.file)}`];
     // The good copy, or else a write that was finished and only missed its name.
-    for (const source of [this.copy, `${this.file}.tmp`, `${this.copy}.tmp`]) {
+    const writes = [`${this.file}.tmp`, `${this.copy}.tmp`];
+    for (const source of [this.copy, ...writes]) {
       const other = this.read(source);
       if (other.ok) {
         const at = new Date(statSync(source).mtimeMs).toISOString();
@@ -59,6 +60,8 @@ export class StateFile<T extends object> {
         if (source !== this.copy) renameSync(source, this.copy);
         this.copiedAt = this.now();
         problems.push(`Restored from ${basename(source)} of ${at}: what happened after that is not in it`);
+        // Another finished write can be newer, and the next one would go over it as well.
+        for (const left of writes) if (this.holdsState(left)) problems.push(`${basename(left)} is not used; it is kept as ${this.setAside(left, 'unused')}`);
         return { data: other.data, from: 'copy', problem: problems.join('. ') };
       }
       if (!other.missing) problems.push(`${basename(source)} can't be used (${other.why}); it is kept as ${this.setAside(source)}`);
@@ -106,14 +109,23 @@ export class StateFile<T extends object> {
     }
   }
 
+  /** One that can't be read is no reason to stop here: it can't be written over either. */
+  private holdsState(file: string): boolean {
+    try {
+      return this.read(file).ok;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Keeps the content of a file under a name that is made from that content, so the same file
    * is kept once, however often the bot restarts. Throws when that is not possible: then the
    * bot must not start, because its first save would overwrite the only copy.
    */
-  private setAside(file: string): string {
+  private setAside(file: string, what = 'unreadable'): string {
     const bytes = readFileSync(file);
-    const kept = file.replace(/(\.json)?$/, `.unreadable-${createHash('sha256').update(bytes).digest('hex').slice(0, 12)}.json`);
+    const kept = file.replace(/(\.json)?$/, `.${what}-${createHash('sha256').update(bytes).digest('hex').slice(0, 12)}.json`);
     if (!existsSync(kept)) this.write(kept, bytes);
     return kept;
   }

@@ -277,9 +277,40 @@ describe('when the state file is gone', () => {
     expect(kept('unreadable')).toHaveLength(1);
   });
 
+  it('keeps a finished write that it does not use: the next write would go over it', () => {
+    for (const damaged of [false, true]) {
+      for (const n of names()) rmSync(join(dir, n));
+      lost();
+      if (damaged) writeFileSync(file, 'broken');
+      // Both can hold trades that the copy does not have. One that was cut off holds nothing.
+      const left = [`${file}.tmp`, `${copyFile()}.tmp`].map((f, k) => [f, JSON.stringify({ account: account(77 + k) })]);
+      for (const [f, content] of left) writeFileSync(f, content);
+      for (let k = 0; k < 2; k++) {
+        const s = open();
+        const got = s.load();
+        expect([got.from, balance(got.data)]).toEqual(['copy', 1234]);
+        expect(kept('unused').map((n) => text(join(dir, n))).sort()).toEqual(left.map(([, content]) => content));
+        for (const n of kept('unused')) expect(got.problem).toContain(n);
+        expect(got.problem).toMatch(/of 2026-11-30T18:00:00\.000Z: what happened after that is not in it\. neonfx-state\.json\.tmp is not used; it is kept as .+\. neonfx-state\.good\.json\.tmp is not used; it is kept as /);
+        if (!k) continue;
+        expect(s.save({ account: account(5) })).toBe(true);
+        expect(kept('unused')).toHaveLength(2);
+      }
+    }
+    for (const n of names()) rmSync(join(dir, n));
+    lost();
+    writeFileSync(`${file}.tmp`, '{"account":');
+    expect([open().load().problem.includes('not used'), kept('unused')]).toEqual([false, []]);
+    // The same when the write of the state itself is the one that is used.
+    for (const n of names()) rmSync(join(dir, n));
+    for (const [k, f] of [`${file}.tmp`, `${copyFile()}.tmp`].entries()) writeFileSync(f, JSON.stringify({ account: account(77 + k) }));
+    expect([balance(open().load().data), kept('unused').map((n) => balance(JSON.parse(text(join(dir, n))) as State))]).toEqual([77, [78]]);
+  });
+
   const begins: [string, () => void][] = [
     ['the file is gone', () => void lost()],
     ['the file is damaged', () => (lost(), writeFileSync(file, 'broken'))],
+    ['a newer finished write is left next to the copy', () => (lost(), writeFileSync(`${file}.tmp`, JSON.stringify({ account: account(1237) })))],
     ['only a finished write is left', () => writeFileSync(`${file}.tmp`, JSON.stringify({ account: account(1234) }))],
     ['the copy is damaged and a finished write is left', () => (writeFileSync(copyFile(), 'broken'), writeFileSync(`${file}.tmp`, JSON.stringify({ account: account(1234) })))],
   ];

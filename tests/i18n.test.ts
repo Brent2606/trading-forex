@@ -115,6 +115,11 @@ describe('Dutch translation', () => {
     ).toBe(
       'De bewaarde status is onbruikbaar (het bestand is leeg) en blijft bewaard als /app/data/a.json. neonfx-state.good.json is onbruikbaar (het is geen bewaarde status) en blijft bewaard als /app/data/b.json. Hersteld uit neonfx-state.json.tmp van 2026-12-01T10:00:00.000Z: wat daarna is gebeurd, staat er niet in',
     );
+    expect(
+      tr('The saved state is missing. Restored from neonfx-state.good.json of 2026-12-01T10:00:00.000Z: what happened after that is not in it. neonfx-state.json.tmp is not used; it is kept as /app/data/c.json. neonfx-state.good.json.tmp is not used; it is kept as /app/data/d.json'),
+    ).toBe(
+      'De bewaarde status ontbreekt. Hersteld uit neonfx-state.good.json van 2026-12-01T10:00:00.000Z: wat daarna is gebeurd, staat er niet in. neonfx-state.json.tmp is niet gebruikt en blijft bewaard als /app/data/c.json. neonfx-state.good.json.tmp is niet gebruikt en blijft bewaard als /app/data/d.json',
+    );
     expect(tr("The saved state is missing. neonfx-state.good.json can't be used (the account in it is missing or not valid); it is kept as /app/data/b.json. There is no good copy, so this is a new start")).toBe(
       'De bewaarde status ontbreekt. neonfx-state.good.json is onbruikbaar (de rekening erin ontbreekt of klopt niet) en blijft bewaard als /app/data/b.json. Er is geen goede kopie, dus de bot begint opnieuw',
     );
