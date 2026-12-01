@@ -23,8 +23,9 @@ eigenaar. Alles blijft PAPER/DEMO.
 3. Zolang een ronde loopt, krijgt het lab geen enkele candle van na het vastleggen.
 4. De hoofdtoets gaat over de **groep**. Eén regel maakt ongeveer 12 trades per maand. Een voordeel
    van 0,2R per trade aantonen kost dan ongeveer 69 maanden. Met de groep kost het ongeveer 11.
-5. Er komen hooguit vier rondes, met samen hooguit 5% kans dat een groep zonder voordeel slaagt.
-   Elke periode telt één keer. Er zijn geen tussenstanden.
+5. Er komen hooguit vier rondes. Samen mogen die hooguit 5% kans geven dat een groep zonder
+   voordeel slaagt; fase 1 moet aantonen dat dit klopt. Elke periode telt één keer. Er zijn geen
+   tussenstanden.
 6. De invoering gaat in fasen. Tot en met fase 4 beslist de uitslag nergens over. Ook een geslaagde
    toets maakt de bot niet geschikt voor echt geld.
 
@@ -88,19 +89,18 @@ onderzoek hebben er al conclusies uit getrokken, en die kunnen nieuwe keuzes stu
 ### 2.1 De tijdlijn van een ronde
 
 ```
-                                             T = vastleggen
-                                             |
-|-- A: zoeken 60% --|- B: kiezen 20% -|- C --|-- rust: 2 weken --|---------- kluis: 50 weken ----------|
-                                      20%    |                                                        |
-|<---- ontwikkeldata, vast tijdens de ronde->|<------- geen enkele candle hiervan naar het lab ------>| één toets
+ ontwikkeldata (tijdens de ronde vast)      T          geen candle hiervan naar het lab
+|--- A 60% ---|--- B 20% ---|--- C 20% ---|| rust: 2 weken |-------- kluis: 50 weken --------| één toets
 ```
+
+A is het oefenstuk, B het rangschikstuk en C het laatste stuk (nu "extra controle").
 
 - **T** is een vooraf afgesproken vrijdag om 17:00 New Yorkse tijd, als de markt sluit.
 - De ontwikkeldata is een **vaste momentopname** van het venster tot T. De hele ronde verandert
   die niet. Een schuivend venster zou aan de voorkant krimpen en dagelijks andere scores geven.
 - De **rustperiode** telt nergens mee. Een week lijkt een beetje op de week ervoor (gemeten
-  correlatie 0,16; met nog eerdere weken licht negatief). Ook staat de ronde zo ruim vóór de
-  eerste candle die telt openbaar vast.
+  correlatie 0,16; met nog eerdere weken licht negatief). Ook is er zo tijd om de ronde openbaar
+  vast te leggen vóór de eerste candle die telt.
 - Er loopt nooit meer dan één ronde of bevestiging tegelijk. Na de uitslag worden de rustperiode
   en de kluis ontwikkeldata.
 - Trades die op T open zouden staan, tellen niet. Elke regel begint de kluis zonder positie, en
@@ -124,8 +124,9 @@ Dit beantwoordt de eerste drie vragen uit de opdracht.
 
 ¹ Nu sturen B en C ook de evolutie, via de ranglijst-ouders. De bank haalt bovendien regels uit het
 lab. Voor de eindtoets is dat geen probleem: dit alles is ontwikkeldata, of het bereikt alleen een
-volgende ronde. Fase 6 laat de evolutie alleen A gebruiken. Dat is een andere manier van kiezen en
-krijgt dus een eigen ronde.
+volgende ronde. Tot fase 6 blijft dat zo. Daarna gebruikt de evolutie alleen A, en worden B en C
+samen het stuk om te rangschikken en te kiezen. Dat is een andere manier van kiezen en krijgt dus
+een eigen ronde.
 
 Het lab krijgt geen candle uit de rustperiode of de kluis, ook niet via CSV-bestanden of de live
 reeks. De **papieren handel** gebruikt die koersen wel: zonder live koersen kan de bot niet
@@ -133,8 +134,11 @@ handelen. De groep en de toets liggen dan al vast, dus dat kan hun uitslag niet 
 
 ### 2.3 Wat er bij T wordt vastgelegd
 
-Een script maakt op een kopie van de status één bestand: `research/holdout/ronde-1.json`. Dat komt
-in de openbare repository **voordat de kluis begint**. Daarin staan:
+Een script maakt op een kopie van de status één bestand: `research/holdout/ronde-1.json`. Dat moet
+in de openbare repository staan **voordat de kluis begint**. Het bewijs is het tijdstip waarop
+GitHub de push ontving, want de datum in een commit is zelf in te stellen. Is het bestand te laat,
+dan gaat de ronde niet door. Er is dan niets getoetst, dus dat kost geen budget. In het bestand
+staan:
 
 - de acht volledige regels met hun id, precies zoals `Autopilot.sync()` ze kiest als alle plekken
   vrij zijn. Niemand kiest of wisselt met de hand;
@@ -168,7 +172,8 @@ is geen extra foutbudget voor nodig:
 1. Minstens 500 trades, en van alle 16 paren volledige koersen over de hele kluis. Anders is de
    uitslag **niet te beoordelen**. Dat telt als niet gehaald, en de periode is gebruikt.
 2. De hoofdvraag rekent met de kosten van het lab plus de gemeten spread per uur en de rente per
-   nacht, zoals in `labcheck.py`. Ontbreken die gegevens, dan is de ronde niet te beoordelen. Met **dubbele spread** moet het gemiddelde ook boven nul liggen.
+   nacht, zoals in `labcheck.py`. Ontbreken die gegevens, dan is de ronde niet te beoordelen. Met
+   **dubbele spread** moet het gemiddelde ook boven nul liggen.
 3. Het gemiddelde ligt in beide helften boven nul.
 4. Het blijft boven nul zonder de beste trade, zonder het beste paar en zonder de beste regel (elk
    apart). Zo kan één uitschieter het niet dragen. Bij de controle van 30 november hing de winst
@@ -214,7 +219,8 @@ met 5 zitten hier **niet** in. Die verlagen de kans nog.
 
 Twee waarden: de laagste is met Newey-West, de hoogste met de gewone weektoets. De foutkans van
 1,4% is iets hoger dan de bedoelde 1,25%. De generale repetitie in fase 1 moet laten zien of de
-volledige toets op hooguit 1,25% uitkomt. Zo niet, dan wordt de grens strenger **voordat** ronde 1 begint.
+volledige toets op hooguit 1,25% uitkomt. Zo niet, dan wordt de grens strenger **voordat** ronde 1
+begint.
 
 **Advies: 12 maanden** (2 weken rust en 50 weken kluis). Dat is lang genoeg om een groot voordeel
 te zien. Een klein voordeel blijft waarschijnlijk onzichtbaar, dus *niet gehaald* betekent niet
@@ -253,7 +259,7 @@ Daarom gelden deze regels:
    van die ronde is.
 2. **Eén periode hoort bij één ronde.** Na de uitslag is de kluis open en voortaan ontwikkeldata.
    Alleen een bevestiging (2.6) toetst dezelfde regels opnieuw, op een **nieuwe** periode.
-3. **Een vast foutbudget:** hooguit vier rondes van 1,25%, samen 5%. Een bevestiging kost geen extra
+3. **Een vast foutbudget:** hooguit vier rondes van 1,25%, samen 5% (zie ook 2.5). Een bevestiging kost geen extra
    budget, want die komt alleen na een geslaagde ronde, en beide perioden moeten slagen.
 4. **Alles telt.** Een gestopte, mislukte of ongeldige ronde gebruikt ook haar periode en haar deel
    van het budget. Alle acht regels blijven meetellen, ook als de autopilot ze uitzet.
@@ -295,7 +301,7 @@ bestonden. De sloten beschermen tegen fouten en maken omwegen zichtbaar.
 | **3** | Het datumslot met een vaste momentopname, en de **start van ronde 1** | **Ja:** de manier van kiezen blijft gelijk, maar het lab ziet tijdens de ronde geen nieuwe candles | De invloed- en kanarietest slagen, ook met de echte gebouwde bot. De uitrol is vooraf geoefend op een kopie van de data | Het slot uit te zetten. De nieuwe `dataId` maakt alle scores ongeldig en de lopende ronde vervalt. Haar periode en budget zijn gebruikt |
 | **4** | Ronde 1 loopt 12 maanden, gevolgd door één toets en een openbaar verslag | Nee | Het verslag bevat alle acht regels, de controlegroep en alle eisen, ook als de ronde niet gehaald is | Niet van toepassing |
 | **5** (keuze) | De uitslag als **extra eis** om van proef naar actief te gaan | **Ja**, alleen strenger | Tests tonen aan dat er niets vaker mag, en dat geen enkele risicolimiet hoger wordt | De extra eis uit te zetten |
-| **6** (keuze) | Een betere manier van kiezen, `selectie-2`: de evolutie gebruikt alleen A, er komt ruimte tussen de stukken, en C telt niet meer mee bij `robust`, de volgorde, de ouders en de lessen | **Ja** | Een nieuwe `SCORE_RULES` en een eerlijke vergelijking op ontwikkeldata | Terug naar `selectie-1`. Alle scores worden dan opnieuw berekend |
+| **6** (keuze) | Een betere manier van kiezen, `selectie-2`: de evolutie gebruikt alleen A en krijgt geen ouders van de ranglijst. B en C worden samen het keuzestuk, dus er is geen aparte "extra controle" meer. Tussen A en het keuzestuk komt ruimte voor lopende trades | **Ja** | Een nieuwe `SCORE_RULES` en een eerlijke vergelijking op ontwikkeldata | Terug naar `selectie-1`. Alle scores worden dan opnieuw berekend |
 
 Fase 2, 3, 5 en 6 veranderen de bot. Elk daarvan vraagt dus een aparte toestemming voor samenvoegen
 en voor uitrol, met vooraf een back-up. Fase 6 kan alleen **tussen** rondes. Een nieuwe manier van
@@ -345,8 +351,8 @@ kiezen krijgt altijd een nieuwe ronde uit hetzelfde budget van vier.
 | 4 | Het foutbudget: vier rondes van 1,25% | Ja |
 | 5 | Fase 5 (uitslag als extra eis) en fase 6 (`selectie-2`) | Pas beslissen na de uitslag van ronde 1 |
 
-Zonder besluit verandert er niets. De eigenaar kan ook geen eindtoets invoeren. Dan blijft de
-conclusie: **er is geen onafhankelijk bewijs.**
+Zonder besluit verandert er niets. De eigenaar kan er ook voor kiezen om geen eindtoets in te
+voeren. Dan blijft de conclusie: **er is geen onafhankelijk bewijs.**
 
 ## Bijlage: hoe dit is gemeten
 
