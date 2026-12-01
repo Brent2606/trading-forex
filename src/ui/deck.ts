@@ -9,7 +9,7 @@
  */
 import type { BotStatus } from '../core/botTypes';
 import { EXTRA_CHECK, evidenceText } from '../core/evidence';
-import { worst, type HealthItem, type HealthState } from '../core/health';
+import { currentStatus, shownChecks, worst, type HealthItem, type HealthState } from '../core/health';
 import { duration, escapeHtml, integer, money, moneySigned } from '../core/format';
 import { displaySymbol } from '../core/instruments';
 import { getLang, tr } from '../core/i18n';
@@ -145,6 +145,8 @@ export function initDeck(src: DeckSources): Deck {
   let view: WorldView = src.view;
   let fx = src.fx;
   let status: BotStatus | null = null;
+  /** When the status came in. */
+  let receivedAt = 0;
   let research: ResearchDump | null = null;
   let researchTried = false;
 
@@ -352,7 +354,7 @@ export function initDeck(src: DeckSources): Deck {
   const LED: Record<HealthState, string> = { ok: 'on', warn: 'idle', fail: 'bad', unknown: '' };
   /** A light that is only green when all of these checks passed. Without checks (an older bot) nothing is known. */
   function led(s: BotStatus, ids?: HealthItem['id'][]): string {
-    const items = (s.health?.items ?? []).filter((i) => !ids || ids.includes(i.id));
+    const items = shownChecks(s.health?.items, receivedAt, Date.now()).filter((i) => !ids || i.id === 'status' || ids.includes(i.id));
     const bad = items.filter((i) => i.state !== 'ok').map((i) => `${tr(i.label)}: ${tr(i.text)}`);
     const title = bad.join('\n') || (items.length ? L('All checks passed', 'Alle controles geslaagd') : L('Not known', 'Niet bekend'));
     return `<i class="led ${LED[worst(items)]}" title="${escapeHtml(title)}"></i>`;
@@ -371,13 +373,15 @@ export function initDeck(src: DeckSources): Deck {
     const now = Date.now();
     const real = sum?.realPrices ?? false;
     const say: string[] = [];
-    if (s.closedReason) say.push(L('The bot only trades with practice money.', 'De bot handelt alleen met oefengeld.'), `${tr(s.closedReason)}.`);
+    const stale = !currentStatus(receivedAt, now);
+    if (stale) say.push(L('The bot only trades with practice money. The figures here are the last ones it sent.', 'De bot handelt alleen met oefengeld. De cijfers hier zijn de laatste die hij stuurde.'));
+    else if (s.closedReason) say.push(L('The bot only trades with practice money.', 'De bot handelt alleen met oefengeld.'), `${tr(s.closedReason)}.`);
     else say.push(
       real
         ? L('The bot trades by itself, with practice money, on real prices.', 'De bot handelt zelf, met oefengeld, op echte koersen.')
         : L('The bot trades by itself, with practice money, on simulated prices.', 'De bot handelt zelf, met oefengeld, op gesimuleerde koersen.'),
     );
-    if (s.closedReason) {
+    if (stale || s.closedReason) {
       // Said above. When the market opens makes no difference now.
     } else if (!s.marketOpen && sum?.marketOpensAt)
       say.push(L(`The market is closed and opens ${when(sum.marketOpensAt)} (in ${duration(sum.marketOpensAt - now)}).`, `De markt is dicht en gaat ${when(sum.marketOpensAt)} weer open (over ${duration(sum.marketOpensAt - now)}).`));
@@ -385,7 +389,7 @@ export function initDeck(src: DeckSources): Deck {
     else if (sum?.nextDecision) say.push(L(`It looks at the market again in ${duration(Math.max(0, sum.nextDecision - now))}.`, `Hij kijkt over ${duration(Math.max(0, sum.nextDecision - now))} weer naar de markt.`));
     const count = (status: string) => s.autopilot.deployments.filter((d) => d.status === status).length;
     // At most three, the worst first: the Autopilot tab of the terminal shows them all.
-    const alerts = [...(s.health?.items ?? [])]
+    const alerts = [...shownChecks(s.health?.items, receivedAt, now)]
       .filter((i) => i.state === 'fail' || i.state === 'warn')
       .sort((x, y) => Number(y.state === 'fail') - Number(x.state === 'fail'))
       .slice(0, 3)
@@ -450,7 +454,7 @@ export function initDeck(src: DeckSources): Deck {
         <article class="hud hud-lab">
           <header class="hud-h">${led(s, ['lab', 'data'])}Lab<span class="hud-note">${s.lab.running ? L('searching day and night', 'zoekt dag en nacht') : L('paused', 'gepauzeerd')}</span></header>
           <div class="hud-row">
-            <div><small>${L('Rules tried', 'Regels geprobeerd')}</small><b>${integer(s.lab.tested)}</b></div>
+            <div><small>${L('Rules tried', 'Regels geprobeerd')}</small><b>${integer(s.lab.tested)} <em>${integer(s.lab.perMinute)} ${L('per minute', 'per minuut')}</em></b></div>
             <div><small>${L('Passed the check', 'Controle gehaald')}</small><b>${s.lab.validated === undefined ? '—' : integer(s.lab.validated)}</b></div>
             <div><small>${L('Trading', 'Handelen')}</small><b>${count('active')} <em>${L('active', 'actief')} · ${count('probation')} ${L('on trial', 'op proef')}</em></b></div>
           </div>
@@ -721,8 +725,9 @@ export function initDeck(src: DeckSources): Deck {
   async function poll(): Promise<void> {
     try {
       status = await src.status();
+      receivedAt = Date.now();
     } catch {
-      /* keep the last one */
+      /* Keep the last one. Its checks are not shown any more once it is old (shownChecks). */
     }
     if (!researchTried || view === 'lab' || !research) {
       researchTried = true;

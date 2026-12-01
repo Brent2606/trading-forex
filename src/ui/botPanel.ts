@@ -1,6 +1,7 @@
 import type { BotControl, BotStatus } from '../core/botTypes';
 import { EXTRA_CHECK, evidenceText } from '../core/evidence';
 import { clock, dateTime, escapeHtml, lots as fmtLots, money, moneySigned, pct } from '../core/format';
+import { currentStatus, shownChecks } from '../core/health';
 import { displaySymbol } from '../core/instruments';
 import { getLang } from '../core/i18n';
 import { load, save } from '../core/storage';
@@ -51,6 +52,8 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
   }
   let timer: ReturnType<typeof setInterval> | null = null;
   let last: BotStatus | null = null;
+  /** When it came in. */
+  let receivedAt = 0;
   let connected = false;
 
   const base = () => urlIn.value.trim().replace(/\/+$/, '');
@@ -104,6 +107,7 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
   async function poll(): Promise<void> {
     try {
       last = await call('/api/status');
+      receivedAt = Date.now();
       connected = true;
       setText(stateEl, `Connected · updated ${clock(Date.now())}`);
       stateEl.className = 'ph-note pos';
@@ -112,6 +116,7 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
       setText(stateEl, e instanceof Error ? e.message : String(e));
       stateEl.className = 'ph-note neg';
       if (!last) view.hidden = true;
+      else render(); // the checks of the last status are not shown as those of now
     }
     setText($('cnt-bot'), connected && last ? (last.autopilot.enabled ? 'ON' : 'OFF') : '—');
   }
@@ -163,6 +168,7 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
   async function control(c: BotControl): Promise<void> {
     try {
       last = await call('/api/control', { method: 'POST', body: JSON.stringify(c) });
+      receivedAt = Date.now();
       app.log(`24/7 bot: ${c.auto !== undefined ? `autopilot ${c.auto ? 'ON' : 'OFF'}` : `lab ${c.lab ? 'ON' : 'OFF'}`}`, 'ok');
       render();
     } catch (e) {
@@ -193,7 +199,8 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
     autoIn.closest('label')?.setAttribute('title', s.summary?.autoLocked ? (getLang() === 'nl' ? 'Staat altijd aan op de server' : 'Always on (locked on the server)') : '');
     labIn.checked = s.lab.running;
     const up = s.uptimeSec >= 86400 ? `${Math.floor(s.uptimeSec / 86400)}d ${Math.floor((s.uptimeSec % 86400) / 3600)}h` : `${Math.floor(s.uptimeSec / 3600)}h ${Math.floor((s.uptimeSec % 3600) / 60)}m`;
-    const market = s.marketOpen ? 'market open' : s.closedReason ? 'trading waits' : 'market closed';
+    const current = currentStatus(receivedAt, Date.now());
+    const market = !current ? 'no status' : s.marketOpen ? 'market open' : s.closedReason ? 'trading waits' : 'market closed';
     setText(
       $('bot-meta'),
       link ? `${s.feed} · ${market}` : `${s.feed} · ${market} · up ${up} · ${s.autopilot.mode}, ${s.autopilot.timeframe}`,
@@ -210,7 +217,7 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
       tile('Day P/L', moneySigned(a.dayPnl), sign(a.dayPnl), pct(a.dayPnlPct, 2, true)),
       tile('Closed trades', String(a.trades)),
       tile('Lab', `${s.lab.tested}`, '', `${s.lab.perMinute}/min · gen ${s.lab.generation}`),
-      ...(b ? [tile('Broker', b.connected ? 'OK' : 'ERROR', b.connected ? 'pos' : 'neg', escapeHtml(b.label))] : []),
+      ...(b ? [tile('Broker', !current ? '—' : b.connected ? 'OK' : 'ERROR', !current ? '' : b.connected ? 'pos' : 'neg', escapeHtml(b.label))] : []),
     ].join('');
     // Without checks (an older bot) nothing is known, and nothing is shown as fine.
     const word = { ok: 'OK', unknown: 'not known', warn: 'attention', fail: 'ERROR' } as const;
@@ -218,7 +225,7 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
     const ap = s.autopilot;
     const row = (label: string, badge: string, text: string) => `<tr><td><b>${escapeHtml(label)}</b></td><td>${badge}</td><td class="desc">${escapeHtml(text)}</td></tr>`;
     $('bot-health').innerHTML = `<tbody>${
-      (s.health?.items ?? []).map((i) => row(i.label, `<span class="badge ${tone[i.state]}">${word[i.state]}</span>`, i.text)).join('') ||
+      shownChecks(s.health?.items, receivedAt, Date.now()).map((i) => row(i.label, `<span class="badge ${tone[i.state]}">${word[i.state]}</span>`, i.text)).join('') ||
       '<tr><td class="dim">This bot does not report its checks</td></tr>'
     }${ap.lastSwap === undefined ? '' : row('Last swap', ap.lastSwap ? `<span class="dim">${dateTime(ap.lastSwap.at)}</span>` : '', ap.lastSwap ? ap.lastSwap.note : 'No swap yet')}${
       ap.swapLook ? row('Last look for a swap', `<span class="dim">${dateTime(ap.swapLook.at)}</span>`, ap.swapLook.reason) : ''

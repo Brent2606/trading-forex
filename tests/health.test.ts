@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EXTRA_CHECK, evidenceOf, evidenceText, luckBar, tValue } from '../src/core/evidence';
-import { healthChecks, worst, type HealthInput, type HealthItem, type HealthState } from '../src/core/health';
+import { currentStatus, healthChecks, shownChecks, STATUS_AGE, worst, type HealthInput, type HealthItem, type HealthState } from '../src/core/health';
 import { setLang, tr } from '../src/core/i18n';
 import { segmentStats, type Evaluation } from '../src/core/lab';
 import { Rng } from '../src/core/rng';
@@ -87,6 +87,26 @@ describe('the checks of the bot on itself', () => {
     const i = item(id, over);
     expect([i.state, i.text]).toEqual([state, expect.stringMatching(text)]);
     expect(['ok', worst(check(over))]).not.toEqual(['ok', 'ok']);
+  });
+
+  it('are not shown as those of now once the status is old, and none came in yet', () => {
+    const items = check();
+    expect(worst(shownChecks(items, NOW, NOW))).toBe('ok');
+    expect(shownChecks(items, NOW - STATUS_AGE + 1, NOW)).toEqual(items);
+    for (const received of [NOW - STATUS_AGE, NOW - 3 * DAY, NOW + 2 * MIN, 0, NaN]) {
+      const shown = shownChecks(items, received, NOW);
+      expect([received, currentStatus(received, NOW), worst(shown), shown.length]).toEqual([received, false, 'fail', 1]);
+      expect(shown.some((i) => i.state === 'ok')).toBe(false);
+    }
+    expect(shownChecks(items, NOW - MIN, NOW)[0].text).toBe('No status from the bot since 2026-11-25 11:59 UTC: what is shown here is old');
+    // An older bot that reports no checks: nothing is known.
+    expect(worst(shownChecks(undefined, NOW, NOW))).toBe('unknown');
+    setLang('nl');
+    for (const received of [0, NOW - MIN]) {
+      const [i] = shownChecks(items, received, NOW);
+      expect([tr(i.label), tr(i.text)]).not.toEqual(expect.arrayContaining([expect.stringMatching(/\b(status of|there is|since|shown|the bot)\b/i)]));
+    }
+    setLang('en');
   });
 
   it('take the worst as the whole, and know nothing without any check', () => {

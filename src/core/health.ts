@@ -5,7 +5,7 @@ import { isFxOpen } from './time';
 export type HealthState = 'ok' | 'unknown' | 'warn' | 'fail';
 
 export interface HealthItem {
-  id: 'mode' | 'broker' | 'prices' | 'data' | 'lab' | 'autopilot' | 'account' | 'save';
+  id: 'mode' | 'broker' | 'prices' | 'data' | 'lab' | 'autopilot' | 'account' | 'save' | 'status';
   label: string;
   state: HealthState;
   text: string;
@@ -67,6 +67,24 @@ const ORDER: readonly HealthState[] = ['ok', 'unknown', 'warn', 'fail'];
 /** The worst of all checks: `ok` only when every one of them is. Without any check there is nothing known. */
 export function worst(items: readonly HealthItem[]): HealthState {
   return items.length ? ORDER[Math.max(...items.map((i) => ORDER.indexOf(i.state)))] : 'unknown';
+}
+
+/** The terminal asks for the status every five seconds. One older than this says nothing about now. */
+export const STATUS_AGE = 20_000;
+
+/** A status received at `received` still counts. */
+export function currentStatus(received: number, now: number): boolean {
+  return fresh(received, now, STATUS_AGE);
+}
+
+/**
+ * The checks as they may be shown now. When the status is too old (the bot or the connection
+ * with it is gone) they are not: what was fine then is not known to be fine now. An older bot
+ * does not report any.
+ */
+export function shownChecks(items: readonly HealthItem[] | undefined, received: number, now: number): readonly HealthItem[] {
+  if (currentStatus(received, now)) return items ?? [];
+  return [{ id: 'status', label: 'Status of the bot', state: 'fail', text: received > 0 ? `No status from the bot since ${when(received)}: what is shown here is old` : 'There is no status from the bot yet' }];
 }
 
 function mode({ broker: b }: HealthInput): [HealthState, string] {
