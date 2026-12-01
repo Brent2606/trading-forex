@@ -267,6 +267,44 @@ describe('the paper account as a whole: signal, order, save, crash, restart', ()
     expect(two.engine.submit({ symbol: 'EURGBP', side: 'buy', units: 1000, type: 'market' }).ok).toBe(!g.requireStopLoss);
   });
 
+  it('a removed file costs nothing that was in the good copy: same account, same trade, same owner', async () => {
+    const m = new FakeMarket();
+    const begin = m.t;
+    let series = breakout(begin - H);
+    const one = start(m, () => series);
+    one.ap.sync([rule]);
+    one.engine.onTick();
+    one.ap.onTick();
+    series = breakout(begin);
+    m.t = begin + 2 * MIN;
+    one.ap.onTick();
+    await settled();
+    const pos = JSON.parse(JSON.stringify(one.engine.state.positions[0])) as AccountState['positions'][number];
+    const copy = readFileSync(join(dir, 'state.good.json'), 'utf8');
+    rmSync(join(dir, 'state.json'));
+
+    // The bot restarts twice before anything is saved, in the same bar with the same signal.
+    for (let k = 0; k < 2; k++) {
+      const two = start(m, () => series);
+      expect([two.from, two.problem]).toEqual(['copy', expect.stringMatching(/^The saved state is missing\. Restored from state\.good\.json of /)]);
+      for (let n = 0; n < 5; n++) two.ap.onTick();
+      expect(two.engine.state.positions).toEqual([pos]);
+      expect([two.ap.state.counters.orders, two.ap.state.owned[String(pos.id)].dep, two.engine.state.nextId]).toEqual([1, rule.id, one.engine.state.nextId]);
+      expect(existsSync(join(dir, 'state.json'))).toBe(false);
+    }
+
+    // Then it ends as planned, and is there once after another restart. The copy has not moved yet.
+    const three = start(m, () => series);
+    m.set('EURUSD', pos.sl! - 0.002);
+    three.engine.onTick();
+    await settled();
+    expect(readFileSync(join(dir, 'state.good.json'), 'utf8')).toBe(copy);
+    const four = start(m, () => series);
+    expect([four.from, four.problem, four.engine.state.positions]).toEqual(['file', '', []]);
+    expect(four.engine.state.history).toEqual([expect.objectContaining({ positionId: pos.id, reason: 'sl' })]);
+    expect([four.engine.state.balance, four.ap.state.journal.length]).toEqual([three.engine.state.balance, 1]);
+  });
+
   it('a damaged file costs nothing that was in the good copy, and the bot says so', async () => {
     const m = new FakeMarket();
     const one = start(m, () => []);

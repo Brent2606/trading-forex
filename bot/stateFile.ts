@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { basename } from 'node:path';
 
-/** Where the state that the bot starts with came from. */
+/** Where the state that the bot starts with came from: its file, a copy of an earlier one, or nowhere. */
 export type StateSource = 'file' | 'copy' | 'new';
 
 export interface LoadedState<T> {
@@ -17,10 +18,11 @@ const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
  * The bot's state on disk: the account, the strategies and the leaderboard.
  *
  * Nothing that can't be read is ever overwritten. A state file that is damaged, or that holds
- * something the bot can't trust, is first set aside under a name of its own. Then the bot goes
- * on with the last good copy, or starts anew when there is none, and `problem` says so. The
- * state is also looked at before it is written: one that the bot could not load again never
- * replaces a good file.
+ * something the bot can't trust, is first set aside under a name of its own. Then, and also when
+ * the file is gone, the bot goes on with the last good copy, and `problem` says so. It starts
+ * anew only when no file here holds a state that can be used. The copy stays as it is until the
+ * restored state is in the state file itself. The state is also looked at before it is written:
+ * one that the bot could not load again never replaces a good file.
  */
 export class StateFile<T extends object> {
   /** When the state was last written (0 = not yet), and why the last attempt failed ('' = it did not). */
@@ -33,33 +35,37 @@ export class StateFile<T extends object> {
     readonly file: string,
     /** Why this content can't be trusted, or '' when it can. */
     private readonly check: (data: Partial<T>) => string,
-    /** A good copy is kept at most this often. */
+    /** A good copy is kept at most this often, and after a restore it stays as it is for this long. */
     private readonly copyEvery = 3_600_000,
     private readonly now: () => number = Date.now,
   ) {
     this.copy = file.replace(/(\.json)?$/, '.good.json');
   }
 
+  /** Throws when a file is there and can't be read: it may be fine, so the bot must not start without it. */
   load(): LoadedState<T> {
     const main = this.read(this.file);
     if (main.ok) {
       this.keepCopy(main.text);
       return { data: main.data, from: 'file', problem: '' };
     }
-    if (main.missing) {
-      // No state file means a new start. A copy of an earlier state is kept, under another name.
-      if (existsSync(this.copy)) this.setAside(this.copy, 'before-new-start');
-      return { data: {}, from: 'new', problem: '' };
+    const problems = [main.missing ? 'The saved state is missing' : `The saved state can't be used (${main.why}); it is kept as ${this.setAside(this.file)}`];
+    // The good copy, or else a write that was finished and only missed its name.
+    for (const source of [this.copy, `${this.file}.tmp`, `${this.copy}.tmp`]) {
+      const other = this.read(source);
+      if (other.ok) {
+        const at = new Date(statSync(source).mtimeMs).toISOString();
+        // Under its own name the next write would go over it.
+        if (source !== this.copy) renameSync(source, this.copy);
+        this.copiedAt = this.now();
+        problems.push(`Restored from ${basename(source)} of ${at}: what happened after that is not in it`);
+        return { data: other.data, from: 'copy', problem: problems.join('. ') };
+      }
+      if (!other.missing) problems.push(`${basename(source)} can't be used (${other.why}); it is kept as ${this.setAside(source)}`);
     }
-    const kept = this.setAside(this.file, 'unreadable');
-    const what = `The saved state can't be used (${main.why}); it is kept as ${kept}`;
-    const copy = this.read(this.copy);
-    if (copy.ok) {
-      const at = new Date(statSync(this.copy).mtimeMs).toISOString();
-      return { data: copy.data, from: 'copy', problem: `${what}. Continuing with the copy of ${at}` };
-    }
-    if (!copy.missing) this.setAside(this.copy, 'unreadable-copy');
-    return { data: {}, from: 'new', problem: `${what}. There is no good copy, so this is a new start` };
+    // Without any file this is simply the first start.
+    const first = main.missing && problems.length === 1;
+    return { data: {}, from: 'new', problem: first ? '' : [...problems, 'There is no good copy, so this is a new start'].join('. ') };
   }
 
   /** Writes the state. Returns false, with the reason in `error`, when it was not written. */
@@ -70,6 +76,8 @@ export class StateFile<T extends object> {
       const why = this.check(JSON.parse(text) as T);
       if (why) throw new Error(`not saved, because it could not be loaded again: ${why}`);
       this.write(this.file, text);
+      // Before anything takes the place of the copy: the state file really holds it.
+      if (readFileSync(this.file, 'utf8') !== text) throw new Error('the file does not hold what was written to it');
       this.savedAt = this.now();
       this.error = '';
       if (this.savedAt - this.copiedAt >= this.copyEvery) this.keepCopy(text);
@@ -85,7 +93,8 @@ export class StateFile<T extends object> {
     try {
       text = readFileSync(file, 'utf8');
     } catch (e) {
-      return { ok: false, missing: (e as NodeJS.ErrnoException).code === 'ENOENT', why: reason(e) };
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { ok: false, missing: true, why: '' };
+      throw new Error(`${file} can't be read: ${reason(e)}`);
     }
     try {
       const data = JSON.parse(text) as Partial<T> | null;
@@ -102,9 +111,9 @@ export class StateFile<T extends object> {
    * is kept once, however often the bot restarts. Throws when that is not possible: then the
    * bot must not start, because its first save would overwrite the only copy.
    */
-  private setAside(file: string, what: string): string {
+  private setAside(file: string): string {
     const bytes = readFileSync(file);
-    const kept = file.replace(/(\.json)?$/, `.${what}-${createHash('sha256').update(bytes).digest('hex').slice(0, 12)}.json`);
+    const kept = file.replace(/(\.json)?$/, `.unreadable-${createHash('sha256').update(bytes).digest('hex').slice(0, 12)}.json`);
     if (!existsSync(kept)) this.write(kept, bytes);
     return kept;
   }
