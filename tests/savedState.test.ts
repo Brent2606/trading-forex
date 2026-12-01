@@ -1133,12 +1133,13 @@ it('saves, restarts, forks, backups, damage and deletions in any order: no file 
           if (--step === 0 && !(what === 'rename' && to.endsWith(name))) write();
         };
         const overwritten = existsSync(path(MAIN)) ? text(MAIN) : null;
+        const { savedAt } = r.file;
         const ok = r.save((s) => void (r.file.held || s.autopilot.blacklist.push(`fact ${++fact}`)), 20);
         disk.before = null;
         if (r.file.held && r.got.from !== 'unclear') seen.held++;
-        // It can also be saved, and only then find something at the renewal of the copy.
+        // Only when it was really saved, and then found something at the renewal of the copy, there is a newer state.
         const had = overwritten === null ? null : factsOf(overwritten);
-        const inMain = () => had !== null && had.every((f) => factsOf(text(MAIN))?.includes(f));
+        const inMain = () => r.file.savedAt !== savedAt && had !== null && had.every((f) => factsOf(text(MAIN))?.includes(f));
         if (!ok && overwritten !== null && !(put && name === MAIN)) expect([round, turn, text(MAIN) === overwritten || inMain()]).toEqual([round, turn, true]);
         // It is still there exactly, also when the bot goes on. Only of a save of this bot itself something newer may be there instead.
         if (put) {
