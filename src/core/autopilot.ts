@@ -6,6 +6,7 @@ import { ALL_SESSIONS, computeFeatures, contextAt, describeGenome, similarSignal
 import { findInstrument, getInstrument, INSTRUMENTS, lotsToUnits } from './instruments';
 import { dataOf, gateMisses, type Evaluation, type LessonCheck } from './lab';
 import { pipValuePerLot, type MidLookup, type Quote } from './rates';
+import { isRecord } from './record';
 import { lotsForRisk } from './risk';
 
 /**
@@ -264,27 +265,45 @@ export function freshAutopilotState(config: Partial<AutopilotConfig> = {}): Auto
   };
 }
 
+const isNum = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
+const LIVE_FIELDS = Object.keys(emptyLive());
+const liveIsSound = (l: unknown) => isRecord(l) && LIVE_FIELDS.every((f) => isNum(l[f]));
+
+function deploymentIsSound(d: unknown): boolean {
+  if (!isRecord(d) || typeof d.id !== 'string' || !isRecord(d.genome) || typeof d.genome.strategy !== 'string' || !isRecord(d.genome.params)) return false;
+  if (!isRecord(d.expected) || !['probation', 'active', 'benched'].includes(d.status as string)) return false;
+  return liveIsSound(d.live) && (d.stage === undefined || liveIsSound(d.stage)) && (d.basis === undefined || (isRecord(d.basis) && liveIsSound(d.basis.live)));
+}
+
+const lessonIsSound = (l: unknown) =>
+  isRecord(l) && typeof l.id === 'string' && isRecord(l.key) && ['session', 'vol', 'trend', 'spread'].includes(l.key.f as string) && ['pending', 'active', 'rejected', 'expired'].includes(l.status as string) && isNum(l.createdAt);
+
+/**
+ * The saved state of the autopilot, or null when it can't be trusted. What older versions did
+ * not have may be missing. But what is there and can't be read is never replaced by something
+ * empty: that would allow a benched strategy again, or forget a lesson or whose a position is.
+ */
 export function parseAutopilotState(raw: unknown): AutopilotState | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const s = raw as AutopilotState;
+  if (!isRecord(raw)) return null;
+  const s = raw as unknown as AutopilotState;
   if (s.version !== 1 || !Array.isArray(s.deployments) || !Array.isArray(s.journal)) return null;
+  if (![s.retired, s.lessons, s.blacklist].every((x) => x === undefined || Array.isArray(x))) return null;
+  if (![s.config, s.owned, s.notes, s.lastBar, s.counters].every((x) => x === undefined || isRecord(x))) return null;
+  if (![s.lastSwap, ...Object.values(s.counters ?? {}), ...Object.values(s.lastBar ?? {})].every((x) => x === undefined || isNum(x))) return null;
+  const deployments = [...s.deployments, ...(s.retired ?? [])];
+  if (!deployments.every(deploymentIsSound) || !(s.lessons ?? []).every(lessonIsSound) || !(s.blacklist ?? []).every((id) => typeof id === 'string')) return null;
+  if (!s.journal.every((e) => isRecord(e) && isNum(e.r) && isRecord(e.ctx))) return null;
+  if (!Object.values(s.owned ?? {}).every((o) => isRecord(o) && typeof o.dep === 'string' && isRecord(o.ctx))) return null;
   const fresh = freshAutopilotState();
   const universe = Array.isArray(s.config?.universe) ? s.config.universe.filter((x) => findInstrument(x)) : fresh.config.universe;
-  for (const d of [...s.deployments, ...(Array.isArray(s.retired) ? s.retired : [])]) {
+  for (const d of deployments) {
     if (!d.stage) d.stage = { ...d.live };
   }
   return {
     ...fresh,
     ...s,
-    config: { ...fresh.config, ...(s.config ?? {}), universe: universe.length ? universe : fresh.config.universe },
-    retired: Array.isArray(s.retired) ? s.retired : [],
-    owned: s.owned && typeof s.owned === 'object' ? s.owned : {},
-    notes: s.notes && typeof s.notes === 'object' ? s.notes : {},
-    lessons: Array.isArray(s.lessons) ? s.lessons : [],
-    lastBar: s.lastBar && typeof s.lastBar === 'object' ? s.lastBar : {},
-    blacklist: Array.isArray(s.blacklist) ? s.blacklist : [],
-    counters: { ...fresh.counters, ...(s.counters ?? {}) },
-    lastSwap: typeof s.lastSwap === 'number' ? s.lastSwap : 0,
+    config: { ...fresh.config, ...s.config, universe: universe.length ? universe : fresh.config.universe },
+    counters: { ...fresh.counters, ...s.counters },
   };
 }
 

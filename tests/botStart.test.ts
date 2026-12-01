@@ -296,6 +296,99 @@ it('a bot with two accounts that contradict each other waits for its owner, and 
   expect(trades(onDisk())).toEqual(trades(two));
 });
 
+it('a bot with the same account twice, and other strategies and lessons, waits as well, and says what is different', async () => {
+  const one = { ...account(), savedAt: Date.UTC(2026, 10, 30, 10) };
+  const two = JSON.parse(JSON.stringify(one)) as OnDisk;
+  two.savedAt! += 3_600_000;
+  two.autopilot.blacklist.push('a rule that lost too much');
+  for (const files of [
+    { 'neonfx-state.json': one, 'neonfx-state.good.json': two },
+    { 'neonfx-state.json': two, 'neonfx-state.json.tmp': one },
+  ]) {
+    rmSync(path(''), { recursive: true });
+    mkdirSync(path(''));
+    for (const [name, state] of Object.entries(files)) put(name, state);
+    const before = stateFiles();
+    for (let run = 0; run < 2; run++) {
+      const s = await start(run ? { ...SIM_ON, ...CTRADER } : SIM_ON);
+      expect([s.feed, s.health!.state, check(s, 'save').state]).toEqual(['PAUSED · waiting for its owner', 'fail', 'fail']);
+      expect(check(s, 'save').text).toMatch(/1 lessons|0 lessons, 0 benched for good.+0 lessons, 1 benched for good|0 lessons, 1 benched for good.+0 lessons, 0 benched for good/);
+      expect(check(s, 'save').text).toContain('. Not the same in each: autopilot. Kept as ');
+      await new Promise((r) => setTimeout(r, 1500));
+      await stop('SIGTERM');
+      expect(stateFiles()).toMatchObject(before);
+      expect([Object.keys(stateFiles()).length, outside()]).toEqual([4, []]);
+    }
+  }
+});
+
+it('a bot with damaged strategies never starts with empty ones, also when it is the only file', async () => {
+  const good = account();
+  const broken = JSON.parse(JSON.stringify(good)) as OnDisk;
+  (broken.autopilot as { blacklist: unknown }).blacklist = { not: 'a list' };
+  put('neonfx-state.json', broken);
+  const before = stateFiles();
+  const s = await start(SIM_ON);
+  expect([s.feed, check(s, 'save').state, (await api<EngineOpResult>('/api/engine', { op: 'closeIds', ids: [1] }))[1].ok]).toEqual(['PAUSED · waiting for its owner', 'fail', false]);
+  expect(check(s, 'save').text).toContain("neonfx-state.json can't be used (the strategies in it are not valid), but the account in it is valid: balance ");
+  await stop('SIGTERM');
+  expect(stateFiles()).toMatchObject(before);
+});
+
+it('a bot keeps what only a newer version knows, also after it has saved and restarted', async () => {
+  const state = account();
+  const other = { id: 'other', genome: { strategy: 'of a newer version', params: {} }, desc: 'x', score: 1 };
+  put('neonfx-state.json', { ...state, lab: { hof: [other], stats: { tested: 7, later: 'stats' }, later: 'lab' }, later: { kept: [1, 2] }, account: { ...state.account, later: 'account' }, autopilot: { ...state.autopilot, later: 'autopilot' } } as never);
+  for (let run = 0; run < 2; run++) {
+    expect(check(await start({}), 'save').state).not.toBe('fail');
+    await stop('SIGTERM');
+    expect(onDisk()).toMatchObject({ lab: { hof: [other], stats: { tested: 7, later: 'stats' }, later: 'lab' }, later: { kept: [1, 2] }, account: { later: 'account' }, autopilot: { later: 'autopilot' } });
+    expect(trades(onDisk())).toEqual(trades(state));
+  }
+});
+
+it('a running bot whose state file is replaced stops at once, keeps both, and still waits after a restart', async () => {
+  account();
+  const before = onDisk();
+  let s = await start({ ...SIM_ON, ...MESSAGES });
+  for (const end = Date.now() + 20_000; check(s, 'save').state === 'unknown' && Date.now() < end; s = await status()) await new Promise((r) => setTimeout(r, 200));
+  expect([s.feed.startsWith('SIM · '), s.marketOpen === null]).toEqual([true, false]);
+  expect((await api('/api/control', { lab: false }))[0]).toBe(200); // this saves
+  const own = onDisk();
+  // Its owner puts another state back, with the same account and one more benched rule.
+  const theirs = { ...before, autopilot: { ...before.autopilot, blacklist: ['a rule that lost too much'] } };
+  put('neonfx-state.json', theirs);
+  const there = read('neonfx-state.json');
+  // Not even the first thing that is asked of it is done.
+  expect((await api<EngineOpResult>('/api/engine', { op: 'cancelOrder', id: before.account.orders[0].id }))[1]).toEqual({ ok: false, error: expect.stringMatching(/^The bot is paused: it is not clear/) });
+  s = await status();
+  const still = (x: BotStatus) => [x.account.balance, x.account.trades, x.positions.map((p) => [p.id, p.sl, p.tp])];
+  const held = still(s);
+  expect([s.feed, s.marketOpen, s.lastPrice, s.health!.state]).toEqual(['PAUSED · waiting for its owner', false, 0, 'fail']);
+  expect(check(s, 'save').text).toMatch(/neonfx-state\.json was changed by something else while the bot was running.+neonfx-state\.unsaved-\w+\.json: saved .+Stop the bot, move each file/);
+  expect((await api('/api/market'))[0]).toBe(503);
+  expect((await api('/api/control', { lab: true }))[0]).toBe(200);
+  await new Promise((r) => setTimeout(r, 2500));
+  s = await status();
+  expect([still(s), s.lab.running]).toEqual([held, false]);
+  await stop('SIGTERM');
+  expect([read('neonfx-state.json'), output.match(/^SENT .*was changed by something else/gm)?.length]).toEqual([there, 1]);
+  expect(output).toMatch(/^SENT NEONFX bot stopped \(SIGTERM\)\. Nothing was saved: the bot was waiting for its owner\.$/m);
+  expect([/Crash|Fatal|State saved/.test(output), existsSync(path('neonfx-market.json.gz'))]).toEqual([false, false]);
+  const unsaved = Object.keys(stateFiles()).filter((n) => /^neonfx-state\.unsaved-\w{12}\.json$/.test(n));
+  expect(unsaved).toHaveLength(1);
+  const kept = JSON.parse(read(unsaved[0])) as OnDisk;
+  expect([kept.savedAt! > own.savedAt!, kept.autopilot.blacklist, kept.account.history.length, kept.account.balance]).toEqual([true, [], held[1], held[0]]);
+  // The restart does not choose either. Its owner does, and then it goes on with that one.
+  expect((await start(SIM_ON)).feed).toBe('PAUSED · waiting for its owner');
+  await stop('SIGTERM');
+  for (const n of ['neonfx-state.good.json', unsaved[0]]) renameSync(path(n), join(dir, n));
+  const next = await start({});
+  expect([next.feed, next.autopilot.benched]).toEqual(['PAUSED · no broker is set up', 1]);
+  await stop('SIGTERM');
+  expect(onDisk().autopilot.blacklist).toEqual(theirs.autopilot.blacklist);
+});
+
 it('a bot that can\'t save when it stops says so, and never that it did', async () => {
   account();
   await start(MESSAGES);

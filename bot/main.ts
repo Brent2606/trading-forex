@@ -32,7 +32,7 @@ import { Autopilot, DEFAULT_AUTOPILOT, freshAutopilotState, liveMean, parseAutop
 import { parseCsv, type CsvImport } from '../src/core/csv';
 import { evidenceOf, tValue } from '../src/core/evidence';
 import { escapeHtml, money, moneySigned } from '../src/core/format';
-import type { Genome } from '../src/core/genome';
+import { strategyById, type Genome } from '../src/core/genome';
 import { healthChecks, worst } from '../src/core/health';
 import { displaySymbol, FALLBACK_RATES, INSTRUMENTS, unitsToLots } from '../src/core/instruments';
 import { scoreId, usableBoard, type Dataset, type Evaluation, type LabStats, type LessonCheck } from '../src/core/lab';
@@ -43,13 +43,14 @@ import { DAY, isFxOpen, nextFxChange, tradingDayKey } from '../src/core/time';
 import { bucketStart, TF_MS } from '../src/core/candles';
 import { channelsFromEnv, createNotifier } from './notify';
 import { setLang, trLines } from '../src/core/i18n';
-import { freshMirrorState, OandaClient, OandaMarket, OandaMirror, resolveBaseUrl, type MirrorState } from './oanda';
+import { freshMirrorState, OandaClient, OandaMarket, OandaMirror, resolveBaseUrl } from './oanda';
 import type { Candle, Timeframe } from '../src/core/candles';
 import type { Quote } from '../src/core/rates';
 import { handleRequest, loadOrCreateToken } from './api';
 import { CTraderMarket, type Tokens } from './ctrader';
 import { BrokerLink, choosePrices, NO_BROKER, ON_HOLD, PriceFeed, researchRetry, simulatorAllowed, type BotMarket } from './feed';
 import { chooseLabData, fileDatasets } from './labData';
+import { stateProblem, stateSummary, type Saved } from './savedState';
 import { soon, StateFile } from './stateFile';
 import type { BotControl, BotStatus, CandleRow, EngineOp, EngineOpResult, LiveDump, MarketDump, NotesDump } from '../src/core/botTypes';
 
@@ -83,27 +84,7 @@ function log(msg: string, kind: ApLogKind | 'ok' = 'info'): void {
   }
 }
 
-// ---------------------------------------------------------------- state
-interface Saved {
-  version: 1;
-  /** Filled in by StateFile. */
-  savedAt?: number;
-  account: unknown;
-  autopilot: unknown;
-  market: { t: number; rates: unknown };
-  lab: { hof: Evaluation[]; stats: Partial<LabStats> };
-  /** Hourly equity snapshots [time, equity]. */
-  equity?: [number, number][];
-  report?: { day: number; equity: number; trades: number };
-  mirror?: MirrorState;
-}
-
-/** Why a saved state can't be trusted, or '' when it can. */
-function stateProblem(d: Partial<Saved>): string {
-  if (!parseState(d.account)) return 'the account in it is missing or not valid';
-  return d.autopilot !== undefined && !parseAutopilotState(d.autopilot) ? 'the strategies in it are not valid' : '';
-}
-
+// ---------------------------------------------------------------- prices
 async function chooseSeed(saved: Partial<Saved>): Promise<MarketSeed> {
   if (saved.market && Date.now() - saved.market.t < 7 * DAY) {
     const rates = sanitizeRates(saved.market.rates);
@@ -200,15 +181,9 @@ function saveCtraderTokens(t: Tokens): void {
 
 async function main(): Promise<void> {
   // What has to be kept is kept first; if even that fails the bot does not start.
-  const stateFile = new StateFile<Saved>(STATE_FILE, stateProblem);
+  const stateFile = new StateFile<Saved>(STATE_FILE, stateProblem, undefined, undefined, stateSummary);
   const loaded = stateFile.load();
   const saved = loaded.data;
-  /**
-   * Only the owner can say which account is the right one. Until then the bot touches nothing:
-   * no prices (so no broker and no simulator), no trades, no changes by hand, and nothing is
-   * saved. The account that is shown is only one of them.
-   */
-  const hold = loaded.from === 'unclear';
   log(`NEONFX bot starting · data ${DATA}`);
   if (env.NEONFX_LANG === 'nl') setLang('nl');
   const notifier = createNotifier(channelsFromEnv(env), env.NEONFX_NOTIFY === 'all' ? 'all' : 'important', (m) => log(m, 'warn'), 1500, trLines);
@@ -221,7 +196,13 @@ async function main(): Promise<void> {
 
   // ---- price source: a broker (real prices, demo only), or the simulator when that is allowed (see choosePrices)
   const feed = new PriceFeed();
-  feed.hold = hold;
+  /**
+   * Only the owner can say which saved state is the right one. Until then the bot touches
+   * nothing: no prices (so no broker and no simulator), no trades, no changes by hand, and
+   * nothing is saved. The account that is shown is only one of them. This can also begin while
+   * the bot runs (see blocked).
+   */
+  feed.hold = stateFile.held;
   let sim = null as MarketSim | null;
   let oanda = null as Connection['oanda'];
   let ctrader = null as CTraderMarket | null;
@@ -267,7 +248,7 @@ async function main(): Promise<void> {
       return connectCtrader();
     }
   };
-  const link = prices.from === 'broker' && !hold
+  const link = prices.from === 'broker' && !feed.hold
     ? new BrokerLink(connectBroker, (error, wait, attempts) => {
         const msg = `${brokers} unavailable: ${error}. The bot is paused: no prices and no trades, and open positions wait. It tries again in ${Math.round(wait / 60_000)} min`;
         log(msg, 'err');
@@ -280,8 +261,8 @@ async function main(): Promise<void> {
     feed.use(c.market);
   };
   const first = link ? await link.attempt() : null;
-  const snap = prices.from === 'simulator' && !hold ? loadMarketSnapshot() : null;
-  if (hold) log(ON_HOLD, 'err');
+  const snap = prices.from === 'simulator' && !feed.hold ? loadMarketSnapshot() : null;
+  if (feed.hold) log(ON_HOLD, 'err');
   else if (first) useBroker(first);
   else if (link) feed.waitingFor = brokers;
   else if (prices.from === 'simulator') {
@@ -398,6 +379,8 @@ async function main(): Promise<void> {
       pending.delete(m.req);
     }
   });
+  /** Rules on the leaderboard that only another version knows. They take no part here, and stay as they are. */
+  const otherRules = (saved.lab?.hof ?? []).filter((e) => !strategyById(e.genome.strategy));
   let labCommission = engine.state.settings.commissionPerLot;
   labIn({
     type: 'init',
@@ -570,17 +553,25 @@ async function main(): Promise<void> {
   let saveError = stateFile.error;
   function persist(): void {
     const data: Saved = {
+      // Also what this version does not know.
+      ...saved,
       version: 1,
       account: engine.state,
       autopilot: autopilot.state,
       market: { t: feed.time, rates: sim ? sim.snapshotRates() : (saved.market?.rates ?? null) },
       // Without a connection the links to the practice trades are kept as they were.
       mirror: mirror?.state ?? saved.mirror,
-      lab: { hof: hofToSave, stats: labStats ?? {} },
+      lab: { ...saved.lab, hof: [...hofToSave, ...otherRules], stats: { ...saved.lab?.stats, ...labStats } },
       equity: equityLog,
       report,
     };
     stateFile.save(data);
+    if (stateFile.held && !feed.hold) {
+      feed.hold = true;
+      if (mirror) mirror.paused = true;
+      link?.stop();
+      log(ON_HOLD, 'err');
+    }
     if (stateFile.error === saveError) return;
     saveError = stateFile.error;
     if (!saveError) return log('The state is saved again', 'ok');
@@ -588,15 +579,32 @@ async function main(): Promise<void> {
     notifier.send(`NEONFX · Could not save state: ${saveError}`, 'state', true);
   }
 
+  /**
+   * Whether nothing may be done with the account. Asked before anything that can trade or change
+   * something: when something else has changed the state file, such as its owner with a backup
+   * or a second bot, it is no longer clear which state is the right one.
+   */
+  function blocked(): boolean {
+    if (!feed.hold && stateFile.changed()) persist();
+    return feed.hold;
+  }
+
+  /** The simulated market goes on with the account, so on hold it is not saved either. */
+  const saveMarket = () => {
+    if (sim && !feed.hold) saveMarketSnapshot(sim);
+  };
+
   // ---- loops
   let banned = 0;
   let watching = '-';
   setInterval(() => {
+    if (blocked()) return;
     feed.advanceTo(Date.now(), () => engine.onTick());
     // Only on complete and current prices: a bar that is still to be repaired gives false signals.
     if (feed.isOpen()) autopilot.onTick();
   }, 1000);
   setInterval(() => {
+    if (feed.hold) return;
     if (AUTO_LOCK && !apState.config.enabled) {
       apState.config.enabled = true;
       log('Autopilot was off; switched back ON (auto-trading is locked on)', 'warn');
@@ -619,7 +627,7 @@ async function main(): Promise<void> {
   }, 5000);
   setInterval(refreshData, 30 * 60_000);
   setInterval(persist, 30_000);
-  setInterval(() => sim && saveMarketSnapshot(sim), 60 * 60_000);
+  setInterval(saveMarket, 60 * 60_000);
   setInterval(() => {
     const m = engine.metrics();
     log(
@@ -658,7 +666,7 @@ async function main(): Promise<void> {
         nextTry: link?.nextTry ?? 0,
       },
       simulator: !!sim,
-      hold,
+      hold: feed.hold,
       prices: { last: feed.lastPrice, open: feed.isOpen(), closedReason: feed.closedReason() },
       lab: {
         running: apState.config.lab,
@@ -829,7 +837,7 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
   };
   const access = loadOrCreateToken(DATA, env.NEONFX_TOKEN);
   const control = (c: BotControl) => {
-    if (hold) return log(`Request from the terminal ignored. ${ON_HOLD}`, 'warn');
+    if (blocked()) return log(`Request from the terminal ignored. ${ON_HOLD}`, 'warn');
     if (c.auto === false && AUTO_LOCK) {
       log('Request to switch the autopilot OFF ignored: auto-trading is locked on (NEONFX_AUTO_LOCK)', 'warn');
     } else if (c.auto !== undefined && c.auto !== apState.config.enabled) {
@@ -907,7 +915,7 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
   };
   const res = (r: { ok: boolean; error?: string }): EngineOpResult => (r.ok ? { ok: true } : { ok: false, error: r.error ?? 'Rejected' });
   const engineOp = (op: EngineOp): EngineOpResult => {
-    if (hold) return { ok: false, error: ON_HOLD };
+    if (blocked()) return { ok: false, error: ON_HOLD };
     let out: EngineOpResult;
     switch (op.op) {
       case 'submit':
@@ -961,13 +969,13 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
   const shutdown = async (sig: string) => {
     if (stopping) return;
     stopping = true;
-    log(hold ? `${sig}: stopping, without saving anything` : `${sig}: saving state and stopping`);
+    log(feed.hold ? `${sig}: stopping, without saving anything` : `${sig}: saving state and stopping`);
     persist();
-    if (sim) saveMarketSnapshot(sim);
+    saveMarket();
     link?.stop();
     oanda?.market.stop();
     ctrader?.stop();
-    const ending = hold ? 'Nothing was saved: the bot was waiting for its owner.' : `Equity ${money(engine.metrics().equity)}. ${stateFile.error ? `State NOT saved: ${stateFile.error}` : 'State saved.'}`;
+    const ending = feed.hold ? `Nothing was saved: the bot was waiting for its owner.${stateFile.lost ? ` ${stateFile.error}` : ''}` : `Equity ${money(engine.metrics().equity)}. ${stateFile.error ? `State NOT saved: ${stateFile.error}` : 'State saved.'}`;
     notifier.send(`NEONFX bot stopped (${sig}). ${ending}`, 'stop', true);
     await notifier.flush(8000);
     process.exit(0);
@@ -977,12 +985,12 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
   process.on('uncaughtException', (e) => {
     log(`Crash: ${e.stack ?? e.message}`, 'err');
     persist();
-    if (sim) saveMarketSnapshot(sim);
+    saveMarket();
     notifier.send(`NEONFX bot CRASHED: ${e.message}. It will restart if run under Docker or a service manager.`, 'crash', true);
     void notifier.flush(4000).finally(() => process.exit(1));
   });
   // On hold the owner has been told already, and the figures may be of the wrong account.
-  if (hold) return;
+  if (feed.hold) return;
   notifier.send(
     `NEONFX bot started · equity ${money(engine.metrics().equity)} · autopilot ${apState.config.enabled ? 'ON' : 'OFF'} · lab ${apState.config.lab ? 'ON' : 'OFF'} · ${feed.isOpen() ? 'market open' : (feed.closedReason() ?? 'market closed (weekend)')}`,
     'start',

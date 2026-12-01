@@ -79,6 +79,20 @@ describe('while its owner has to choose an account', () => {
   });
 });
 
+it('a hold that begins while there are prices ends them at once', () => {
+  const feed = new PriceFeed();
+  const bar = { t: 1, o: 1, h: 1, l: 1, c: 1, v: 1 };
+  feed.use({ time: 1, label: 'broker', real: true, lastPrice: 1, quote: () => ({ symbol: 'EURUSD', bid: 1, ask: 1, mid: 1, spread: 0, t: 1 }), mid: () => 1, series: () => [bar], isOpen: () => true, closedReason: () => null, advanceTo: (_n, f) => f?.() });
+  let steps = 0;
+  const all = () => {
+    feed.advanceTo(Date.now(), () => steps++);
+    return [feed.ready, feed.real, feed.isOpen(), feed.quote('EURUSD')?.bid, feed.mid('EURUSD'), feed.series('EURUSD', 'H1'), feed.lastPrice, feed.label, feed.closedReason(), steps];
+  };
+  expect(all()).toEqual([true, true, true, 1, 1, [bar], 1, 'broker', null, 1]);
+  feed.hold = true;
+  for (let k = 0; k < 2; k++) expect(all()).toEqual([false, false, false, undefined, undefined, [], 0, 'PAUSED · waiting for its owner', ON_HOLD, 1]);
+});
+
 describe('without a broker and without the simulator', () => {
   it('there is no price, and the reason says what to do', () => {
     const feed = new PriceFeed();
