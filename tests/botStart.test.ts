@@ -16,11 +16,16 @@ import { FakeMarket } from './helpers';
 /**
  * The real bot, built and started as on a server, on a paper account with trades behind it. What
  * it does with its settings decides which prices open and close those trades. Its connections
- * to the outside are replaced: every attempt is written to its log and fails.
+ * to the outside are replaced: every attempt is written to its log and fails. Only its messages
+ * to the owner arrive, also in that log.
  */
 
 const NO_NETWORK = `data:text/javascript,${encodeURIComponent(`
-  globalThis.fetch = async (url) => { console.log('OUTSIDE ' + url); throw new Error('no network in a test'); };
+  globalThis.fetch = async (url, init) => {
+    if (url === 'http://owner.test/') return console.log('SENT ' + JSON.parse(init.body).text), { ok: true, status: 200 };
+    console.log('OUTSIDE ' + url);
+    throw new Error('no network in a test');
+  };
   globalThis.WebSocket = class { constructor(url) { console.log('OUTSIDE ' + url); setTimeout(() => this.onerror?.()); } send() {} close() {} };
 `)}`;
 const CTRADER = {
@@ -30,6 +35,7 @@ const CTRADER = {
   NEONFX_CTRADER_REFRESH_TOKEN: 'made-up-refresh',
 };
 const SIM_ON = { NEONFX_SIMULATOR: 'on' };
+const MESSAGES = { NEONFX_WEBHOOK: 'http://owner.test/' };
 
 // Starting a bot takes longer on a slow or busy computer, and most tests do it twice.
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
@@ -126,6 +132,8 @@ async function staysPaused(env: Record<string, string>, label: string, reason: R
     expect(s.closedReason).toMatch(reason);
     expect([check(s, 'broker').state, check(s, 'prices').state, s.health!.state]).toEqual(['fail', 'fail', 'fail']);
     expect(s.health!.items.map((i) => i.text).join()).not.toMatch(/simulated/i);
+    // The lab may go on, but nothing is chosen on what it finds.
+    expect([s.lab.provisional, s.lab.best, s.lab.validated, check(s, 'data').state]).toEqual([true, [], undefined, 'warn']);
     expect((await api('/api/market'))[0]).toBe(503);
     const [, live] = await api<{ real: boolean; quotes: unknown[] }>('/api/live?h=0');
     expect([live.real, live.quotes]).toEqual([false, []]);
@@ -143,10 +151,11 @@ async function staysPaused(env: Record<string, string>, label: string, reason: R
 
 describe('a bot with an account that was traded on the prices of a demo broker', () => {
   it('without any broker setting: pauses, says why and does not fall back on the simulator', async () => {
-    const s = await staysPaused({}, 'PAUSED · no broker is set up', /^The bot is paused: no broker is set up/);
+    const s = await staysPaused(MESSAGES, 'PAUSED · no broker is set up', /^The bot is paused: no broker is set up/);
     expect(check(s, 'mode')).toMatchObject({ state: 'ok', text: 'Paper account. No broker is set up, so no order can be sent' });
     expect([s.broker, s.autopilot.mode]).toEqual([null, 'strict']);
     expect(output).toMatch(/\[ERR\] The bot is paused: no broker is set up/);
+    expect(output.match(/^SENT NEONFX · The bot is paused: no broker is set up/gm)).toHaveLength(2); // once each start
     expect(outside()).toEqual([]);
   });
 
@@ -186,9 +195,10 @@ it('a bot whose state file is gone goes on with the account of the good copy, an
   await start({});
   await stop('SIGTERM');
   rmSync(path('neonfx-state.json'));
-  const s = await start({});
+  const s = await start(MESSAGES);
   expect([s.account.balance, s.account.trades, s.positions.map((p) => p.id)]).toEqual([before.account.balance, 1, [before.account.positions[0].id]]);
-  expect(output).toMatch(/\[ERR\] The saved state is missing\. Restored from neonfx-state\.good\.json of /);
+  const restored = 'The saved state is missing. Restored from neonfx-state.good.json of ';
+  expect([output.includes(`[ERR] ${restored}`), output.includes(`SENT NEONFX · ${restored}`)]).toEqual([true, true]);
   await stop('SIGTERM');
   expect(trades(onDisk())).toEqual(trades(before));
   expect(check(await start({}), 'save').text).not.toMatch(/missing/);
@@ -200,11 +210,12 @@ it('a bot with nothing saved says that this is a new start', async () => {
 });
 
 it('the simulator runs when it is allowed and there is no broker at all, and never looks like real prices', async () => {
-  const s = await start(SIM_ON);
+  const s = await start({ ...SIM_ON, ...MESSAGES });
   expect([s.feed, s.summary?.realPrices, s.broker, s.autopilot.mode]).toEqual([expect.stringMatching(/^SIM · /), false, null, 'explore']);
   expect(check(s, 'mode').text).toBe('Paper account on simulated prices, without a broker');
   expect([check(s, 'broker').state, check(s, 'prices').state, s.health!.state].filter((x) => x === 'ok')).toEqual([]);
-  expect(output).toMatch(/\[WARN\] The simulator is on \(NEONFX_SIMULATOR\)/);
+  const on = 'The simulator is on (NEONFX_SIMULATOR)';
+  expect([output.includes(`[WARN] ${on}`), output.includes(`SENT NEONFX · ${on}`)]).toEqual([true, true]);
   const [code, m] = await api<MarketDump>('/api/market');
   expect([code, m.real, m.quotes.length]).toEqual([200, false, INSTRUMENTS.length]);
   // Only the reference rates it starts from; no broker.
