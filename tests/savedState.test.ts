@@ -1001,6 +1001,20 @@ describe('each file that may hold a state, when something else adds or changes i
     }
   });
 
+  it('what is kept under a name that is already there is only kept when it holds the same', () => {
+    for (const damaged of ['', 'cut off']) {
+      for (const name of [MAIN, ...OTHERS]) {
+        clear();
+        const { r, now } = running();
+        const theirs = other(now, lost);
+        const kept = `${name.replace(/(\.json)?$/, '')}.original-${createHash('sha256').update(theirs).digest('hex').slice(0, 12)}.json`;
+        writeFileSync(path(kept), damaged);
+        writeFileSync(path(name), theirs);
+        expect([name, r.file.changed(), r.save(() => {}), bytes(kept).equals(theirs), bytes(name).equals(theirs)]).toEqual([name, true, false, true, true]);
+      }
+    }
+  });
+
   it('it looks at the bytes: what is not text can look the same as text', () => {
     const { r } = running();
     const start = (what: number) => Buffer.from([0x7b, what, 0x7d]);

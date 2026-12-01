@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { parseState, type AccountState } from '../src/core/account';
@@ -493,7 +493,8 @@ export class StateFile<T extends Stored> {
 
   private keep(file: string, what: string, bytes: Buffer): string {
     const kept = this.named(file, what, bytes);
-    if (!existsSync(kept)) this.write(kept, bytes);
+    // Not only when there is such a name: what it holds can be damaged.
+    if (!same(this.bytesOf(kept), bytes)) this.write(kept, bytes);
     return kept;
   }
 
