@@ -349,7 +349,10 @@ describe('the cTrader connection', () => {
     b.tick(1.105); // just after the close
     expect(times(m).at(-1)).toBe(22);
     expect([m.isOpen(), m.closedReason()]).toEqual([false, null]);
-    await vi.advanceTimersByTimeAsync(2 * 24 * H + 3000); // Sunday 22:00 UTC
+    await vi.advanceTimersByTimeAsync(24 * H);
+    // No prices for a day, and that is as it should be: the market is simply closed.
+    expect([new Date().getUTCDay(), m.isOpen(), m.closedReason()]).toEqual([6, false, null]);
+    await vi.advanceTimersByTimeAsync(24 * H + 3000); // Sunday 22:00 UTC
     expect(new Date().getUTCDay()).toBe(0);
     await back(b);
     expect([m.isOpen(), m.closedReason(), b.sockets.length]).toEqual([true, null, 1]);
