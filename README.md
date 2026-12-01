@@ -373,7 +373,8 @@ goes on from the saved state and does not open the same signal again.
 * Copying trades to an OANDA **practice** account is off unless `NEONFX_OANDA_TRADE=on`. Each
   order is sent once. After an error or without an answer it is never sent again, and the paper
   trade goes on by itself. So after a lost answer, a practice trade can exist that the bot does
-  not know; it then has its own stop and target and has to be checked by hand.
+  not know. It then only has the stop and target it was opened with, if any, and has to be
+  checked by hand.
 * The addresses of live accounts are refused in the code (`resolveBaseUrl`, `resolveCtraderUrl`).
 
 ### Tests
@@ -402,7 +403,8 @@ copy of its data, see the comment in `scripts/trial-broker.mjs`.
   separate ones, so the real uncertainty is larger.
 * **The real cTrader connection, the server and running 24/7 are not tested here.** The tests
   use made-up brokers. If the real history fails the checks, the lab keeps its current data (or
-  stays temporary) and says so under *History*.
+  stays temporary) and says so under *History*. If the recent bars fail them at the start, the
+  bot stays paused and says why under *Broker connection*.
 * **Without any broker setting the bot runs on the simulator, with the same account.** When the
   settings get lost (for instance an empty `.env`), an account that was traded on real prices
   goes on with made-up ones. The *Prices* check then says "Simulated prices", but the bot does
