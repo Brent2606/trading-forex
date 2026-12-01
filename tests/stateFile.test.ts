@@ -246,8 +246,7 @@ describe('when the state file is gone', () => {
     expect(open().load().from).toBe('copy');
     for (const n of ['neonfx-state.json', 'neonfx-state.good.json', 'neonfx-state.json.tmp']) rmSync(join(dir, n));
     // Files of something else say nothing about the account.
-    writeFileSync(join(dir, 'neonfx.log'), '');
-    writeFileSync(join(dir, 'neonfx-state.txt'), '');
+    for (const n of ['neonfx.log', 'neonfx-state.txt', 'other-0123456789ab.json']) writeFileSync(join(dir, n), '');
     const was = names();
     for (let k = 0; k < 2; k++) {
       const got = open().load();
