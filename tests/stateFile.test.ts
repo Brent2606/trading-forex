@@ -227,9 +227,9 @@ describe('when the state file is gone', () => {
       const s = open();
       const got = s.load();
       expect([got.data, got.from]).toEqual([{}, 'new']);
-      expect(got.problem).toMatch(/^The saved state is missing\. neonfx-state\.good\.json can't be used \(.+\); it is kept as .+\. There is no good copy, so this is a new start$/);
+      expect(got.problem).toMatch(/^The saved state is missing\. neonfx-state\.good\.json can't be used \(.+\); it is kept as .+\. There is no good copy, so this is a new start\. Kept here: neonfx-state\.good\.unreadable-[0-9a-f]{12}\.json$/);
       const [aside, ...more] = kept('unreadable');
-      expect([more, text(join(dir, aside)), got.problem.includes(aside)]).toEqual([[], content, true]);
+      expect([more, text(join(dir, aside)), got.problem.split(aside).length]).toEqual([[], content, 3]);
       if (!k) continue;
       for (const b of [8, 9]) {
         expect(s.save({ account: account(b) })).toBe(true);
@@ -237,6 +237,26 @@ describe('when the state file is gone', () => {
       }
       expect([text(join(dir, aside)), balance(JSON.parse(text(copyFile())) as State)]).toEqual([content, 9]);
     }
+  });
+
+  it('is never a silent new start when something was kept here before', () => {
+    lost();
+    writeFileSync(file, 'broken');
+    writeFileSync(`${file}.tmp`, JSON.stringify({ account: account(77) }));
+    expect(open().load().from).toBe('copy');
+    for (const n of ['neonfx-state.json', 'neonfx-state.good.json', 'neonfx-state.json.tmp']) rmSync(join(dir, n));
+    // Files of something else say nothing about the account.
+    writeFileSync(join(dir, 'neonfx.log'), '');
+    writeFileSync(join(dir, 'neonfx-state.txt'), '');
+    const was = names();
+    for (let k = 0; k < 2; k++) {
+      const got = open().load();
+      expect([got.data, got.from]).toEqual([{}, 'new']);
+      expect(got.problem).toBe(`The saved state is missing. There is no good copy, so this is a new start. Kept here: ${[...kept('unused'), ...kept('unreadable')].sort().join(', ')}`);
+      expect([kept('unused').length, kept('unreadable').length, names()]).toEqual([1, 1, was]);
+    }
+    for (const n of [...kept('unused'), ...kept('unreadable')]) rmSync(join(dir, n));
+    expect(open().load()).toEqual({ data: {}, from: 'new', problem: '' });
   });
 
   it('does not start when the copy is there but can\'t be read: it may be fine', () => {

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { basename } from 'node:path';
+import { closeSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname } from 'node:path';
 
 /** Where the state that the bot starts with came from: its file, a copy of an earlier one, or nowhere. */
 export type StateSource = 'file' | 'copy' | 'new';
@@ -19,8 +19,9 @@ const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
  *
  * Nothing that can't be read is ever overwritten. A state file that is damaged, or that holds
  * something the bot can't trust, is first set aside under a name of its own. Then, and also when
- * the file is gone, the bot goes on with the last good copy, and `problem` says so. It starts
- * anew only when no file here holds a state that can be used. The copy stays as it is until the
+ * the file is gone, the bot goes on with the last good copy, and `problem` says so. Without one
+ * it uses a write that was finished and only missed its name. It starts anew only when there is
+ * none of these, and says so unless nothing was ever kept here. The copy stays as it is until the
  * restored state is in the state file itself. The state is also looked at before it is written:
  * one that the bot could not load again never replaces a good file.
  */
@@ -66,9 +67,10 @@ export class StateFile<T extends object> {
       }
       if (!other.missing) problems.push(`${basename(source)} can't be used (${other.why}); it is kept as ${this.setAside(source)}`);
     }
-    // Without any file this is simply the first start.
-    const first = main.missing && problems.length === 1;
-    return { data: {}, from: 'new', problem: first ? '' : [...problems, 'There is no good copy, so this is a new start'].join('. ') };
+    // What was set aside, now or before: without any of it this is simply the first start.
+    const kept = readdirSync(dirname(this.file)).filter((n) => n.startsWith(basename(this.file, 'json')) && /-[0-9a-f]{12}\.json$/.test(n));
+    if (!kept.length) return { data: {}, from: 'new', problem: '' };
+    return { data: {}, from: 'new', problem: `${problems.join('. ')}. There is no good copy, so this is a new start. Kept here: ${kept.sort().join(', ')}` };
   }
 
   /** Writes the state. Returns false, with the reason in `error`, when it was not written. */
@@ -109,7 +111,7 @@ export class StateFile<T extends object> {
     }
   }
 
-  /** One that can't be read is no reason to stop here: it can't be written over either. */
+  /** Whether a file holds a state that can be used. One that can't be read does not count: the good copy is in use. */
   private holdsState(file: string): boolean {
     try {
       return this.read(file).ok;

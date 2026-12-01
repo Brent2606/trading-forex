@@ -159,9 +159,10 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   herstelde toestand is opgeslagen en teruggelezen, en niet binnen een uur. Alleen na een herstart
   met een goed hoofdbestand kan dat eerder. Is er ook geen bruikbare kopie, dan zoekt de bot nog
   naar een complete opslag die alleen zijn naam nog niet had (`….tmp`). Is die er ook niet, dan
-  begint hij met een nieuwe rekening. Een complete opslag die hij niet gebruikt, blijft ook bewaard
-  (`….unused-….json`), want er kunnen nieuwere trades in staan. Is een bestand er wel maar niet te
-  lezen (bijvoorbeeld door rechten), dan start de bot niet, want het kan nog goed zijn.
+  begint hij met een nieuwe rekening. Staan er nog eerder bewaarde bestanden, dan meldt hij welke.
+  Een complete opslag die hij niet gebruikt, blijft ook bewaard (`….unused-….json`), want er
+  kunnen nieuwere trades in staan. Is een bestand er wel maar niet te lezen (bijvoorbeeld door
+  rechten), dan start de bot niet, want het kan nog goed zijn.
 * **Bewust opnieuw beginnen:** stop de bot en verplaats alle bestanden `neonfx-state*` naar een
   andere map. Alleen `neonfx-state.json` weghalen zet de rekening uit de kopie terug.
 * De statuspagina toont ook een equity-grafiek (één punt per uur) en de **controles**: papieren

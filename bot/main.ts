@@ -275,11 +275,7 @@ async function main(): Promise<void> {
   const snap = prices.from === 'simulator' ? loadMarketSnapshot() : null;
   if (first) useBroker(first);
   else if (link) feed.waitingFor = brokers;
-  else if (prices.from === 'nowhere') {
-    const msg = `${NO_BROKER}. Until then nothing opens or closes, and open positions wait`;
-    log(msg, 'err');
-    notifier.send(`NEONFX · ${msg}`, 'broker', true);
-  } else {
+  else if (prices.from === 'simulator') {
     const msg = 'The simulator is on (NEONFX_SIMULATOR): this paper account now trades on made-up prices';
     log(msg, 'warn');
     notifier.send(`NEONFX · ${msg}`, 'broker', true);
@@ -301,6 +297,10 @@ async function main(): Promise<void> {
       isOpen: () => s.isOpen(),
       advanceTo: (n, f) => s.advanceTo(n, f),
     });
+  } else {
+    const msg = `${NO_BROKER}. Until then nothing opens or closes, and open positions wait`;
+    log(msg, 'err');
+    notifier.send(`NEONFX · ${msg}`, 'broker', true);
   }
   log(`Price source: ${feed.label}`);
   const engine = new TradingEngine(parseState(saved.account) ?? freshState(), {

@@ -86,7 +86,7 @@ describe('the checks of the bot on itself', () => {
     ['nothing was saved yet', 'save', 'unknown', { save: { at: 0 } }, /Nothing was saved/],
     ['the last save is two minutes old', 'save', 'fail', { save: { at: NOW - 2 * MIN } }, /last saved on 2026-11-25 11:58 UTC/],
     ['the last save is from the future', 'save', 'fail', { save: { at: NOW + 2 * MIN } }, /last saved on/],
-    ['the saved state was damaged at the start', 'save', 'warn', { save: { problem: "The saved state can't be used (cut off); it is kept as x. There is no good copy, so this is a new start" } }, /kept as x/],
+    ['the saved state was damaged at the start', 'save', 'warn', { save: { problem: "The saved state can't be used (cut off); it is kept as x. There is no good copy, so this is a new start. Kept here: x" } }, /kept as x/],
     ['the saved state was gone at the start', 'save', 'warn', { save: { problem: 'The saved state is missing. Restored from neonfx-state.good.json of 2026-11-25T11:00:00.000Z: what happened after that is not in it' } }, /Restored from/],
     ['there is no file to save to', 'save', 'unknown', { save: null }, /this browser/],
   ];
