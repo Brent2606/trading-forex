@@ -163,6 +163,8 @@ export class BrokerLink<T extends object> {
     /** Called after each failed attempt that will be followed by another one. */
     private readonly onFail: (error: string, waitMs: number, attempts: number) => void = () => {},
     private readonly waits: readonly number[] = RETRY_AFTER,
+    /** Closes a connection that came in after the link was stopped: nobody gets it, so nothing of it may stay open. */
+    private readonly drop: (c: T) => void = () => {},
   ) {}
 
   /** One attempt: the connection, or null when it failed (see `error`) or when there is nothing left to do. */
@@ -173,7 +175,10 @@ export class BrokerLink<T extends object> {
     this.nextTry = 0;
     try {
       const connected = await this.connect();
-      if (this.done) return null;
+      if (this.done) {
+        this.drop(connected);
+        return null;
+      }
       this.done = true;
       this.error = '';
       return connected;

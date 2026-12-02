@@ -224,6 +224,38 @@ async function main(): Promise<void> {
     log(`OANDA connected: real prices and ${market.candles.EURUSD.H1.length} hourly bars per pair`, 'ok');
     return { market, oanda: { account, market }, ctrader: null };
   };
+  /**
+   * The cTrader token file belongs to the bot that owns the data folder, like the state. A new
+   * pair is only written while this bot provably owns it. While that can't be checked, the pair
+   * waits in memory and is written at the next look that shows it still does (see blocked). A
+   * bot that lost the folder never writes it: the pair is then only in its memory.
+   */
+  let unsavedTokens: Tokens | null = null;
+  let tokensSaid = '';
+  const saveTokens = () => {
+    if (!unsavedTokens) return;
+    const may = stateFile.mayWrite();
+    let said = '';
+    if (may === 'yes') {
+      try {
+        saveCtraderTokens(unsavedTokens);
+        unsavedTokens = null;
+        if (tokensSaid) log('The new cTrader token pair is saved', 'ok');
+      } catch (e) {
+        said = `The new cTrader token pair could not be saved (${e instanceof Error ? e.message : String(e)}). It is tried again`;
+      }
+    } else if (may === 'unknown') said = `The new cTrader token pair is not saved yet: this bot can't check now that it still owns its data folder (${stateFile.doubt})`;
+    else {
+      said = 'The new cTrader token pair is not saved: this bot may no longer use its data folder. If cTrader refuses the stored pair at the next start, authorise again';
+      unsavedTokens = null;
+    }
+    if (said && said !== tokensSaid) log(said, may === 'unknown' ? 'warn' : 'err');
+    tokensSaid = said;
+  };
+  const keepTokens = (t: Tokens) => {
+    unsavedTokens = t;
+    saveTokens();
+  };
   const connectCtrader = async (): Promise<Connection> => {
     if (!env.NEONFX_CTRADER_CLIENT_ID || !env.NEONFX_CTRADER_CLIENT_SECRET) throw new Error('Set both NEONFX_CTRADER_CLIENT_ID and NEONFX_CTRADER_CLIENT_SECRET');
     const tokens = loadCtraderTokens();
@@ -235,7 +267,7 @@ async function main(): Promise<void> {
       tokens,
       account: env.NEONFX_CTRADER_ACCOUNT,
       url: env.NEONFX_CTRADER_URL,
-      saveTokens: saveCtraderTokens,
+      saveTokens: keepTokens,
       log: (m) => log(m, 'warn'),
     });
     log(`cTrader connected (${market.accountLabel}): real prices and ${market.candles.EURUSD.H1.length} hourly bars per pair`, 'ok');
@@ -256,6 +288,10 @@ async function main(): Promise<void> {
         const msg = `${brokers} unavailable: ${error}. The bot is paused: no prices and no trades, and open positions wait. It tries again in ${Math.round(wait / 60_000)} min`;
         log(msg, 'err');
         if (attempts === 1) notifier.send(`NEONFX · ${msg}`, 'broker', true);
+      }, undefined, (late) => {
+        // It came in after the bot went on hold or began to stop: nothing of it may stay open.
+        late.ctrader?.stop();
+        late.oanda?.market.stop();
       })
     : null;
   const useBroker = (c: Connection) => {
@@ -554,7 +590,11 @@ async function main(): Promise<void> {
     if (stateFile.held && !feed.hold) {
       feed.hold = true;
       if (stateFile.displaced) feed.holdReason = TAKEN_OVER;
+      // As when it starts on hold: no broker at all. A session that stays open could renew its
+      // tokens, and so make those of the bot that uses the folder now useless.
       link?.stop();
+      oanda?.market.stop();
+      ctrader?.stop();
       log(feed.holdReason, 'err');
     }
     if (stateFile.copyError !== copyError) {
@@ -581,6 +621,8 @@ async function main(): Promise<void> {
     // made as soon as that is known again, and not with the next round of saves: until it is on
     // disk, the bot says that the state is not saved.
     if (stateFile.owed) persist();
+    // A cTrader token pair that could not be written yet (see saveTokens).
+    saveTokens();
     if (feed.hold) return true;
     // Not knowing whether this bot still owns its data folder is no yes: nothing is done until it is known again.
     if (stateFile.doubt !== doubted) {
@@ -981,6 +1023,7 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
     log(feed.hold ? `${sig}: stopping, without saving anything` : `${sig}: saving state and stopping`);
     persist();
     saveMarket();
+    saveTokens();
     // From here on nothing is traded or saved any more, so the next bot may use the files at once.
     const held = feed.hold;
     feed.hold = true;
@@ -999,6 +1042,7 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
     log(`Crash: ${e.stack ?? e.message}`, 'err');
     persist();
     saveMarket();
+    saveTokens();
     feed.hold = true;
     stateFile.release();
     notifier.send(`NEONFX bot CRASHED: ${e.message}. It will restart if run under Docker or a service manager.`, 'crash', true);

@@ -82,6 +82,64 @@ const SAVE_ON_USR2 = `data:text/javascript,${encodeURIComponent(`${decodeURIComp
   const every = globalThis.setInterval;
   globalThis.setInterval = (f, ms, ...a) => (ms === 30000 && String(f).includes('stateFile.save(') ? (process.on('SIGUSR2', () => f()), every(() => {}, 3600000)) : every(f, ms, ...a));
 `)}`;
+/**
+ * A made-up cTrader demo account inside the bot's own process: nothing leaves this computer. It
+ * answers as a demo account with made-up prices, and gives a new token pair each time one is
+ * asked for (written to the log as CTRADER refresh n). Here the bot asks for one every second,
+ * instead of a few days before the old one expires, and the pause between requests for history
+ * is left out.
+ */
+const MADE_UP_CTRADER = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
+  const H = 3600000, MIN = 60000, S = 100000;
+  const BASE = { EURUSD: 1.08, GBPUSD: 1.27, USDJPY: 151, USDCHF: 0.88, AUDUSD: 0.66, USDCAD: 1.36, NZDUSD: 0.6, EURGBP: 0.85, EURJPY: 163, GBPJPY: 192, AUDJPY: 99, EURCHF: 0.95, EURAUD: 1.64, GBPCHF: 1.12, CADJPY: 111, AUDNZD: 1.09 };
+  const NAMES = Object.keys(BASE);
+  const hash = (n) => { let x = Math.imul(n ^ 0x9e3779b9, 0x85ebca6b); x ^= x >>> 13; x = Math.imul(x, 0xc2b2ae35); return ((x ^ (x >>> 16)) >>> 0) / 4294967296; };
+  const price = (k, t) => { const h = t / H; return BASE[NAMES[k]] * Math.exp(0.004 * Math.sin((2 * Math.PI * h) / (31 + k)) + 0.01 * Math.sin((2 * Math.PI * h) / (173 + 3 * k)) + 0.0006 * (hash(Math.round(t / MIN) * 16 + k) - 0.5)); };
+  const bar = (k, t, step) => {
+    const o = price(k, t), c = price(k, t + step);
+    const low = Math.round(Math.min(o, c) * (1 - 0.0002 * hash(Math.round(t / MIN) * 32 + k)) * S), high = Math.round(Math.max(o, c) * (1 + 0.0002 * hash(Math.round(t / MIN) * 32 + 16 + k)) * S);
+    return { low, deltaOpen: Math.round(o * S) - low, deltaHigh: high - low, deltaClose: Math.round(c * S) - low, utcTimestampInMinutes: t / MIN, volume: 100 };
+  };
+  const later = globalThis.setTimeout;
+  globalThis.setTimeout = (f, ms, ...a) => later(f, String(f).includes('refreshTokens') ? 1000 : ms > 0 && ms <= 250 && String(f).includes('[native code]') ? 0 : ms, ...a);
+  let pairs = 0;
+  globalThis.WebSocket = class {
+    constructor() { queueMicrotask(() => this.onopen?.()); }
+    send(raw) {
+      if (this.closed) return;
+      const q = JSON.parse(raw), p = q.payload ?? {};
+      const reply = (payloadType, payload) => queueMicrotask(() => this.closed || this.onmessage?.({ data: JSON.stringify({ clientMsgId: q.clientMsgId, payloadType, payload }) }));
+      switch (q.payloadType) {
+        case 51: return;
+        case 2100: return reply(2101, {});
+        case 2173: pairs++; console.log('CTRADER refresh ' + pairs); return reply(2174, { accessToken: 'rotated-access-' + pairs, refreshToken: 'rotated-refresh-' + pairs, expiresIn: 2592000 });
+        case 2149: return reply(2150, { ctidTraderAccount: [{ ctidTraderAccountId: 777, isLive: false, traderLogin: 5550001, brokerTitleShort: 'MadeUp' }] });
+        case 2102: return reply(2103, { ctidTraderAccountId: 777 });
+        case 2114: return reply(2115, { symbol: NAMES.map((n, i) => ({ symbolId: 100 + i, symbolName: n, enabled: true })) });
+        case 2116: return reply(2117, { symbol: p.symbolId.map((id) => ({ symbolId: id, digits: NAMES[id - 100].endsWith('JPY') ? 3 : 5 })) });
+        case 2127:
+          if (!this.spots) this.spots = setInterval(() => NAMES.forEach((name, k) => {
+            const bid = Math.round(price(k, Date.now()) * S);
+            this.onmessage?.({ data: JSON.stringify({ payloadType: 2131, payload: { ctidTraderAccountId: 777, symbolId: 100 + k, bid, ask: bid + (name.endsWith('JPY') ? 12 : 8), timestamp: Date.now() } }) });
+          }), 2000);
+          return reply(2128, { ctidTraderAccountId: 777 });
+        case 2137: {
+          const step = p.period === 9 ? H : MIN, k = p.symbolId - 100, bars = [];
+          for (let t = Math.ceil(p.fromTimestamp / step) * step; t < p.toTimestamp; t += step) bars.push(bar(k, t, step));
+          return reply(2138, { ctidTraderAccountId: 777, period: p.period, symbolId: p.symbolId, trendbar: bars });
+        }
+        default: return reply(2142, { errorCode: 'UNKNOWN', description: 'not answered: ' + q.payloadType });
+      }
+    }
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      clearInterval(this.spots);
+      console.log('CTRADER closed');
+      queueMicrotask(() => this.onclose?.());
+    }
+  };
+`)}`;
 const CTRADER = {
   NEONFX_CTRADER_CLIENT_ID: 'made-up-id',
   NEONFX_CTRADER_CLIENT_SECRET: 'made-up-secret',
@@ -747,6 +805,61 @@ it('a save that came by while the data folder did not answer is made as soon as 
   expect(saveNumber() - made).toBe(2);
   await stop('SIGTERM');
   expect([locks(), /Crash|Fatal/.test(output)]).toEqual([['neonfx-state.lock-1.given'], false]);
+});
+
+describe('the cTrader session of a bot that may not use its data folder', () => {
+  const TOKENS = 'ctrader-tokens.json';
+  const tokens = () => JSON.parse(read(TOKENS)) as { accessToken: string; refreshToken: string };
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  /** How many token pairs the made-up broker has given so far. */
+  const pairs = () => [...output.matchAll(/^CTRADER refresh (\d+)$/gm)].length;
+  /** A bot on a made-up cTrader demo account, with a stored token pair that is not about to expire. */
+  async function connected(): Promise<void> {
+    account();
+    writeFileSync(path(TOKENS), JSON.stringify({ accessToken: 'stored-access', refreshToken: 'stored-refresh', expiresAt: Date.now() + 30 * 86_400_000, seedRefresh: CTRADER.NEONFX_CTRADER_REFRESH_TOKEN }));
+    const s = await start({ ...CTRADER, ...MESSAGES }, MADE_UP_CTRADER);
+    expect(s.feed).toMatch(/^cTrader demo · MadeUp 5550001/);
+    // While it owns its folder, each new pair is kept: the next start needs it.
+    for (const end = Date.now() + 10_000; !/^rotated-access-\d+$/.test(tokens().accessToken) && Date.now() < end; ) await sleep(100);
+    expect(tokens().accessToken).toMatch(/^rotated-access-\d+$/);
+  }
+
+  it('taken over: the session ends at once, no new token pair is asked for, and the token file is never written again', async () => {
+    await connected();
+    writeFileSync(path('neonfx-state.lock-2'), '{}'); // another bot takes the folder over
+    let s = await status();
+    for (const end = Date.now() + 9000; s.closedReason !== TAKEN_OVER && Date.now() < end; s = await status()) await sleep(50);
+    expect(s.closedReason).toBe(TAKEN_OVER);
+    const kept = read(TOKENS);
+    const asked = pairs();
+    await sleep(4000); // four times the time between two pairs
+    expect([pairs() - asked, read(TOKENS), output.includes('CTRADER closed')]).toEqual([0, kept, true]);
+    expect(existsSync(path(`${TOKENS}.tmp`))).toBe(false);
+    await stop('SIGTERM');
+    expect([read(TOKENS), pairs() - asked]).toEqual([kept, 0]);
+  });
+
+  it('while it can not check that it owns its folder, a new token pair is kept in memory, and written once it can', async () => {
+    await connected();
+    const kept = read(TOKENS);
+    chmodSync(path(''), 0o300); // the folder can't be listed; its files can still be written
+    let during = 0;
+    try {
+      const asked = pairs();
+      await sleep(2500);
+      during = pairs() - asked;
+      expect([during > 0, read(TOKENS)]).toEqual([true, kept]);
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    expect(output).toMatch(/The new cTrader token pair is not saved yet: this bot can't check now that it still owns its data folder/);
+    // Once it can check again, the newest pair is written.
+    for (const end = Date.now() + 5000; read(TOKENS) === kept && Date.now() < end; ) await sleep(50);
+    const now = tokens().accessToken;
+    expect([now === JSON.parse(kept).accessToken, Number(now.split('-').pop()) >= pairs() - 1]).toEqual([false, true]);
+    expect((await status()).closedReason === TAKEN_OVER).toBe(false);
+    await stop('SIGTERM');
+  });
 });
 
 describe('the simulated market is not saved while the bot can not check that it still owns its folder', () => {

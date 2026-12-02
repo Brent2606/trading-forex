@@ -228,6 +228,37 @@ describe('connecting to the broker', () => {
     expect([tries, got]).toEqual([[0], []]);
   });
 
+  it('a connection that comes in after it was stopped is closed at once, and never handed over', async () => {
+    let finish: (v: { n: number }) => void = () => {};
+    const closed: number[] = [];
+    const l = new BrokerLink<{ n: number }>(() => new Promise((r) => (finish = r)), undefined, undefined, (c) => void closed.push(c.n));
+    const one = l.attempt();
+    l.stop(); // the bot goes on hold, or stops, while it connects
+    finish({ n: 1 });
+    expect([await one, closed]).toEqual([null, [1]]);
+    // One that comes in in time is handed over, and not closed.
+    const { l: other, got } = link([{ n: 2 }]);
+    expect([await other.attempt(), got]).toEqual([{ n: 2 }, []]);
+    // Also one that an attempt in the background makes.
+    let late: (v: { n: number }) => void = () => {};
+    let first = true;
+    const shut: number[] = [];
+    const third = new BrokerLink<{ n: number }>(
+      () => (first ? ((first = false), Promise.reject(new Error('down'))) : new Promise((r) => (late = r))),
+      undefined,
+      [MIN],
+      (c) => void shut.push(c.n),
+    );
+    expect(await third.attempt()).toBeNull();
+    const handed: number[] = [];
+    third.keepTrying((c) => void handed.push(c.n));
+    await vi.advanceTimersByTimeAsync(MIN); // the next attempt has started
+    third.stop();
+    late({ n: 3 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect([handed, shut]).toEqual([[], [3]]);
+  });
+
   it('asks for the research history less and less often when that keeps failing', () => {
     expect([1, 2, 3, 4, 5, 6, 50].map((n) => researchRetry(n, true) / MIN)).toEqual([15, 30, 60, 120, 240, 240, 240]);
     expect([1, 5, 50].map((n) => researchRetry(n, false) / MIN)).toEqual([15, 15, 15]);
