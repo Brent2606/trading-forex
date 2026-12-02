@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -67,6 +67,11 @@ const MADE_UP_OANDA = `data:text/javascript,${encodeURIComponent(`
 const NO_TRADING_ROUND = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
   const every = globalThis.setInterval;
   globalThis.setInterval = (f, ms, ...a) => (String(f).includes('feed.advanceTo(Date.now()') ? every(() => {}, 3600000) : every(f, ms, ...a));
+`)}`;
+/** As NO_NETWORK, and the hourly round (only the simulated market is saved every hour) comes every 300 ms. */
+const FAST_HOUR = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
+  const every = globalThis.setInterval;
+  globalThis.setInterval = (f, ms, ...a) => every(f, ms === 3600000 ? 300 : ms, ...a);
 `)}`;
 /** As NO_NETWORK, and SIGUSR2 makes the bot crash: an error that nothing catches. */
 const CRASH_ON_USR2 = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
@@ -677,7 +682,12 @@ it('a data folder that does not answer for a moment: nothing is done until it do
 
 describe('the simulated market is not saved while the bot can not check that it still owns its folder', () => {
   const MARKET = 'neonfx-market.json.gz';
-  const market = () => (existsSync(path(MARKET)) ? readFileSync(path(MARKET)).toString('hex') : null);
+  /** The snapshot as it is on disk: its content, and which file holds it. Each save makes a new file, also with the same content. */
+  const market = () => {
+    if (!existsSync(path(MARKET))) return null;
+    const s = statSync(path(MARKET));
+    return `${s.ino} ${s.mtimeMs} ${readFileSync(path(MARKET)).toString('hex')}`;
+  };
   /** The folder can't be listed from now on, and the bot has noticed: it refuses what is asked. */
   async function doubtful(id: number): Promise<void> {
     chmodSync(path(''), 0o300);
@@ -716,6 +726,33 @@ describe('the simulated market is not saved while the bot can not check that it 
     await stop('SIGTERM');
     expect([market() === first, read('neonfx-state.json') === state, onDisk().account.orders.some((o) => o.id === id)]).toEqual([false, false, false]);
     expect(output).toMatch(/^SENT NEONFX bot stopped \(SIGTERM\)\. Equity .+ State saved\.$/m);
+  });
+
+  it('every hour: nothing is written while it is not known, and it is again once it is', async () => {
+    account();
+    const id = onDisk().account.orders[0].id;
+    await start(env, FAST_HOUR);
+    // The hourly round writes the market (here every 300 ms).
+    let first = market();
+    for (const end = Date.now() + 5000; first === null && Date.now() < end; first = market()) await new Promise((r) => setTimeout(r, 100));
+    expect(first).not.toBeNull();
+    let seen = first;
+    try {
+      await doubtful(id);
+      seen = market();
+      // Some three hourly rounds. Each round looks at the files, and ten looks without an answer mean
+      // hold: at 300 ms a round that comes after about three seconds instead of about ten.
+      await new Promise((r) => setTimeout(r, 900));
+      expect(market()).toBe(seen);
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    // Once the folder answers again, the bot is still the owner, and the hourly round writes again.
+    expect((await api<EngineOpResult>('/api/engine', { op: 'cancelOrder', id }))[1]).toEqual({ ok: true });
+    let after = market();
+    for (const end = Date.now() + 5000; after === seen && Date.now() < end; after = market()) await new Promise((r) => setTimeout(r, 100));
+    expect(after === seen).toBe(false);
+    await stop('SIGTERM');
   });
 
   it('when it crashes: the same, and a crash while it is known still saves the market', async () => {

@@ -216,6 +216,13 @@ export class StateFile<T extends Stored> {
   private tookOver = '';
   /** On hold because of this file, and this state of the bot itself still has to be kept. */
   private pending: { source: string; mine: Buffer; what: string } | null = null;
+  /**
+   * A state this run wrote over the state file right before the folder stopped answering (see
+   * save): when it was written, and what that save said. It counts as saved only once a look
+   * shows that this run still owns the files and that the state file holds exactly these bytes
+   * (see confirm). Null when there is no such write.
+   */
+  private unconfirmed: { bytes: Buffer; at: number; error: string } | null = null;
 
   constructor(
     readonly file: string,
@@ -331,7 +338,12 @@ export class StateFile<T extends Stored> {
       if (source.endsWith(`.${this.run}.tmp`)) continue; // only this run writes there
       try {
         const bytes = this.bytesOf(source);
-        if (same(bytes, this.known.get(source) ?? null)) continue;
+        if (same(bytes, this.known.get(source) ?? null)) {
+          // This run owns the files (see above), and the state file holds exactly what it wrote last.
+          if (source === this.file && bytes && this.unconfirmed?.bytes.equals(bytes) && !this.held) this.confirm(bytes);
+          continue;
+        }
+        if (source === this.file) this.unconfirmed = null; // what it wrote is not there any more
         if (bytes) {
           const f = this.read(source, bytes);
           if (source === this.file || f.kind !== 'state' || !this.mine || !replaces(this.mine, f)) return source;
@@ -589,6 +601,22 @@ export class StateFile<T extends Stored> {
     }
   }
 
+  /**
+   * Makes a write that went through while ownership could not be checked count as saved, now that
+   * it can (see unconfirmed): only for these exact bytes, only for the owner, and not on hold. The
+   * bot then knows what it saved, as after any save. What a save does after that (settle, the copy)
+   * comes with the next one.
+   */
+  private confirm(bytes: Buffer): void {
+    const u = this.unconfirmed!;
+    this.unconfirmed = null;
+    const saved = this.read(this.file, bytes);
+    if (saved.kind === 'state') this.mine = saved;
+    this.savedAt = u.at;
+    // Only the message of that save: a later one that failed for another reason still stands.
+    if (this.error === u.error) this.error = '';
+  }
+
   /** Gives what was compared at the start the name under which it is kept, once the state that holds it is saved. */
   private settle(): void {
     this.compared = this.compared.filter(({ source, what }) => {
@@ -668,8 +696,10 @@ export class StateFile<T extends Stored> {
         // It is written, but it may be over the state of another bot: so it does not count. The next
         // look decides: owner again, taken over (then this bot waits), or ten looks without an answer.
         this.error = `The state is written, but this bot can't check that it still owns the data folder, so it does not count as saved: ${this.unsure}`;
+        this.unconfirmed = { bytes, at: this.now(), error: this.error };
         return false;
       }
+      this.unconfirmed = null;
       // Before anything takes the place of the copy: the state file really holds it.
       const back = this.bytesOf(this.file);
       if (!back) throw new Error('the file does not hold what was written to it');
