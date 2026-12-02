@@ -236,7 +236,9 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
     telt dat nooit als ja. Hij handelt niet, voert geen handelingen uit de terminal uit en slaat
     niets op. Een opslag die op dat moment al was weggeschreven, telt nog niet als opgeslagen.
     Antwoordt de map weer en is hij nog eigenaar, dan gaat hij verder. Staat er dan precies wat hij
-    schreef, dan telt die opslag alsnog; staat er iets anders, dan gaat hij in HOLD. Is de map
+    schreef, dan telt die opslag alsnog; staat er iets anders, dan gaat hij in HOLD. Hetzelfde
+    geldt als alleen het teruglezen direct na het wegschrijven mislukte. Een melding die er alleen
+    stond omdat het eigendom niet te controleren was, verdwijnt zodra dat weer kan. Is de map
     intussen overgenomen, dan gaat hij ook in HOLD. Na tien controles zonder antwoord gaat hij
     eveneens in HOLD. Dat is meestal iets minder dan tien seconden: elke ronde en elk verzoek uit
     de terminal telt als controle.
@@ -576,7 +578,9 @@ as saved yet. An answer brings the bot back (still the owner) or puts it on hold
 looks without one put it on hold as well. Every round and every request from the terminal is a
 look, so that is usually a little less than ten seconds. When the bot is the owner again and the
 state file holds exactly the bytes of that save, the save counts after all (`StateFile.confirm`):
-the bot then knows what it saved and when. Anything else in the file means hold. The status page and the API stay up; the
+the bot then knows what it saved and when. Anything else in the file means hold. The same holds
+when only reading the file back right after the rename failed. A message that was there only
+because ownership could not be checked goes once it can, unless a write still waits for that look. The status page and the API stay up; the
 account they show may be the wrong one. A broker connection that was already open may still
 receive prices, which are not used; no new connection is made.
 
