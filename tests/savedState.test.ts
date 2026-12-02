@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type * as Fs from 'node:fs';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1048,6 +1048,10 @@ describe('a folder that does not answer when the bot checks that it still owns i
       expect([s.changed(), s.save(next), s.held, s.displaced, s.mayWrite()]).toEqual([true, false, true, true, 'no']);
       expect(s.error).toMatch(/^The lock of this bot \(neonfx-state\.lock-1\) was made again by another run: another bot uses this data folder/);
       expect(text(MAIN)).toBe(main);
+      // Its heartbeat does not touch the lock of the other one either.
+      const mark = statSync(path('neonfx-state.lock-1')).mtimeMs;
+      s.beat();
+      expect(statSync(path('neonfx-state.lock-1')).mtimeMs).toBe(mark);
       // When it stops, it gives back nothing that is not its own.
       s.release();
       expect(locks()).toEqual(['neonfx-state.lock-1']);
