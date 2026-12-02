@@ -57,6 +57,8 @@ export const ON_HOLD = 'The bot is paused: it is not clear which saved account i
 export const ANOTHER_BOT = 'The bot is paused: another NEONFX bot uses this data folder, so this one does nothing until it is started again';
 /** Why it is paused when another bot has taken the data folder over from this one, while it ran (see StateFile.owner). */
 export const TAKEN_OVER = 'The bot is paused: another NEONFX bot has taken over this data folder, so this one does nothing any more: stop it';
+/** Why nothing is done for a moment when the data folder does not answer (see StateFile.doubt). */
+export const IN_DOUBT = "Trading waits: this bot can't check now that it still owns its data folder";
 
 /**
  * The bot's one price source. Everything asks this object, so what is behind it can come later.

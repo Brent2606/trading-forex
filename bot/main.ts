@@ -48,7 +48,7 @@ import type { Candle, Timeframe } from '../src/core/candles';
 import type { Quote } from '../src/core/rates';
 import { handleRequest, loadOrCreateToken } from './api';
 import { CTraderMarket, type Tokens } from './ctrader';
-import { ANOTHER_BOT, BrokerLink, choosePrices, NO_BROKER, PriceFeed, researchRetry, simulatorAllowed, TAKEN_OVER, type BotMarket } from './feed';
+import { ANOTHER_BOT, BrokerLink, choosePrices, IN_DOUBT, NO_BROKER, PriceFeed, researchRetry, simulatorAllowed, TAKEN_OVER, type BotMarket } from './feed';
 import { chooseLabData, fileDatasets } from './labData';
 import { stateProblem, stateSummary, type Saved } from './savedState';
 import { soon, StateFile } from './stateFile';
@@ -574,10 +574,19 @@ async function main(): Promise<void> {
    * something: when something else has changed the state file, such as its owner with a backup
    * or a second bot, it is no longer clear which state is the right one.
    */
+  let doubted = '';
   function blocked(): boolean {
     if (!feed.hold && stateFile.changed()) persist();
-    return feed.hold;
+    if (feed.hold) return true;
+    // Not knowing whether this bot still owns its data folder is no yes: nothing is done until it is known again.
+    if (stateFile.doubt !== doubted) {
+      doubted = stateFile.doubt;
+      log(doubted ? `${IN_DOUBT} (${doubted})` : 'This bot can check again that it owns its data folder: trading goes on', doubted ? 'warn' : 'ok');
+    }
+    return doubted !== '';
   }
+  /** Why a request is not done now. */
+  const notNow = () => (feed.hold ? feed.holdReason : IN_DOUBT);
 
   /** The simulated market goes on with the account, so on hold it is not saved either. */
   const saveMarket = () => {
@@ -829,7 +838,7 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
   };
   const access = loadOrCreateToken(DATA, env.NEONFX_TOKEN);
   const control = (c: BotControl) => {
-    if (blocked()) return log(`Request from the terminal ignored. ${feed.holdReason}`, 'warn');
+    if (blocked()) return log(`Request from the terminal ignored. ${notNow()}`, 'warn');
     if (c.auto === false && AUTO_LOCK) {
       log('Request to switch the autopilot OFF ignored: auto-trading is locked on (NEONFX_AUTO_LOCK)', 'warn');
     } else if (c.auto !== undefined && c.auto !== apState.config.enabled) {
@@ -907,7 +916,7 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
   };
   const res = (r: { ok: boolean; error?: string }): EngineOpResult => (r.ok ? { ok: true } : { ok: false, error: r.error ?? 'Rejected' });
   const engineOp = (op: EngineOp): EngineOpResult => {
-    if (blocked()) return { ok: false, error: feed.holdReason };
+    if (blocked()) return { ok: false, error: notNow() };
     let out: EngineOpResult;
     switch (op.op) {
       case 'submit':
