@@ -29,6 +29,8 @@ const disk = vi.hoisted(() => ({
   read: null as ((file: string) => void) | null,
   /** Called right before a folder is listed; it can throw, as a disk that does not answer. */
   list: null as ((folder: string) => void) | null,
+  /** Called right before a file is looked at (stat); it can throw, as a disk that does not answer. */
+  stat: null as ((file: string) => void) | null,
 }));
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof Fs>();
@@ -49,7 +51,11 @@ vi.mock('node:fs', async (original) => {
     disk.list?.(String(f));
     return (fs.readdirSync as (...a: unknown[]) => unknown)(f, ...rest);
   }) as typeof fs.readdirSync;
-  return { ...fs, readFileSync, readdirSync, writeFileSync, renameSync, fsyncSync: () => disk.before?.('sync', '') };
+  const statSync = ((f: Fs.PathLike, ...rest: unknown[]) => {
+    disk.stat?.(String(f));
+    return (fs.statSync as (...a: unknown[]) => unknown)(f, ...rest);
+  }) as typeof fs.statSync;
+  return { ...fs, readFileSync, readdirSync, writeFileSync, renameSync, statSync, fsyncSync: () => disk.before?.('sync', '') };
 });
 
 type State = Saved & Stored & Record<string, unknown>;
@@ -65,7 +71,7 @@ beforeEach(() => {
   clock = Date.UTC(2026, 11, 1);
 });
 afterEach(() => {
-  Object.assign(disk, { full: false, before: null, read: null, list: null });
+  Object.assign(disk, { full: false, before: null, read: null, list: null, stat: null });
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -1001,6 +1007,58 @@ describe('a folder that does not answer when the bot checks that it still owns i
     expect([s.error, account(parse(MAIN)).balance, s.savedAt]).toEqual(['', account(next).balance, clock]);
   });
 
+  describe('the locks of other runs', () => {
+    const fails = (code: string) => (f: string) => {
+      if (f.endsWith('neonfx-state.lock-1')) throw Object.assign(new Error(`${code}: i/o error, stat '${f}'`), { code });
+    };
+
+    it('a lock that can not be looked at when a bot starts is not taken for gone: the new bot does nothing, and the bot that has the folder goes on', () => {
+      const { s, next } = running();
+      for (const code of ['EIO', 'EACCES']) {
+        disk.stat = fails(code);
+        const other = claim();
+        const got = other.load();
+        expect([got.from, other.held, other.refused, locks()]).toEqual(['unclear', true, true, ['neonfx-state.lock-1']]);
+        expect(other.error).toMatch(new RegExp(`^This bot can't check whether another bot uses this data folder \\(neonfx-state\\.lock-1: ${code}`));
+        expect([other.save(next), other.mayWrite()]).toEqual([false, 'no']);
+        disk.stat = null;
+        // The bot that has the folder goes on as before.
+        clock += 1_000;
+        expect([s.changed(), s.held, s.save(next), s.error]).toEqual([false, false, true, '']);
+      }
+    });
+
+    it('a lock that is gone by the time it is looked at (ENOENT) is gone: the next bot takes the next number', () => {
+      running();
+      disk.stat = fails('ENOENT');
+      const next = claim();
+      expect([next.load().from, next.held, next.refused, locks()]).toEqual(['file', false, false, ['neonfx-state.lock-2']]);
+    });
+
+    it('a lock that was removed by hand and made again by another run with the same number: the first bot sees it is not its own, stops, and writes over nothing', () => {
+      const { s, next } = running();
+      rmSync(path('neonfx-state.lock-1')); // by hand, while the first one runs
+      const other = claim();
+      expect([other.load().from, other.held, locks()]).toEqual(['file', false, ['neonfx-state.lock-1']]);
+      clock += 1_000;
+      const theirs = whole((x) => void (x.account = traded(traded(x.account), 40)));
+      expect(other.save(theirs)).toBe(true);
+      const main = text(MAIN);
+      // The first one: the lock has its name, but it is not its own.
+      expect([s.changed(), s.save(next), s.held, s.displaced, s.mayWrite()]).toEqual([true, false, true, true, 'no']);
+      expect(s.error).toMatch(/^The lock of this bot \(neonfx-state\.lock-1\) was made again by another run: another bot uses this data folder/);
+      expect(text(MAIN)).toBe(main);
+      // When it stops, it gives back nothing that is not its own.
+      s.release();
+      expect(locks()).toEqual(['neonfx-state.lock-1']);
+      // What it had not saved yet is kept under a name of its own, so the other one stops as well
+      // (as for any takeover): the owner decides, and nothing of either is lost.
+      expect(names().filter((n) => /^neonfx-state\.unsaved-[0-9a-f]{12}\.json$/.test(n))).toHaveLength(1);
+      clock += 1_000;
+      expect([other.changed(), other.save(theirs), other.held, text(MAIN)]).toEqual([true, false, true, main]);
+    });
+  });
+
   it('only the look for the lock gets no answer: that look counts as one without an answer, also when the files can be listed', () => {
     const { s, next, main } = running();
     disk.list = (folder) => {
@@ -1827,6 +1885,8 @@ it('saves, restarts, forks, backups, damage and deletions in any order: no file 
         const theirs = rng.next() < 0.2 ? from.slice(0, Math.floor(from.length * rng.next())) : from;
         let step = event < 0.12 ? 0 : event < 0.18 ? 1 + Math.floor(rng.next() * 6) : -1;
         let put = '';
+        // Written before the save, with exactly the bytes that were there: nothing changed on disk.
+        const unchanged = step === 0 && existsSync(path(name)) && text(name) === theirs;
         const write = () => {
           writeFileSync(path(name), theirs);
           put = theirs;
@@ -1847,7 +1907,7 @@ it('saves, restarts, forks, backups, damage and deletions in any order: no file 
         // It is still there exactly, also when the bot goes on. Only of a save of this bot itself something newer may be there instead.
         if (put) {
           const facts = factsOf(put);
-          const later = facts !== null && (JSON.parse(put) as State).line !== undefined && contents().some((c) => facts.every((f) => factsOf(c)?.includes(f)));
+          const later = facts !== null && ((JSON.parse(put) as State).line !== undefined || unchanged) && contents().some((c) => facts.every((f) => factsOf(c)?.includes(f)));
           expect([round, turn, name, contents().includes(put) || later]).toEqual([round, turn, name, true]);
           puts++;
         }

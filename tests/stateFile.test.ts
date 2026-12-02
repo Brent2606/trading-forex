@@ -103,14 +103,14 @@ describe('the state file', () => {
     expect(got.problem).toContain(aside);
   });
 
-  it('starts anew only when there is no good copy either, says so, and keeps both', () => {
+  it('does not start anew when the state file and the copy are both damaged: it waits for its owner, says so, and keeps both', () => {
     writeFileSync(file, 'broken');
     writeFileSync(file.replace('.json', '.good.json'), 'also broken');
     const s = open();
     const got = s.load();
-    expect(got).toMatchObject({ data: {}, from: 'new' });
-    expect(got.problem).toContain('There is no good copy');
-    s.save({ account: account() });
+    expect(got).toMatchObject({ data: {}, from: 'unclear' });
+    expect(got.problem).toMatch(/^The account can't be known/);
+    expect([s.save({ account: account() }), readFileSync(file, 'utf8')]).toEqual([false, 'broken']);
     expect(kept('unreadable').map((n) => readFileSync(join(dir, n), 'utf8')).sort()).toEqual(['also broken', 'broken']);
     for (const n of kept('unreadable')) expect(got.problem).toContain(n);
   });
@@ -241,22 +241,37 @@ describe('when the state file is gone', () => {
     ['without an account', '{"autopilot":{}}'],
     ['with a balance that went wrong', JSON.stringify({ account: { ...freshState(), balance: NaN } })],
   ];
-  it.each(broken)('a copy that is %s: a new start, which is said, and the copy is kept as it is', (_name, content) => {
+  it.each(broken)('a copy that is %s, and no state file: the account can not be known, so the bot waits for its owner and keeps the copy as it is', (_name, content) => {
     writeFileSync(copyFile(), content);
     for (let k = 0; k < 2; k++) {
       const s = open();
       const got = s.load();
-      expect([got.data, got.from]).toEqual([{}, 'new']);
-      expect(got.problem).toMatch(/^The saved state is missing\. neonfx-state\.good\.json can't be used \(.+\); it is kept as .+\. There is no good copy, so this is a new start\. Kept here: neonfx-state\.good\.unreadable-[0-9a-f]{12}\.json$/);
+      expect([got.data, got.from, s.held]).toEqual([{}, 'unclear', true]);
+      expect(got.problem).toMatch(/^The account can't be known: no saved state can be used, and a file that may hold one is damaged, so nothing is traded or saved\. neonfx-state\.good\.json can't be used \(.+\)\. Kept as neonfx-state\.good\.unreadable-[0-9a-f]{12}\.json\. Stop the bot/);
       const [aside, ...more] = kept('unreadable');
-      expect([more, text(join(dir, aside)), got.problem.split(aside).length]).toEqual([[], content, 3]);
-      if (!k) continue;
-      for (const b of [8, 9]) {
-        expect(s.save({ account: account(b) })).toBe(true);
-        clock += 3_600_000;
-      }
-      expect([text(join(dir, aside)), balance(JSON.parse(text(copyFile())) as State)]).toEqual([content, 9]);
+      expect([more, text(join(dir, aside))]).toEqual([[], content]);
+      // Nothing is written: not a new account, and nothing over the copy.
+      expect([s.save({ account: account(8) }), text(copyFile()), existsSync(file)]).toEqual([false, content, false]);
     }
+    // Once the owner has moved it away, it is a new start.
+    for (const n of [copyFile(), ...kept('unreadable').map((n) => join(dir, n))]) rmSync(n);
+    expect(open().load()).toEqual({ data: {}, from: 'new', problem: '' });
+  });
+
+  it.each(broken)('a state file that is %s, and no copy: the same', (_name, content) => {
+    writeFileSync(file, content);
+    const s = open();
+    expect([s.load().from, s.held, s.save({ account: account(8) }), text(file)]).toEqual(['unclear', true, false, content]);
+    expect(s.error).toMatch(/^The account can't be known: no saved state can be used, and a file that may hold one is damaged, so nothing is traded or saved\. neonfx-state\.json can't be used/);
+  });
+
+  it('a write that was cut off before it ever had the name of a state says nothing about an account: alone, it is a new start, and it is kept', () => {
+    const cut = JSON.stringify({ account: traded(account(1234)) }).slice(0, -1);
+    writeFileSync(`${file}.tmp`, cut);
+    const s = open();
+    const got = s.load();
+    expect([got.from, s.held, got.problem]).toEqual(['new', false, expect.stringContaining("neonfx-state.json.tmp can't be used")]);
+    expect(kept('unreadable').map((n) => text(join(dir, n)))).toEqual([cut]);
   });
 
   it('is never a silent new start when something was kept here before', () => {

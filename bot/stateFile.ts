@@ -198,6 +198,10 @@ export class StateFile<T extends Stored> {
   get refused(): boolean {
     return this.refusedBy;
   }
+  /** This run gave the files back (see release): after that it writes nothing into the folder. */
+  get released(): boolean {
+    return this.given;
+  }
   /** Another run has taken the files over from this one (see owner): it never uses them again. */
   get displaced(): boolean {
     return this.ousted !== '';
@@ -286,6 +290,12 @@ export class StateFile<T extends Stored> {
     const best = states.find((a) => found.every((b) => covers(a, b)));
     // What can't be read may be fine, and newer. What is damaged may be all that is left of an account.
     if (!best && found.some((f) => f.kind === 'unreadable' || f.kind === 'state' || (f.kind === 'damaged' && f.account))) return this.hold(found);
+    // Without anything usable, a damaged state file, copy or kept state may still have held an
+    // account: it is not known which, so there is no new start. Only a write that was cut off
+    // before it ever had the name of a state says nothing about one.
+    if (!best && found.some((f) => f.kind === 'damaged' && !UNFINISHED.test(basename(f.source)))) {
+      return this.hold(found, "The account can't be known: no saved state can be used, and a file that may hold one is damaged");
+    }
 
     const damaged = (list: readonly Content<T>[]) => list.flatMap((f) => (f.kind === 'damaged' ? [`${basename(f.source)} can't be used (${f.why}); it is kept as ${this.setAside(f)}`] : []));
     // What it goes on with, and before that what only has the same content: that is in it as well.
@@ -413,12 +423,17 @@ export class StateFile<T extends Stored> {
       this.tookOver = '';
       const newest = this.locks().at(-1);
       if (newest && !newest.given) {
-        const was = this.markOf(newest.name);
-        if (was && this.alive(newest.name, was, wait)) {
-          return `Another NEONFX bot uses this data folder (${this.lockInfo(newest.name)}), so this one does nothing: it does not trade, it does not save and it writes over nothing. Stop one of them. Start this one again only after the other one has stopped`;
+        // Only a lock that is not there is gone: one that can't be looked at may be of a bot that runs.
+        try {
+          const was = this.markOf(newest.name);
+          if (was && this.alive(newest.name, was, wait)) {
+            return `Another NEONFX bot uses this data folder (${this.lockInfo(newest.name)}), so this one does nothing: it does not trade, it does not save and it writes over nothing. Stop one of them. Start this one again only after the other one has stopped`;
+          }
+          // Only when it stood still all that time: one that was given back meanwhile is no takeover.
+          if (was && this.markOf(newest.name) === was) this.tookOver = `A bot that used this data folder stopped without giving it back (${this.lockInfo(newest.name)}). This bot uses it now, and compares the files as after a power cut`;
+        } catch (e) {
+          return `This bot can't check whether another bot uses this data folder (${newest.name}: ${reason(e)}), so it does nothing: it does not trade, it does not save and it writes over nothing. Start it again once the folder can be read`;
         }
-        // Only when it stood still all that time: one that was given back meanwhile is no takeover.
-        if (was && this.markOf(newest.name) === was) this.tookOver = `A bot that used this data folder stopped without giving it back (${this.lockInfo(newest.name)}). This bot uses it now, and compares the files as after a power cut`;
       }
       const number = (newest?.number ?? 0) + 1;
       if (number > MAX_LOCK) return `The bot can't claim this data folder, so it does nothing (${newest?.name} is the last lock there can be: remove the locks of runs that have stopped)`;
@@ -467,7 +482,8 @@ export class StateFile<T extends Stored> {
    * whatever the clock says, so a clock that is set back or stands still can't hide it.
    */
   beat(): void {
-    if (!this.lock || this.given) return;
+    // A lock that is not its own any more is never touched.
+    if (!this.lock || this.given || this.ousted) return;
     try {
       this.beatAt++;
       utimesSync(this.lock, this.beatAt, this.beatAt);
@@ -497,8 +513,13 @@ export class StateFile<T extends Stored> {
     if (this.ousted) return false;
     const all = this.locks();
     const newest = all.at(-1);
-    if (newest && newest.path === this.lock) return true;
     const mine = basename(this.lock);
+    if (newest && newest.path === this.lock) {
+      // Its name says nothing by itself: a lock that was removed by hand can be made again with the same number.
+      if (this.runOf(this.lock) === this.run) return true;
+      this.ousted = `The lock of this bot (${mine}) was made again by another run: another bot uses this data folder`;
+      return false;
+    }
     const number = Number(mine.slice(mine.lastIndexOf('-') + 1));
     this.ousted = newest && newest.number > number
       ? `Another bot has taken over this data folder (${newest.name} is newer than ${mine} of this bot)`
@@ -539,13 +560,17 @@ export class StateFile<T extends Stored> {
     return join(dirname(this.file), `${basename(this.file, '.json')}.lock-${n}`);
   }
 
-  /** What changes when a lock is touched, made again or given back. Null when it is not there. */
+  /**
+   * What changes when a lock is touched, made again or given back. Null when it is not there; any
+   * other error is thrown, as it says nothing about the run of that lock.
+   */
   private markOf(name: string): string | null {
     try {
       const s = statSync(join(dirname(this.file), name));
       return `${s.ino} ${s.size} ${s.mtimeMs}`;
-    } catch {
-      return null;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw e;
     }
   }
 
@@ -561,6 +586,17 @@ export class StateFile<T extends Stored> {
       if (now !== was) return now !== null;
     }
     return false;
+  }
+
+  /** The run that made a lock ('' when it does not say). Throws when it can't be read. */
+  private runOf(lock: string): string {
+    try {
+      const { run } = JSON.parse(readFileSync(lock, 'utf8')) as { run?: unknown };
+      return typeof run === 'string' ? run : '';
+    } catch (e) {
+      if (e instanceof SyntaxError) return '';
+      throw e;
+    }
   }
 
   /** What a lock says about the run that made it, for its owner. */
