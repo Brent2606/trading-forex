@@ -139,6 +139,10 @@ npm run bot:docker          # = npm run bot:build && docker compose up -d --buil
 NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
 ```
 
+* **Na een crash of harde stop** wacht de nieuwe start 20 seconden voordat hij de datamap
+  overneemt (zie *Eén bot per datamap* hieronder). Na een gewone stop begint hij meteen. Start
+  nooit twee bots op dezelfde datamap: de tweede doet dan niets.
+
 * **De simulator is alleen om dingen uit te proberen** en werkt pas met `NEONFX_SIMULATOR=on`
   (of `1`, `true`, `yes`; al het andere telt als nee). Hij wordt nooit gebruikt als er een broker
   hoort te zijn. Daarvoor is één ingevuld gegeven van OANDA of cTrader al genoeg, of een
@@ -209,8 +213,26 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   bestanden `neonfx-state*` naar een andere map. Zet daarna, als je een back-up wilt gebruiken,
   alleen die terug als `neonfx-state.json`. Vervang je alleen het hoofdbestand, dan kan de bot de
   nieuwere kopie gebruiken of op jou wachten.
-* **Vervang deze bestanden alleen als de bot gestopt is,** en start nooit twee bots met dezelfde
-  datamap. Gebeurt het toch, dan beschermt de bot **alle** bestanden waar een toestand in kan staan:
+* **Eén bot per datamap.** Nog voordat de bot iets leest of schrijft, neemt hij de datamap in
+  gebruik met een slotbestand (`neonfx-state.lock-1`, `-2`, enzovoort). Zo'n bestand wordt alleen
+  gemaakt als dat nummer nog niet bestaat, dus van twee bots die tegelijk starten krijgt er één de
+  map. Een draaiende bot raakt zijn slot elke seconde aan, ook in HOLD.
+  * **Een tweede bot** die ziet dat het nieuwste slot verandert, doet niets: geen koersen, geen
+    broker, geen trades, geen opslag en geen bestanden. Hij staat op pauze met de melding dat een
+    andere NEONFX-bot de map gebruikt. Stop een van beide en start deze pas opnieuw als de andere
+    gestopt is.
+  * **Stopt een bot netjes**, dan geeft hij de map vrij (`….lock-N.given`) en start de volgende
+    meteen.
+  * **Na een crash, harde stop of stroomstoring** staat het slot stil. De volgende bot wacht dan
+    20 seconden, neemt het volgende nummer, meldt dat en vergelijkt de bestanden zoals na een
+    stroomstoring.
+  * **Vóór elke opslag kijkt een bot of zijn slot nog het nieuwste is.** Was hij bevroren (een
+    gepauzeerde container, een computer in slaap) en heeft een andere bot het intussen overgenomen,
+    dan schrijft hij nergens overheen. Hij gaat in HOLD en bewaart wat hij nog niet had opgeslagen.
+  * Procesnummers en klokken spelen hierbij geen rol. Verwijder geen slotbestand terwijl een bot
+    draait: die gaat dan in HOLD.
+* **Vervang deze bestanden alleen als de bot gestopt is.** Schrijft er toch iets anders in, dan
+  beschermt de bot **alle** bestanden waar een toestand in kan staan:
   het hoofdbestand, de kopie, de `.tmp`-bestanden van beide (ook van een andere bot of oudere
   versie) en `unsaved`-bestanden. Elke seconde, vóór elke opslag en vlak voordat hij een bestand
   vervangt, vergelijkt hij ze byte voor byte met wat hij zelf heeft gelezen of geschreven.
@@ -218,8 +240,8 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
     overheen en bewaart het eerst precies zoals het is. Dat geldt ook voor een bestand dat nog
     onbruikbaar is, want misschien wordt het nog geschreven. Staat zijn eigen laatste toestand nog
     niet in het hoofdbestand of de kopie, dan bewaart hij die als `neonfx-state.unsaved-….json`.
-    Bij de volgende start telt dat bestand mee, dus een herstart kiest niet stilletjes. Bij twee
-    bots stoppen ze allebei.
+    Bij de volgende start telt dat bestand mee, dus een herstart kiest niet stilletjes. Dit is ook
+    de tweede verdediging als het slot ooit niet werkt: twee bots stoppen dan allebei.
   * **Alleen een eerdere toestand van deze bot zelf is geen probleem**, behalve in het
     hoofdbestand. Als aantoonbaar alles daaruit in zijn eigen toestand zit, bewaart hij het bestand
     en gaat hij verder.
@@ -466,7 +488,10 @@ goes on from the saved state and does not open the same signal again.
 ### Paper and demo only
 
 * All trading happens in the paper account. The cTrader connection has no message for an order
-  and only signs in to demo accounts on an endpoint that is not for live accounts.
+  and only signs in to demo accounts on an endpoint that is not for live accounts. Its client
+  also refuses, before anything is sent, every message that is not for signing in, the accounts,
+  the symbols, prices or bars (`MAY_SEND` in `bot/ctrader.ts`), so later code can't send an order,
+  a close, a cancel or a stop change by mistake either.
 * **Nothing is ever sent to OANDA but a question for data** (GET, without a body): no order, no
   close and no other stop, not even on a practice account. There is no code that could do it, so
   no setting can turn it on. `NEONFX_OANDA_TRADE` is ignored, and the bot says so. Tests run the
@@ -528,13 +553,27 @@ copy of its data, see the comment in `scripts/trial-broker.mjs`.
   what the bot itself saved, and what was damaged or changed afterwards. A snapshot of the whole
   running computer, with its memory, that goes on next to the original uses the same numbers.
   Then only the accounts can tell the two apart.
-* **Two bots on one data folder** are noticed at the next look after one of them has saved,
-  normally within a second. Up to then both trade, each in its own paper account. Then one of
-  them stops, and the other one at its next look after that. After a restart the owner has to
-  choose. Only one moment can't be guarded: the last look at a file and the rename that
-  replaces it are two steps of the system. Something else that writes exactly there, in much less
-  than a thousandth of a second, can be written over. Another NEONFX bot then notices that and
-  keeps its own state, unless it stops within that second. What anything else wrote there is gone.
+* **One bot per data folder.** A bot claims the folder with a numbered lock (made only when that
+  number does not exist yet) before it reads or writes a state, and touches it every second. A
+  second bot that sees the newest lock change does nothing at all. A lock that stands still for
+  20 seconds is taken for one of a bot that stopped without giving it back: the next bot takes the
+  next number. Before every write a bot checks that its lock is still the newest. What this does
+  not cover:
+  * **One computer, one local disk.** On a network folder (such as NFS) or with two computers on
+    one folder, a change of a lock can be seen late. Then the comparison of the files below is
+    the only protection.
+  * **A bot that is frozen for more than 20 seconds** (a paused container, a computer that
+    sleeps, a blocked process) is taken for stopped when another bot starts. That one takes over;
+    the frozen one stops at its first look after it wakes up, and keeps what it had not saved.
+    When that is more than the other one has, both wait for the owner.
+  * **Only one moment can't be guarded:** the last look and the rename that replaces a file are
+    two steps of the system. A frozen bot that wakes up exactly between them can write over the
+    new file once. The other one notices that at its next look and keeps its own state. Something
+    that is not a NEONFX bot and writes exactly there, in much less than a thousandth of a second,
+    can be written over without a trace.
+  * Without the lock (when it fails), two bots are noticed at the next look after one of them has
+    saved, normally within a second. Up to then both trade, each in its own paper account. Then
+    both stop, and after a restart the owner has to choose.
 * **Only known names are guarded:** `neonfx-state.json`, its copy, the unfinished writes of both
   and `unsaved` files. Other files, such as a backup with a name of its own, are never written
   over, but don't count either. A program that writes straight into a file can still be busy
