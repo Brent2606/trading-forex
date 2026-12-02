@@ -397,10 +397,21 @@ export class CTraderMarket implements BotMarket {
         list = await client.request(PT.ACCOUNT_LIST_REQ, { accessToken: this.cfg.tokens.accessToken });
       }
       const accounts = (list.ctidTraderAccount as Record<string, unknown>[] | undefined) ?? [];
-      const demo = accounts.filter((a) => a.isLive !== true);
+      // Only an account that cTrader itself says is demo. One whose kind it does not say counts as
+      // unknown, and unknown is never taken for demo.
+      const demo = accounts.filter((a) => a.isLive === false);
+      const unsaid = accounts.filter((a) => typeof a.isLive !== 'boolean');
       const wanted = this.cfg.account?.trim();
-      const acc = wanted ? demo.find((a) => String(a.traderLogin) === wanted || String(a.ctidTraderAccountId) === wanted) : demo[0];
+      const named = (a: Record<string, unknown>) => String(a.traderLogin) === wanted || String(a.ctidTraderAccountId) === wanted;
+      const acc = wanted ? demo.find(named) : demo[0];
       if (!acc) {
+        const unknown = wanted ? unsaid.find(named) : unsaid[0];
+        if (unknown) {
+          throw new CTraderError(
+            `cTrader does not say whether account ${String(unknown.traderLogin ?? unknown.ctidTraderAccountId)} is demo or live. NEONFX only uses accounts that cTrader reports as demo.`,
+            'UNKNOWN_ACCOUNT_KIND',
+          );
+        }
         const liveOnly = accounts.length > 0 && demo.length === 0;
         throw new CTraderError(
           liveOnly
@@ -412,8 +423,12 @@ export class CTraderMarket implements BotMarket {
         );
       }
       this.accountId = num(acc.ctidTraderAccountId);
-      this.demo = acc.isLive !== true;
-      await client.request(PT.ACCOUNT_AUTH_REQ, { ctidTraderAccountId: this.accountId, accessToken: this.cfg.tokens.accessToken });
+      this.demo = acc.isLive === false;
+      const auth = await client.request(PT.ACCOUNT_AUTH_REQ, { ctidTraderAccountId: this.accountId, accessToken: this.cfg.tokens.accessToken });
+      // The answer has to be for the account that was asked for, and for no other.
+      if (num(auth.ctidTraderAccountId) !== this.accountId) {
+        throw new CTraderError(`cTrader authorised account ${String(auth.ctidTraderAccountId)} instead of ${this.accountId}. NEONFX uses no account it did not choose.`, 'ACCOUNT_MISMATCH');
+      }
       this.accountLabel = `${String(acc.brokerTitleShort ?? 'demo')} ${String(acc.traderLogin ?? this.accountId)}`;
       this.label = `cTrader demo · ${this.accountLabel}`;
       if (first) await this.loadSymbols();

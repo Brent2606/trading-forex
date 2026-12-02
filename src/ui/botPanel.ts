@@ -95,6 +95,11 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
         headers: { 'x-neonfx-token': tokenIn.value.trim(), ...(init.body ? { 'content-type': 'application/json' } : {}) },
       });
       if (res.status === 401) throw new Error('Token rejected. Copy it from data/neonfx-token.txt on the bot machine');
+      if (res.status === 409) {
+        // It did not do what was asked, and says why.
+        const why = ((await res.json().catch(() => null)) as { error?: string } | null)?.error;
+        throw new Error(`The bot refused (HTTP 409)${why ? `: ${why}` : ''}`);
+      }
       if (!res.ok) throw new Error(`The bot answered HTTP ${res.status}`);
       return (await res.json()) as BotStatus;
     } catch (e) {

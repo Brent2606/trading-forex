@@ -194,6 +194,28 @@ describe('CTraderMarket', () => {
     await expect(connect(new FakeCtrader(), { account: '999' })).rejects.toMatchObject({ code: 'NO_DEMO_ACCOUNT' });
   });
 
+  it('only uses an account that cTrader says is demo: one whose kind it does not say is refused, also by name, and so is an answer for another account', async () => {
+    const unsaid: Record<string, unknown>[] = [{}, { isLive: null }, { isLive: 'false' }, { isLive: 0 }];
+    for (const kind of unsaid) {
+      const fake = new FakeCtrader();
+      fake.accounts = [{ ctidTraderAccountId: 1, traderLogin: 111, ...kind }];
+      await expect(connect(fake)).rejects.toMatchObject({ code: 'UNKNOWN_ACCOUNT_KIND' });
+      const named = new FakeCtrader();
+      named.accounts = fake.accounts;
+      await expect(connect(named, { account: '111' })).rejects.toMatchObject({ code: 'UNKNOWN_ACCOUNT_KIND' });
+    }
+    // Next to one that cTrader says is demo, that one is used.
+    const mixed = new FakeCtrader();
+    mixed.accounts = [{ ctidTraderAccountId: 1, traderLogin: 111 }, { ctidTraderAccountId: 2, isLive: false, traderLogin: 222, brokerTitleShort: 'B' }];
+    const m = await connect(mixed);
+    expect([m.accountLabel, m.demo]).toEqual(['B 222', true]);
+    m.stop();
+    // The authorisation is answered for another account than the one that was asked for.
+    const other = new FakeCtrader();
+    other.authAs = 778;
+    await expect(connect(other)).rejects.toMatchObject({ code: 'ACCOUNT_MISMATCH' });
+  });
+
   it('refreshes an expired access token and stores the new pair', async () => {
     const fake = new FakeCtrader();
     fake.validAccess = 'access-2'; // access-1 has expired on the server

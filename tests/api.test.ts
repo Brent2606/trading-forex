@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -9,13 +9,20 @@ import type { BotControl, BotStatus } from '../src/core/botTypes';
 
 const TOKEN = 'secret-token-123456';
 const controls: BotControl[] = [];
+/** Why the bot does not do what it is asked now ('' = it does). */
+let refusing = '';
 const status = { time: 'now', autopilot: { enabled: false } } as unknown as BotStatus;
 let server: Server;
 let base = '';
 
 beforeAll(async () => {
   server = createServer((rq, rs) =>
-    handleRequest(rq, rs, { token: TOKEN, status: () => status, page: () => '<html>ok</html>', control: (c) => controls.push(c) }),
+    handleRequest(rq, rs, {
+      token: TOKEN,
+      status: () => status,
+      page: () => '<html>ok</html>',
+      control: (c) => (refusing ? { ok: false, error: refusing } : (controls.push(c), { ok: true })),
+    }),
   );
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -64,6 +71,19 @@ describe('bot API', () => {
     expect(controls).toHaveLength(1);
   });
 
+  it('a request that the bot does not carry out is answered as refused, with the reason, and never as done', async () => {
+    controls.length = 0;
+    refusing = "Trading waits: this bot can't check now that it still owns its data folder";
+    try {
+      const r = await fetch(`${base}/api/control`, { method: 'POST', headers: { 'x-neonfx-token': TOKEN }, body: '{"lab":true}' });
+      expect([r.status, await r.json(), controls]).toEqual([409, { ok: false, error: refusing }, []]);
+    } finally {
+      refusing = '';
+    }
+    const r = await fetch(`${base}/api/control`, { method: 'POST', headers: { 'x-neonfx-token': TOKEN }, body: '{"lab":true}' });
+    expect([r.status, controls]).toEqual([200, [{ lab: true }]]);
+  });
+
   it('keeps the local status page and JSON without CORS', async () => {
     const page = await fetch(`${base}/`);
     expect(await page.text()).toContain('ok');
@@ -72,6 +92,43 @@ describe('bot API', () => {
     expect(s.headers.get('access-control-allow-origin')).toBeNull();
     expect((await fetch(`${base}/status`, { method: 'POST' })).status).toBe(405);
     expect((await fetch(`${base}/nope`)).status).toBe(404);
+  });
+
+  describe('the token file belongs to the bot that owns the data folder', () => {
+    const files = (dir: string) => readdirSync(dir).sort();
+
+    it('a bot that may not write its folder, or does not know whether it may, writes no token file, and says why', () => {
+      for (const may of ['no', 'unknown'] as const) {
+        const dir = mkdtempSync(join(tmpdir(), 'nfx-'));
+        const a = loadOrCreateToken(dir, undefined, () => may);
+        expect([files(dir), a.created, a.token.length >= 20]).toEqual([[], false, true]);
+        expect(a.problem).toMatch(/^No terminal token is saved: this bot may not write its data folder now/);
+        // One that is there, but can not be used, is not written over either.
+        writeFileSync(join(dir, 'neonfx-token.txt'), 'short\n');
+        expect([loadOrCreateToken(dir, undefined, () => may).created, readFileSync(join(dir, 'neonfx-token.txt'), 'utf8')]).toEqual([false, 'short\n']);
+      }
+    });
+
+    it('a token file that can not be read is never written over, and the bot goes on without a terminal token', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'nfx-'));
+      const file = join(dir, 'neonfx-token.txt');
+      writeFileSync(file, 'the-token-of-the-owner-123456\n');
+      chmodSync(file, 0o000);
+      try {
+        const a = loadOrCreateToken(dir, undefined, () => 'yes');
+        expect([a.created, a.token === 'the-token-of-the-owner-123456']).toEqual([false, false]);
+        expect(a.problem).toMatch(/^neonfx-token\.txt can't be read \(EACCES/);
+      } finally {
+        chmodSync(file, 0o600);
+      }
+      expect(readFileSync(file, 'utf8')).toBe('the-token-of-the-owner-123456\n');
+    });
+
+    it('the owner makes it whole at once, and leaves nothing else behind', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'nfx-'));
+      const a = loadOrCreateToken(dir, undefined, () => 'yes');
+      expect([a.created, a.problem, files(dir), readFileSync(a.file, 'utf8')]).toEqual([true, '', ['neonfx-token.txt'], `${a.token}\n`]);
+    });
   });
 
   it('creates and reuses a token file', () => {
@@ -142,7 +199,7 @@ describe('bot API for the terminal', () => {
         token: TOKEN,
         status: () => status,
         page: () => 'page',
-        control: () => undefined,
+        control: () => ({ ok: true }),
         terminal: () => '<html><head></head><body>terminal</body></html>',
         market: () => ({ time: 1, label: 'SIM', real: false, open: true, quotes: [], candles: {} }),
         live: (h) => ({ time: 1, label: 'SIM', real: false, open: true, quotes: [], state: {} as never, historyFrom: h, owned: [], notesRev: 1 }),
