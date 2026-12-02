@@ -1,12 +1,12 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { build } from 'vite';
-import { ANOTHER_BOT, IN_DOUBT, TAKEN_OVER } from '../bot/feed';
+import { ANOTHER_BOT, CANT_CLAIM, IN_DOUBT, TAKEN_OVER } from '../bot/feed';
 import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, TradingEngine, type AccountState } from '../src/core/account';
 import { freshAutopilotState, type AutopilotState } from '../src/core/autopilot';
 import type { BotStatus, EngineOpResult, MarketDump } from '../src/core/botTypes';
@@ -144,6 +144,12 @@ const MADE_UP_CTRADER = `data:text/javascript,${encodeURIComponent(`${decodeURIC
       queueMicrotask(() => this.onclose?.());
     }
   };
+`)}`;
+/** As NO_NETWORK, and the round that sends the daily report comes every 300 ms, but only while a file report-now is next to the data folder. */
+const REPORT_ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
+  import { existsSync } from 'node:fs';
+  const every = globalThis.setInterval;
+  globalThis.setInterval = (f, ms, ...a) => (ms === 60000 && String(f).includes('sendDailyReport') ? every(() => existsSync('report-now') && f(), 300) : every(f, ms, ...a));
 `)}`;
 const CTRADER = {
   NEONFX_CTRADER_CLIENT_ID: 'made-up-id',
@@ -406,7 +412,7 @@ it('a bot with two accounts that contradict each other waits for its owner, and 
     ];
     for (const op of ops) expect([op.op, (await api<EngineOpResult>('/api/engine', op))[1]]).toEqual([op.op, { ok: false, error: s.closedReason }]);
     const was = (await status()).lab.running;
-    expect((await api('/api/control', { lab: !was }))[0]).toBe(200);
+    expect(await api('/api/control', { lab: !was })).toEqual([409, { ok: false, error: s.closedReason }]);
     s = await status();
     expect([s.lab.running, s.autopilot.deployments]).toEqual([was, []]);
     await stop('SIGTERM');
@@ -501,7 +507,8 @@ it('a running bot whose state file is replaced stops at once, keeps both, and st
   expect([s.feed, s.marketOpen, s.lastPrice, s.health!.state]).toEqual(['PAUSED · waiting for its owner', false, 0, 'fail']);
   expect(check(s, 'save').text).toMatch(/neonfx-state\.json was changed by something else while the bot was running.+neonfx-state\.unsaved-\w+\.json: saved .+Stop the bot, move each file/);
   expect((await api('/api/market'))[0]).toBe(503);
-  expect((await api('/api/control', { lab: true }))[0]).toBe(200);
+  // Asked for something, it says that it does not do it, and why.
+  expect(await api('/api/control', { lab: true })).toEqual([409, { ok: false, error: s.closedReason }]);
   await new Promise((r) => setTimeout(r, 2500));
   s = await status();
   expect([still(s), s.lab.running]).toEqual([held, false]);
@@ -592,6 +599,9 @@ it('a second bot on the folder of one that runs does nothing at all, and the fir
   } finally {
     await stop('SIGTERM'); // the second one: it gives back nothing that is not its own
   }
+  // Not a line in the log of the first one either: the second one only says it on its own output.
+  expect([read('neonfx.log').match(/NEONFX bot starting/g)?.length, /Another NEONFX bot uses this data folder/.test(read('neonfx.log'))]).toEqual([1, false]);
+  expect(output).toMatch(/\[ERR\] Another NEONFX bot uses this data folder/);
   expect([locks(), output]).toEqual([['neonfx-state.lock-1'], expect.stringMatching(/SENT NEONFX bot stopped \(SIGTERM\)\. Nothing was saved: the bot was waiting for its owner\./)]);
   port = firstPort;
   expect([(await status()).feed.startsWith('SIM · '), savedBy().size]).toEqual([true, 1]);
@@ -681,7 +691,7 @@ it('a running bot whose folder another bot takes over stops at once: it trades n
     expect(check(s, 'save').text).toMatch(/^The state is not saved: Another bot has taken over this data folder \(neonfx-state\.lock-2 is newer than neonfx-state\.lock-1 of this bot\), so nothing is traded or saved/);
     const still = (x: BotStatus) => [x.account.balance, x.account.trades, x.positions.map((p) => [p.id, p.sl, p.tp])];
     const held = still(s);
-    expect((await api('/api/control', { lab: true }))[0]).toBe(200);
+    expect(await api('/api/control', { lab: true })).toEqual([409, { ok: false, error: TAKEN_OVER }]);
     await new Promise((r) => setTimeout(r, 2500)); // rounds of prices, signals and the autopilot
     s = await status();
     expect([still(s), s.lab.running]).toEqual([held, false]);
@@ -819,6 +829,83 @@ it(`a save that came by while the data folder did not answer is made as soon as 
   expect([locks(), /Crash|Fatal/.test(output)]).toEqual([['neonfx-state.lock-1.given'], false]);
 });
 }
+
+it('a lock that can not be looked at is not taken for gone: the bot does nothing, says why, and takes no lock of its own', async () => {
+  account();
+  symlinkSync('neonfx-state.lock-1', path('neonfx-state.lock-1')); // a link to itself: looking at it fails (ELOOP)
+  const state = read('neonfx-state.json');
+  const s = await start({ ...SIM_ON, ...MESSAGES });
+  expect([s.feed, s.closedReason, check(s, 'save').state]).toEqual([PAUSED, CANT_CLAIM, 'fail']);
+  expect(check(s, 'save').text).toMatch(/^The state is not saved: This bot can't check whether another bot uses this data folder \(neonfx-state\.lock-1: ELOOP/);
+  // It writes no terminal token either, so nothing can be asked of it.
+  const asked = await fetch(`http://127.0.0.1:${port}/api/engine`, { method: 'POST', headers: { 'x-neonfx-token': 'a-made-up-token-123456' }, body: JSON.stringify({ op: 'cancelOrder', id: 1 }) });
+  expect([asked.status, existsSync(path('neonfx-token.txt'))]).toEqual([401, false]);
+  expect(output).toMatch(/No terminal token is saved: this bot may not write its data folder now/);
+  await stop('SIGTERM');
+  expect([locks(), read('neonfx-state.json'), existsSync(path('neonfx.log'))]).toEqual([['neonfx-state.lock-1'], state, false]);
+});
+
+it('while it can not check that it owns its folder, the status says so, and a request from the terminal is refused as such', async () => {
+  account();
+  await start({ ...SIM_ON, ...MESSAGES });
+  chmodSync(path(''), 0o300);
+  try {
+    expect(await api('/api/control', { lab: false })).toEqual([409, { ok: false, error: IN_DOUBT }]);
+    const s = await status();
+    expect([s.closedReason, s.marketOpen, check(s, 'prices').state, check(s, 'prices').text.startsWith(IN_DOUBT)]).toEqual([IN_DOUBT, false, 'fail', true]);
+  } finally {
+    chmodSync(path(''), 0o700);
+  }
+  // Once it can, it does what is asked again.
+  expect((await api('/api/control', { lab: false }))[0]).toBe(200);
+  expect((await status()).closedReason === IN_DOUBT).toBe(false);
+  await stop('SIGTERM');
+});
+
+it('the daily report is not sent while the bot can not check that it owns its folder, and is once it can', async () => {
+  account();
+  put('neonfx-state.json', { ...onDisk(), report: { day: 1, equity: 1, trades: 0 } } as never);
+  await start({ ...SIM_ON, ...MESSAGES }, REPORT_ON_ASK);
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  chmodSync(path(''), 0o300);
+  try {
+    expect((await api('/api/control', { lab: false }))[0]).toBe(409); // it knows now
+    writeFileSync(join(dir, 'report-now'), '');
+    await sleep(1500); // five rounds of the report
+    expect(output).not.toMatch(/^SENT NEONFX daily report/m);
+  } finally {
+    chmodSync(path(''), 0o700);
+  }
+  for (const end = Date.now() + 5000; !/^SENT NEONFX daily report \(paper trading\)/m.test(output) && Date.now() < end; ) await sleep(50);
+  expect(output).toMatch(/^SENT NEONFX daily report \(paper trading\)/m);
+  await stop('SIGTERM');
+});
+
+it('a crash does not put what is in memory in the place of the saved state: it is kept aside, and the next start goes on from the last save', async () => {
+  account();
+  await start({ ...SIM_ON, ...MESSAGES }, CRASH_ON_USR2);
+  expect((await api('/api/control', { lab: false }))[0]).toBe(200); // this saves
+  const file = () => {
+    const f = statSync(path('neonfx-state.json'));
+    return `${f.ino} ${f.mtimeMs} ${read('neonfx-state.json')}`;
+  };
+  const before = file();
+  const b = bot!;
+  const gone = new Promise((r) => b.once('exit', r));
+  b.kill('SIGUSR2');
+  await gone;
+  expect(output).toMatch(/\[ERR\] Crash: Error: a crash made by the test/);
+  expect(file()).toBe(before);
+  const aside = readdirSync(path('')).filter((n) => /^neonfx-state\.crash-[0-9a-f]{12}\.json$/.test(n));
+  expect([aside.length, typeof (JSON.parse(read(aside[0])) as OnDisk).account.balance]).toEqual([1, 'number']);
+  expect(output).toMatch(/What was in memory is kept as neonfx-state\.crash-[0-9a-f]{12}\.json and is not used: the next start goes on from the last save/);
+  // The next start: from the state file, and not held up by what was kept aside.
+  output = '';
+  const s = await start({ ...SIM_ON, ...MESSAGES });
+  expect([s.feed.startsWith('SIM · '), check(s, 'save').state === 'fail', output.includes('No saved state')]).toEqual([true, false, false]);
+  await stop('SIGTERM');
+  expect(readdirSync(path('')).filter((n) => n.startsWith('neonfx-state.crash-'))).toEqual(aside);
+});
 
 describe('the cTrader session of a bot that may not use its data folder', () => {
   const TOKENS = 'ctrader-tokens.json';

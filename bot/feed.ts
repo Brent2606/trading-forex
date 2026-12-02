@@ -59,6 +59,8 @@ export const ANOTHER_BOT = 'The bot is paused: another NEONFX bot uses this data
 export const TAKEN_OVER = 'The bot is paused: another NEONFX bot has taken over this data folder, so this one does nothing any more: stop it';
 /** Why nothing is done for a moment when the data folder does not answer (see StateFile.doubt). */
 export const IN_DOUBT = "Trading waits: this bot can't check now that it still owns its data folder";
+/** Why it is paused when it could not find out at the start whether it may use the data folder (see StateFile.own). */
+export const CANT_CLAIM = "The bot is paused: it can't check that it may use this data folder, so it does nothing until it is started again";
 
 /**
  * The bot's one price source. Everything asks this object, so what is behind it can come later.
@@ -77,6 +79,11 @@ export class PriceFeed implements BotMarket {
   hold = false;
   /** Why, for the owner. */
   holdReason = ON_HOLD;
+  /**
+   * Not '' while it is not known that this bot still owns its data folder (see StateFile.doubt):
+   * nothing is done then, so the market does not count as open, and that is the reason.
+   */
+  doubt = '';
 
   use(source: BotMarket): void {
     this.connected = source;
@@ -120,11 +127,12 @@ export class PriceFeed implements BotMarket {
   }
 
   isOpen(): boolean {
-    return this.source?.isOpen() ?? false;
+    return !this.doubt && (this.source?.isOpen() ?? false);
   }
 
   closedReason(): string | null {
     if (this.hold) return this.holdReason;
+    if (this.doubt) return IN_DOUBT;
     if (!this.source) return this.waitingFor ? `The bot is paused: it waits for ${this.waitingFor}` : NO_BROKER;
     return this.source.closedReason?.() ?? null;
   }

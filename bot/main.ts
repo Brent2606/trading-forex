@@ -23,6 +23,7 @@
  * Notifications (Telegram, Discord, Slack, ntfy, webhook): see bot/notify.ts and the README.
  */
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { dirname, join } from 'node:path';
@@ -48,7 +49,7 @@ import type { Candle, Timeframe } from '../src/core/candles';
 import type { Quote } from '../src/core/rates';
 import { handleRequest, loadOrCreateToken } from './api';
 import { CTraderMarket, type Tokens } from './ctrader';
-import { ANOTHER_BOT, BrokerLink, choosePrices, IN_DOUBT, NO_BROKER, PriceFeed, researchRetry, simulatorAllowed, TAKEN_OVER, type BotMarket } from './feed';
+import { ANOTHER_BOT, BrokerLink, CANT_CLAIM, choosePrices, IN_DOUBT, NO_BROKER, PriceFeed, researchRetry, simulatorAllowed, TAKEN_OVER, type BotMarket } from './feed';
 import { chooseLabData, fileDatasets } from './labData';
 import { stateProblem, stateSummary, type Saved } from './savedState';
 import { OwnedWrite } from './ownedWrite';
@@ -72,11 +73,18 @@ mkdirSync(HISTORY, { recursive: true });
 
 // ---------------------------------------------------------------- logging
 const recent: string[] = [];
+/**
+ * Whether this bot may write the log file in its data folder. Only the bot that owns the folder
+ * does: one that was refused, was taken over or has given the folder back writes to its own
+ * output only, so it never adds to or renames the log of the bot that uses the folder.
+ */
+let logToFile = (): boolean => true;
 function log(msg: string, kind: ApLogKind | 'ok' = 'info'): void {
   const line = `${new Date().toISOString()} [${kind.toUpperCase()}] ${msg}`;
   console.log(line);
   recent.push(line);
   if (recent.length > 200) recent.shift();
+  if (!logToFile()) return;
   try {
     if (existsSync(LOG_FILE) && statSync(LOG_FILE).size > 5 * 1024 * 1024) renameSync(LOG_FILE, LOG_FILE + '.1');
     appendFileSync(LOG_FILE, line + '\n');
@@ -185,6 +193,7 @@ async function main(): Promise<void> {
   // One bot per data folder. One that stops without giving it back is waited for this long (see StateFile.own).
   const stateFile = new StateFile<Saved>(STATE_FILE, stateProblem, undefined, undefined, stateSummary, { wait: 20_000, beat: 1000 });
   const loaded = stateFile.load();
+  logToFile = () => !stateFile.refused && !stateFile.displaced && !stateFile.released;
   const saved = loaded.data;
   log(`NEONFX bot starting · data ${DATA}`);
   if (env.NEONFX_LANG === 'nl') setLang('nl');
@@ -205,7 +214,7 @@ async function main(): Promise<void> {
    * the bot runs (see blocked).
    */
   feed.hold = stateFile.held;
-  if (stateFile.refused) feed.holdReason = ANOTHER_BOT;
+  if (stateFile.refused) feed.holdReason = /^Another NEONFX bot uses this data folder/.test(stateFile.error) ? ANOTHER_BOT : CANT_CLAIM;
   else if (stateFile.displaced) feed.holdReason = TAKEN_OVER;
   let sim = null as MarketSim | null;
   let oanda = null as Connection['oanda'];
@@ -544,6 +553,8 @@ async function main(): Promise<void> {
     report = { day: tradingDayKey(feed.time), equity: m.equity, trades: engine.state.history.length };
   };
   setInterval(() => {
+    // Like every round: nothing while it is not known that this bot owns its folder, or on hold.
+    if (blocked()) return;
     // Without prices there is no equity to note or report.
     if (!feed.ready || engine.unpriced().length) return;
     const now = feed.time;
@@ -558,19 +569,20 @@ async function main(): Promise<void> {
   // ---- persistence
   let saveError = stateFile.error;
   let copyError = '';
+  /** The whole state of the bot, as it is saved. */
+  const snapshot = (): Saved => ({
+    // Also what this version does not know.
+    ...saved,
+    version: 1,
+    account: engine.state,
+    autopilot: autopilot.state,
+    market: { t: feed.time, rates: sim ? sim.snapshotRates() : (saved.market?.rates ?? null) },
+    lab: { ...saved.lab, hof: [...hofToSave, ...otherRules], stats: { ...saved.lab?.stats, ...labStats } },
+    equity: equityLog,
+    report,
+  });
   function persist(): void {
-    const data: Saved = {
-      // Also what this version does not know.
-      ...saved,
-      version: 1,
-      account: engine.state,
-      autopilot: autopilot.state,
-      market: { t: feed.time, rates: sim ? sim.snapshotRates() : (saved.market?.rates ?? null) },
-      lab: { ...saved.lab, hof: [...hofToSave, ...otherRules], stats: { ...saved.lab?.stats, ...labStats } },
-      equity: equityLog,
-      report,
-    };
-    stateFile.save(data);
+    stateFile.save(snapshot());
     if (stateFile.held && !feed.hold) {
       feed.hold = true;
       if (stateFile.displaced) feed.holdReason = TAKEN_OVER;
@@ -609,6 +621,7 @@ async function main(): Promise<void> {
     saveTokens();
     if (feed.hold) return true;
     // Not knowing whether this bot still owns its data folder is no yes: nothing is done until it is known again.
+    feed.doubt = stateFile.doubt;
     if (stateFile.doubt !== doubted) {
       doubted = stateFile.doubt;
       log(doubted ? `${IN_DOUBT} (${doubted})` : 'This bot can check again that it owns its data folder: trading goes on', doubted ? 'warn' : 'ok');
@@ -870,12 +883,20 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
 <h2>Lab (${escapeHtml(s.lab.data)})</h2><div>generation ${s.lab.generation} · ${s.lab.tested} tested · ${s.lab.perMinute}/min · ${s.lab.validated ?? '-'} validated, of which ${s.lab.robust ?? '-'} also passed the extra check</div><div>${ev ? `Luck bar after ${ev.tries} rules: t ${ev.bar.toFixed(2)} on the last part of the data. Best here: ${ev.best?.toFixed(2) ?? '-'}, above it: ${ev.above}. The extra check helps to choose, so it is no independent evidence.` : ''}</div><div class="wrap"><table>${s.lab.best.map((b) => row([b.strategy, `score ${b.score}`, `train ${b.trainR}R`, `valid ${b.validR}R`, `extra check ${b.holdoutR}R (t ${b.holdoutT})`, b.robust ? 'robust' : '', b.why || 'trades now'])).join('')}</table></div>
 <h2>Log</h2><pre>${escapeHtml(s.log.slice().reverse().join('\n'))}</pre></body></html>`;
   };
-  const access = loadOrCreateToken(DATA, env.NEONFX_TOKEN);
-  const control = (c: BotControl) => {
-    if (blocked()) return log(`Request from the terminal ignored. ${notNow()}`, 'warn');
+  const access = loadOrCreateToken(DATA, env.NEONFX_TOKEN, () => stateFile.mayWrite());
+  if (access.problem) log(access.problem, 'err');
+  /** Does what the terminal asks, all of it or nothing, and says which. */
+  const control = (c: BotControl): { ok: true } | { ok: false; error: string } => {
+    if (blocked()) {
+      log(`Request from the terminal refused. ${notNow()}`, 'warn');
+      return { ok: false, error: notNow() };
+    }
     if (c.auto === false && AUTO_LOCK) {
-      log('Request to switch the autopilot OFF ignored: auto-trading is locked on (NEONFX_AUTO_LOCK)', 'warn');
-    } else if (c.auto !== undefined && c.auto !== apState.config.enabled) {
+      const error = 'The autopilot can not be switched off: auto-trading is locked on (NEONFX_AUTO_LOCK)';
+      log(`Request from the terminal refused. ${error}`, 'warn');
+      return { ok: false, error };
+    }
+    if (c.auto !== undefined && c.auto !== apState.config.enabled) {
       apState.config.enabled = c.auto;
       const msg = `Autopilot switched ${c.auto ? 'ON' : 'OFF'} from the terminal`;
       log(msg);
@@ -887,6 +908,7 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
       log(`Lab switched ${c.lab ? 'ON' : 'OFF'} from the terminal`);
     }
     persist();
+    return { ok: true };
   };
   // ---- the NEONFX terminal, served by the bot and connected to its account
   const terminalFile = [
@@ -1000,6 +1022,24 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
       ),
     );
 
+  /**
+   * After an error that nothing caught, what is in memory may be half changed. It never takes the
+   * place of the saved state: the next start goes on from the last save, which was checked when it
+   * was written (trades are saved right after they happen). What was in memory is kept next to it,
+   * under a name that no start reads, for its owner. Only by the bot that owns the folder, and
+   * never over another file.
+   */
+  const keepCrashState = () => {
+    if (feed.hold || stateFile.mayWrite() !== 'yes') return;
+    try {
+      const text = JSON.stringify(snapshot());
+      const name = `neonfx-state.crash-${createHash('sha256').update(text).digest('hex').slice(0, 12)}.json`;
+      writeFileSync(join(DATA, name), text, { flag: 'wx' });
+      log(`What was in memory is kept as ${name} and is not used: the next start goes on from the last save (${stateFile.savedAt ? new Date(stateFile.savedAt).toISOString() : 'none yet'})`, 'err');
+    } catch (e) {
+      log(`What was in memory could not be kept (${e instanceof Error ? e.message : String(e)}): the next start goes on from the last save`, 'err');
+    }
+  };
   let stopping = false;
   const shutdown = async (sig: string) => {
     if (stopping) return;
@@ -1024,7 +1064,7 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
   process.on('uncaughtException', (e) => {
     log(`Crash: ${e.stack ?? e.message}`, 'err');
-    persist();
+    keepCrashState();
     saveMarket();
     saveTokens();
     feed.hold = true;

@@ -10,6 +10,8 @@ export class FakeCtrader {
   received: { payloadType: number; payload: Record<string, unknown> }[] = [];
   accounts: Record<string, unknown>[] = [{ ctidTraderAccountId: 777, isLive: false, traderLogin: 5550001, brokerTitleShort: 'DemoBroker' }];
   validAccess = 'access-1';
+  /** The account the authorisation answers for, when it is not the one that was asked for. */
+  authAs: number | null = null;
   refreshCount = 0;
   failAppAuth = false;
   symbolNames = INSTRUMENTS.map((i) => `${i.symbol}.r`);
@@ -47,7 +49,7 @@ export class FakeCtrader {
         this.validAccess = `access-${this.refreshCount + 1}`;
         return reply(PT.REFRESH_TOKEN_RES, { accessToken: this.validAccess, tokenType: 'bearer', expiresIn: 2628000, refreshToken: `refresh-${this.refreshCount + 1}` });
       case PT.ACCOUNT_AUTH_REQ:
-        return p.accessToken !== this.validAccess ? err('CH_ACCESS_TOKEN_INVALID') : reply(PT.ACCOUNT_AUTH_RES, { ctidTraderAccountId: p.ctidTraderAccountId });
+        return p.accessToken !== this.validAccess ? err('CH_ACCESS_TOKEN_INVALID') : reply(PT.ACCOUNT_AUTH_RES, { ctidTraderAccountId: this.authAs ?? p.ctidTraderAccountId });
       case PT.SYMBOLS_LIST_REQ:
         return reply(PT.SYMBOLS_LIST_RES, {
           symbol: [
