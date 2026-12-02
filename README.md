@@ -234,9 +234,12 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
     laat hij staan: de map is niet meer van hem.
   * **Kan een bot even niet nagaan of de map nog van hem is** (de datamap antwoordt niet), dan
     telt dat nooit als ja. Hij handelt niet, voert geen handelingen uit de terminal uit en slaat
-    niets op. Een opslag die op dat moment al was weggeschreven, telt niet als opgeslagen. Antwoordt
-    de map weer en is hij nog eigenaar, dan gaat hij verder. Is de map intussen overgenomen, dan
-    gaat hij in HOLD. Duurt het tien controles (ongeveer tien seconden), dan gaat hij ook in HOLD.
+    niets op. Een opslag die op dat moment al was weggeschreven, telt nog niet als opgeslagen.
+    Antwoordt de map weer en is hij nog eigenaar, dan gaat hij verder. Staat er dan precies wat hij
+    schreef, dan telt die opslag alsnog; staat er iets anders, dan gaat hij in HOLD. Is de map
+    intussen overgenomen, dan gaat hij ook in HOLD. Na tien controles zonder antwoord gaat hij
+    eveneens in HOLD. Dat is meestal iets minder dan tien seconden: elke ronde en elk verzoek uit
+    de terminal telt als controle.
   * Procesnummers en klokken spelen hierbij geen rol. Verwijder geen slotbestand terwijl een bot
     draait: die gaat dan in HOLD.
 * **Wat HOLD betekent.** De bot staat op pauze tot jij hem opnieuw start, en doet dan niets met de
@@ -569,8 +572,11 @@ and when another bot has taken it over (while running).
 When the folder does not answer the look for the lock, ownership is unknown, and unknown is never
 taken for yes (`StateFile.owns`, `doubt`). Until a look gets an answer, `blocked()` stops every
 round and request, nothing is saved, and a save whose rename already went through does not count
-as saved. An answer brings the bot back (still the owner) or puts it on hold (taken over); ten
-looks without one put it on hold as well. The status page and the API stay up; the
+as saved yet. An answer brings the bot back (still the owner) or puts it on hold (taken over); ten
+looks without one put it on hold as well. Every round and every request from the terminal is a
+look, so that is usually a little less than ten seconds. When the bot is the owner again and the
+state file holds exactly the bytes of that save, the save counts after all (`StateFile.confirm`):
+the bot then knows what it saved and when. Anything else in the file means hold. The status page and the API stay up; the
 account they show may be the wrong one. A broker connection that was already open may still
 receive prices, which are not used; no new connection is made.
 
