@@ -870,17 +870,18 @@ describe('another bot that takes over in the last moments of a save', () => {
     expect([third.load().from, third.held, account(parse(MAIN)).balance]).toEqual(['file', false, account(later).balance]);
   });
 
-  it('a folder that can no longer be listed: after a while it waits, says that it is the folder, and keeps what it had not saved', () => {
+  it('a folder that can no longer be listed: after a while it waits, says that it is the folder, keeps what it had not saved, and says so', () => {
     const { s, next, main, copy } = running();
     chmodSync(dir, 0o300); // files can still be read and written, but the folder can't be listed
     try {
       const looks = Array.from({ length: 10 }, () => s.changed());
       expect(looks).toEqual([...Array(9).fill(false), true]);
-      expect([s.save(next), s.held, s.lost]).toEqual([false, true, false]);
+      // Not done yet: the files that are there could not be looked at, so it tries again with the next save.
+      expect([s.save(next), s.held, s.lost]).toEqual([false, true, true]);
     } finally {
       chmodSync(dir, 0o700);
     }
-    expect(s.error).toMatch(/^The data folder can't be read any more, so nothing is traded or saved\. What this bot had not saved yet is kept, but the files can't be listed now: EACCES/);
+    expect(s.error).toMatch(/^The data folder can't be read any more, so nothing is traded or saved\. What this bot had not saved yet is kept, but not everything else could be looked at and kept: EACCES/);
     expect([text(MAIN), text(COPY)]).toEqual([main, copy]);
     const unsaved = names().filter((n) => /^neonfx-state\.unsaved-[0-9a-f]{12}\.json$/.test(n));
     expect(unsaved.map((n) => account(parse(n)).balance)).toEqual([account(next).balance]);

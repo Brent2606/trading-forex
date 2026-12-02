@@ -193,8 +193,8 @@ describe('Dutch translation', () => {
   it('says in plain Dutch that another bot took the folder over, or that the folder can not be read', () => {
     setLang('nl');
     expect(tr(TAKEN_OVER)).toBe('De bot staat op pauze: een andere NEONFX-bot heeft deze datamap overgenomen, dus deze doet niets meer: stop hem');
-    expect(tr("The data folder can't be read any more, so nothing is traded or saved. What this bot had not saved yet is kept, but the files can't be listed now: EACCES: permission denied, scandir 'data'")).toBe(
-      "De datamap is niet meer te lezen, dus er wordt niet gehandeld en niets opgeslagen. Wat deze bot nog niet had opgeslagen, is bewaard, maar de bestanden zijn nu niet op te vragen: EACCES: permission denied, scandir 'data'",
+    expect(tr("The data folder can't be read any more, so nothing is traded or saved. What this bot had not saved yet is kept, but not everything else could be looked at and kept: EACCES: permission denied, scandir 'data'")).toBe(
+      "De datamap is niet meer te lezen, dus er wordt niet gehandeld en niets opgeslagen. Wat deze bot nog niet had opgeslagen, is bewaard, maar niet alles daarnaast kon worden bekeken en bewaard: EACCES: permission denied, scandir 'data'",
     );
     expect(
       tr("The data folder can't be read any more, so nothing is traded or saved. neonfx-state.json: saved 2026-12-01T10:00:00.000Z. Kept as neonfx-state.original-0123456789ab.json. Stop the bot, move each file that should not be used to another folder, and start it again"),

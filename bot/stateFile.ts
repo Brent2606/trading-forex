@@ -204,11 +204,8 @@ export class StateFile<T extends Stored> {
   }
   /** Said once when this run took over from one that stopped without giving the files back. */
   private tookOver = '';
-  /**
-   * On hold because of this file, and this state of the bot itself still has to be kept (`kept`
-   * false), or is kept while the files could not be listed to say what there is.
-   */
-  private pending: { source: string; mine: Buffer; what: string; kept: boolean } | null = null;
+  /** On hold because of this file, and this state of the bot itself still has to be kept. */
+  private pending: { source: string; mine: Buffer; what: string } | null = null;
 
   constructor(
     readonly file: string,
@@ -556,30 +553,21 @@ export class StateFile<T extends Stored> {
     const name = source === dirname(this.file) ? 'The data folder' : basename(source);
     const why = this.lock && !this.stillOwner() ? this.ousted : `${name} ${what}`;
     this.held = true;
-    const pending = { source, mine, what, kept: false };
-    this.pending = pending;
+    this.pending = { source, mine, what };
     const holds = (f: Content<T>) => 'bytes' in f && same(f.bytes, mine);
+    let kept = false;
     try {
       if (![this.file, this.copy].some((f) => holds(this.read(f)))) this.keep(this.file, UNSAVED, mine);
-      pending.kept = true;
-    } catch (e) {
-      this.error = `${why}, so nothing is traded or saved. What this bot had not saved yet could not be kept either: ${reason(e)}`;
-      return;
-    }
-    // These hold nothing but what is kept now, or an earlier moment of it. One that stays is compared at the next start.
-    for (const f of [this.file, this.copy]) {
-      try {
-        rmSync(this.unnamed(f), { force: true });
-      } catch {
-        /* stays */
-      }
-    }
-    try {
+      kept = true;
+      // These hold nothing but what is kept now, or an earlier moment of it.
+      for (const f of [this.file, this.copy]) rmSync(this.unnamed(f), { force: true });
       this.hold(this.look(), why);
       this.pending = null;
     } catch (e) {
-      // What it had not saved is kept, so it says only what it can't tell. The next save looks again.
-      this.error = `${why}, so nothing is traded or saved. What this bot had not saved yet is kept, but the files can't be listed now: ${reason(e)}`;
+      // It says only what it knows: its own state may be kept, while the rest could not be looked at.
+      this.error = kept
+        ? `${why}, so nothing is traded or saved. What this bot had not saved yet is kept, but not everything else could be looked at and kept: ${reason(e)}`
+        : `${why}, so nothing is traded or saved. What this bot had not saved yet could not be kept either: ${reason(e)}`;
     }
   }
 
@@ -612,7 +600,7 @@ export class StateFile<T extends Stored> {
 
   /** On hold, and what this bot had not saved yet is kept nowhere so far. */
   get lost(): boolean {
-    return this.pending !== null && !this.pending.kept;
+    return this.pending !== null;
   }
 
   /** Writes the state. Returns false, with the reason in `error`, when it was not written. */
