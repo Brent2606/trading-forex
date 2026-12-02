@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PT } from '../bot/ctrader';
-import { freshMirrorState, OandaClient, OandaMirror } from '../bot/oanda';
+import { OandaClient, OandaMarket } from '../bot/oanda';
 import { soon, StateFile } from '../bot/stateFile';
 import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, parseState, TradingEngine, type AccountState } from '../src/core/account';
 import { Autopilot, freshAutopilotState, parseAutopilotState, type AutopilotState } from '../src/core/autopilot';
@@ -23,102 +23,89 @@ const MIN = 60_000;
 
 // ------------------------------------------------------------------ broker errors
 
-describe('a paper trade that is copied to the OANDA practice account', () => {
-  type Call = { method: string; path: string };
+describe('a paper trade while OANDA gives the prices', () => {
+  type Call = { method: string; path: string; body: unknown };
   let calls: Call[] = [];
+  /** How OANDA answers a question for prices. */
+  let prices: (init: RequestInit, url: URL) => Promise<Response>;
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
+  const reply = (status: number, body: string) => ({ ok: status < 400, status, text: async () => body }) as Response;
+  const fine = async (_init: RequestInit, url: URL) => {
+    const list = (url.searchParams.get('instruments') ?? '').split(',');
+    return reply(200, JSON.stringify({ prices: list.map((instrument) => ({ instrument, time: String(Date.now() / 1000), tradeable: true, bids: [{ price: '1.1' }], asks: [{ price: '1.1001' }] })) }));
+  };
+  const bars = (url: URL) => {
+    const step = url.searchParams.get('granularity') === 'H1' ? H : MIN;
+    const n = Number(url.searchParams.get('count'));
+    const candles = Array.from({ length: n }, (_, k) => ({ complete: k < n - 1, volume: 1, time: String(((Math.floor(Date.now() / step) - n + 1 + k) * step) / 1000), bid: { o: '1.1', h: '1.1', l: '1.1', c: '1.1' } }));
+    return reply(200, JSON.stringify({ candles }));
+  };
   beforeEach(() => {
     calls = [];
+    prices = fine;
     vi.useFakeTimers({ now: Date.UTC(2026, 10, 25, 10) });
-  });
-  const reply = (status: number, body: string) => ({ ok: status < 400, status, text: async () => body }) as Response;
-  const summary = JSON.stringify({ account: { currency: 'USD', balance: '10000', NAV: '10000', unrealizedPL: '0', marginUsed: '0', openTradeCount: 0 } });
-
-  function setup(order: (init: RequestInit) => Promise<Response>) {
-    vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
-      const path = new URL(url).pathname;
-      calls.push({ method: String(init.method), path });
-      if (path.endsWith('/summary')) return Promise.resolve(reply(200, summary));
-      if (path.endsWith('/openTrades')) return Promise.resolve(reply(200, '{"trades":[]}'));
-      return order(init);
+    vi.stubGlobal('fetch', (x: string, init: RequestInit) => {
+      const url = new URL(x);
+      calls.push({ method: String(init.method), path: url.pathname, body: init.body });
+      return url.pathname.endsWith('/candles') ? Promise.resolve(bars(url)) : prices(init, url);
     });
+  });
+  function paper() {
     const m = new FakeMarket();
     const engine = new TradingEngine(freshState({ ...DEFAULT_SETTINGS, commissionPerLot: 0 }, DEFAULT_GUARD), m);
     engine.onTick();
-    const logs: string[] = [];
-    const mirror = new OandaMirror(new OandaClient('http://127.0.0.1:1', 'practice'), 'acc', freshMirrorState(), engine, m.mid, 100_000, (x) => logs.push(x), 10);
-    const jobs: Promise<void>[] = [];
-    engine.on((e) => {
-      if (e.type === 'open') jobs.push(mirror.onOpen(e.position));
-      if (e.type === 'close') jobs.push(mirror.onClose(e.trade));
-    });
-    return { m, engine, mirror, logs, jobs };
+    return { m, engine };
   }
-  const orders = () => calls.filter((c) => c.method === 'POST');
 
   const failures: [string, (init: RequestInit) => Promise<Response>][] = [
     ['an error of the server', async () => reply(500, '{"errorMessage":"internal"}')],
     ['an error without a text', async () => reply(503, '')],
     ['an answer that can not be read', async () => reply(201, '<html>')],
     ['an empty answer', async () => reply(201, '')],
-    ['a refused order', async () => reply(201, '{"orderCancelTransaction":{"reason":"INSUFFICIENT_MARGIN"}}')],
+    ['an answer about an order', async () => reply(201, '{"orderCancelTransaction":{"reason":"INSUFFICIENT_MARGIN"}}')],
     ['a rejected token', async () => reply(401, '{"errorMessage":"no"}')],
     ['no connection', () => Promise.reject(new Error('ECONNRESET'))],
     ['no answer at all', (init) => new Promise((_r, no) => init.signal?.addEventListener('abort', () => no(new Error('aborted'))))],
+    ['prices as usual', (init) => fine(init, new URL('http://x/?instruments=EUR_USD'))],
   ];
-  it.each(failures)('%s: the order is sent once, never again, and the paper trade goes on by itself', async (_name, order) => {
-    const { m, engine, mirror, logs, jobs } = setup(order);
-    expect(engine.submit({ symbol: 'EURUSD', side: 'buy', units: 10_000, type: 'market', slPips: 20, tpPips: 40, trailPips: 10 }).ok).toBe(true);
-    const paper = JSON.stringify(engine.state);
-    await vi.advanceTimersByTimeAsync(20_000);
-    await Promise.all(jobs);
-    expect(orders()).toHaveLength(1);
-    expect(JSON.stringify(engine.state)).toBe(paper);
-    expect(mirror.state).toEqual(freshMirrorState());
-    expect(logs.some((l) => /failed|did not fill/.test(l))).toBe(true);
-    // Hours later, with everything that runs by itself, and after a restart of the copying.
-    for (let k = 0; k < 60; k++) {
-      m.set('EURUSD', 1.1 + k / 20_000); // the trailing stop moves as well
-      engine.onTick();
-      await mirror.syncStops();
-      await mirror.refreshAccount();
+  it.each(failures)('%s: nothing is sent but questions for prices, and the paper trade goes on by itself', async (_name, answer) => {
+    /** A trade with a trailing stop, half of it closed, another stop and the end of it. */
+    const life = async (between: () => Promise<void>) => {
+      const { m, engine } = paper();
+      expect(engine.submit({ symbol: 'EURUSD', side: 'buy', units: 10_000, type: 'market', slPips: 20, tpPips: 400, trailPips: 10 }).ok).toBe(true);
+      const { id } = engine.state.positions[0];
+      for (let k = 0; k < 30; k++) {
+        m.set('EURUSD', 1.1 + k / 20_000);
+        m.t += 5 * MIN;
+        engine.onTick();
+        if (k === 10) expect(engine.close(id, 4000).ok).toBe(true);
+        if (k === 20) expect(engine.modify(id, { tp: null }).ok).toBe(true);
+        await between();
+      }
+      expect(engine.close(id).ok).toBe(true);
+      return JSON.stringify(engine.state);
+    };
+    const alone = await life(async () => {});
+    expect(calls).toEqual([]);
+
+    const market = await OandaMarket.create(new OandaClient('http://127.0.0.1:1', 'practice'), 'acc', () => undefined, 400, 60);
+    prices = answer;
+    const beside = await life(async () => {
+      const asked = market.poll();
       await vi.advanceTimersByTimeAsync(5 * MIN);
-    }
-    const again = new OandaMirror(new OandaClient('http://127.0.0.1:1', 'practice'), 'acc', JSON.parse(JSON.stringify(mirror.state)) as ReturnType<typeof freshMirrorState>, engine, m.mid, 100_000, () => {}, 10);
-    await again.refreshAccount();
-    await again.syncStops();
-    // Closing the paper trade has nothing to close at the broker.
-    for (const p of [...engine.state.positions]) expect(engine.close(p.id).ok).toBe(true);
-    await vi.advanceTimersByTimeAsync(20_000);
-    await Promise.all(jobs);
-    expect(orders()).toHaveLength(1);
-    expect(calls.filter((c) => c.method !== 'GET')).toHaveLength(1);
-    expect(engine.state.history).toHaveLength(1);
-    expect(engine.state.positions).toEqual([]);
+      await asked;
+    });
+    market.stop();
+    expect(beside).toBe(alone);
+    expect(calls.filter((c) => c.path.endsWith('/pricing')).length).toBeGreaterThan(29);
+    expect(calls.filter((c) => c.method !== 'GET' || c.body !== undefined)).toEqual([]);
   });
 
-  it('a failed close at the broker leaves the paper trade closed, and opens nothing', async () => {
-    const { engine, jobs, logs } = setup(async (init) =>
-      init.method === 'POST' ? reply(201, '{"orderFillTransaction":{"price":"1.1","tradeOpened":{"tradeID":"9","units":"1"}}}') : reply(500, '{}'),
-    );
-    engine.submit({ symbol: 'EURUSD', side: 'buy', units: 10_000, type: 'market', slPips: 20 });
-    await Promise.all(jobs);
-    const id = engine.state.positions[0].id;
-    engine.close(id, 4000);
-    engine.close(id);
-    await Promise.all(jobs);
-    expect(orders()).toHaveLength(1);
-    expect([engine.state.positions.length, engine.state.history.length]).toEqual([0, 2]);
-    expect(logs.filter((l) => l.includes('failed')).length).toBeGreaterThan(0);
-  });
-
-  it('without the copying, trades in the paper account reach no broker at all', async () => {
-    const { m } = setup(async () => reply(500, ''));
-    const engine = new TradingEngine(freshState({ ...DEFAULT_SETTINGS }, DEFAULT_GUARD), m);
-    engine.onTick();
+  it('trades in the paper account reach no broker at all', async () => {
+    const { engine } = paper();
     engine.submit({ symbol: 'EURUSD', side: 'buy', units: 10_000, type: 'market', slPips: 20 });
     engine.close(engine.state.positions[0].id);
     await vi.advanceTimersByTimeAsync(H);

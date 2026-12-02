@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { build } from 'vite';
+import { ANOTHER_BOT } from '../bot/feed';
 import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, TradingEngine, type AccountState } from '../src/core/account';
 import { freshAutopilotState, type AutopilotState } from '../src/core/autopilot';
 import type { BotStatus, EngineOpResult, MarketDump } from '../src/core/botTypes';
@@ -25,6 +26,37 @@ const NO_NETWORK = `data:text/javascript,${encodeURIComponent(`
     if (url === 'http://owner.test/') return console.log('SENT ' + JSON.parse(init.body).text), { ok: true, status: 200 };
     console.log('OUTSIDE ' + url);
     throw new Error('no network in a test');
+  };
+  globalThis.WebSocket = class { constructor(url) { console.log('OUTSIDE ' + url); setTimeout(() => this.onerror?.()); } send() {} close() {} };
+`)}`;
+/**
+ * A made-up OANDA inside the bot's own process, so nothing can reach the real one. It accepts
+ * everything, also orders, and writes each request to the bot's log. It is always the same
+ * Wednesday, so the market is open. What the bot does every 15 seconds goes faster.
+ */
+const MADE_UP_OANDA = `data:text/javascript,${encodeURIComponent(`
+  const real = Date.now, began = real();
+  Date.now = () => ${Date.UTC(2026, 10, 25, 12)} + real() - began;
+  const every = globalThis.setInterval;
+  globalThis.setInterval = (f, ms, ...a) => every(f, ms === 15000 ? 200 : ms, ...a);
+  const PRICES = { EUR_USD: 1.1, GBP_USD: 1.3, AUD_USD: 0.65, NZD_USD: 0.6, USD_CHF: 0.9, USD_CAD: 1.35, EUR_GBP: 0.846 };
+  const price = (i) => PRICES[i] ?? (i.endsWith('JPY') ? 150 : 1.1);
+  const unix = (ms) => (ms / 1000).toFixed(9);
+  const answer = (method, url) => {
+    const p = url.pathname, now = Date.now();
+    if (method !== 'GET') return { orderFillTransaction: { price: '1.1', pl: '0', tradeOpened: { tradeID: '88', units: '1' } } };
+    if (p === '/v3/accounts') return { accounts: [{ id: '101-001-0000000-001' }] };
+    if (p.endsWith('/summary')) return { account: { currency: 'USD', balance: '10000', NAV: '10000', unrealizedPL: '0', marginUsed: '0', openTradeCount: 1 } };
+    if (p.endsWith('/openTrades')) return { trades: ['77', '88'].map((id) => ({ id, instrument: 'EUR_USD', currentUnits: '1', price: '1', unrealizedPL: '0' })) };
+    if (p.endsWith('/pricing')) return { prices: url.searchParams.get('instruments').split(',').map((i) => ({ instrument: i, time: unix(now), tradeable: true, bids: [{ price: price(i).toFixed(5) }], asks: [{ price: (price(i) + (i.endsWith('JPY') ? 0.01 : 0.0001)).toFixed(5) }] })) };
+    const step = url.searchParams.get('granularity') === 'H1' ? 3600000 : 60000, n = Number(url.searchParams.get('count')), x = price(p.split('/')[3]);
+    return { candles: Array.from({ length: n }, (_, k) => ({ complete: k < n - 1, volume: 1, time: unix((Math.floor(now / step) - n + 1 + k) * step), bid: { o: String(x), h: String(x * 1.0001), l: String(x * 0.9999), c: String(x) } })) };
+  };
+  globalThis.fetch = async (url, init = {}) => {
+    if (url === 'http://owner.test/') return console.log('SENT ' + JSON.parse(init.body).text), { ok: true, status: 200 };
+    const u = new URL(url), method = init.method ?? 'GET';
+    console.log('OANDA ' + method + ' ' + u.origin + u.pathname + (init.body ? ' with ' + init.body : ''));
+    return { ok: true, status: 200, text: async () => JSON.stringify(answer(method, u)) };
   };
   globalThis.WebSocket = class { constructor(url) { console.log('OUTSIDE ' + url); setTimeout(() => this.onerror?.()); } send() {} close() {} };
 `)}`;
@@ -48,6 +80,8 @@ interface OnDisk {
 let built = '';
 let dir = '';
 let bot: ChildProcess | null = null;
+/** Other bots of a test: stopped after it, also when it fails. */
+const others: ChildProcess[] = [];
 let output = '';
 let port = 0;
 
@@ -62,6 +96,12 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await stop('SIGKILL');
+  for (const b of others.splice(0)) {
+    if (b.exitCode !== null || b.signalCode !== null) continue;
+    const gone = new Promise((r) => b.once('exit', r));
+    b.kill('SIGKILL');
+    await gone;
+  }
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -85,13 +125,13 @@ function account(): OnDisk {
 /** What only prices can change, and what the bot may not touch without them. */
 const trades = ({ account: a }: OnDisk) => [a.balance, a.positions, a.orders, a.history, a.day, a.nextId];
 
-async function start(env: Record<string, string>): Promise<BotStatus> {
+async function start(env: Record<string, string>, outsideWorld = NO_NETWORK): Promise<BotStatus> {
   // A port that is free now, picked by the system: never one that is in use.
   const probe = createServer();
   await new Promise<void>((r) => probe.listen(0, '127.0.0.1', r));
   port = (probe.address() as AddressInfo).port;
   await new Promise((r) => probe.close(r));
-  bot = spawn(process.execPath, ['--import', NO_NETWORK, join(built, 'neonfx-bot.mjs')], {
+  bot = spawn(process.execPath, ['--import', outsideWorld, join(built, 'neonfx-bot.mjs')], {
     cwd: dir,
     // Nothing of this computer's own settings.
     env: { PATH: process.env.PATH, NEONFX_DATA: path(''), NEONFX_PORT: String(port), NEONFX_HOST: '127.0.0.1', NEONFX_MODE: 'auto', NEONFX_LAB_DUTY: '0.1', ...env },
@@ -216,7 +256,9 @@ function closed(state: OnDisk, net: number): OnDisk {
   return { ...next, savedAt: (state.savedAt ?? 0) + 60_000 };
 }
 const put = (name: string, state: OnDisk) => writeFileSync(path(name), JSON.stringify({ version: 1, market: { t: 0, rates: null }, lab: { hof: [], stats: {} }, ...state }));
-const stateFiles = () => Object.fromEntries(readdirSync(path('')).filter((n) => n.startsWith('neonfx-state')).map((n) => [n, read(n)]));
+/** All that may hold a state. The locks (see locks) do not: they only say which bot uses the folder. */
+const stateFiles = () => Object.fromEntries(readdirSync(path('')).filter((n) => n.startsWith('neonfx-state') && !n.includes('.lock-')).map((n) => [n, read(n)]));
+const locks = () => readdirSync(path('')).filter((n) => n.startsWith('neonfx-state.lock-')).sort();
 
 it('a bot whose state file is older than its copy goes on with the copy, once, and keeps both', async () => {
   const older = { ...account(), savedAt: Date.UTC(2026, 10, 30, 10) };
@@ -225,11 +267,16 @@ it('a bot whose state file is older than its copy goes on with the copy, once, a
   put('neonfx-state.good.json', newer);
   const before = stateFiles();
   for (let run = 0; run < 2; run++) {
+    const started = Date.now();
     const s = await start(run ? {} : MESSAGES);
     // The trade is there once, the position is not open again, and nothing has been written over.
     expect([s.account.balance, s.account.trades, s.positions, check(s, 'save').state]).toEqual([newer.account.balance, 2, [], 'warn']);
-    expect(check(s, 'save').text).toMatch(/^The saved state of 2026-11-30T10:00:00\.000Z is older than neonfx-state\.good\.json of 2026-11-30T10:01:00\.000Z; it is kept as /);
-    expect(stateFiles()).toMatchObject(before);
+    const wasOlder = 'The saved state of 2026-11-30T10:00:00\\.000Z is older than neonfx-state\\.good\\.json of 2026-11-30T10:01:00\\.000Z; it is kept as ';
+    // After a kill it first waited until nothing touched the lock of the bot before it, and says so.
+    const killed = 'A bot that used this data folder stopped without giving it back \\(neonfx-state\\.lock-1, started \\S+ by process \\d+ on .+\\)\\. This bot uses it now, and compares the files as after a power cut\\. ';
+    expect(check(s, 'save').text).toMatch(new RegExp(`^${run ? killed : ''}${wasOlder}`));
+    if (run) expect(Date.now() - started).toBeGreaterThanOrEqual(20_000);
+    expect([stateFiles(), locks()]).toMatchObject([before, [`neonfx-state.lock-${run + 1}`]]);
     await stop('SIGKILL');
   }
   expect(output).toMatch(/^SENT NEONFX · The saved state of .+ is older than .+ Restored from neonfx-state\.good\.json/m);
@@ -282,6 +329,8 @@ it('a bot with two accounts that contradict each other waits for its owner, and 
     expect(outside()).toEqual([]);
     expect(stateFiles()).toMatchObject(before);
     expect(Object.keys(stateFiles())).toHaveLength(4);
+    // Waiting, it still had the folder: another bot could not start on it. Now it has given it back.
+    expect(locks()).toEqual([expect.stringMatching(/^neonfx-state\.lock-\d+\.given$/)]);
     expect([existsSync(path('neonfx-market.json.gz')), existsSync(path('ctrader-tokens.json')), /made-up-|Crash|Fatal|State saved/.test(output)]).toEqual([false, false, false]);
     if (env !== everything) continue;
     const sent = output.match(/^SENT .+$/gm)!;
@@ -389,6 +438,143 @@ it('a running bot whose state file is replaced stops at once, keeps both, and st
   expect(onDisk().autopilot.blacklist).toEqual(theirs.autopilot.blacklist);
 });
 
+it.each(['neonfx-state.json.tmp', 'neonfx-state.good.json', 'neonfx-state.good.json.tmp'])('a running bot next to which something else writes another %s stops at once, and a restart does not choose', async (name) => {
+  account();
+  const before = onDisk();
+  await start({ ...SIM_ON, ...MESSAGES });
+  expect((await api('/api/control', { lab: false }))[0]).toBe(200); // this saves
+  const mine = read('neonfx-state.json');
+  put(name, { ...before, autopilot: { ...before.autopilot, blacklist: ['a rule that lost too much'] } });
+  const theirs = read(name);
+  expect((await api<EngineOpResult>('/api/engine', { op: 'cancelOrder', id: before.account.orders[0].id }))[1].ok).toBe(false);
+  const s = await status();
+  expect([s.feed, s.marketOpen, s.health!.state]).toEqual(['PAUSED · waiting for its owner', false, 'fail']);
+  expect(check(s, 'save').text).toContain(`${name} was changed by something else while the bot was running`);
+  await new Promise((r) => setTimeout(r, 1500));
+  await stop('SIGTERM');
+  expect([output.match(/^SENT .*was changed by something else/gm)?.length, /Crash|Fatal|State saved/.test(output)]).toEqual([1, false]);
+  for (let run = 0; run < 2; run++) {
+    // Nothing was written over, and everything is kept under its own name as well.
+    expect(read(name)).toBe(theirs);
+    if (name !== 'neonfx-state.good.json') expect(read('neonfx-state.json')).toBe(mine);
+    expect(Object.values(stateFiles()).filter((x) => x === theirs)).toHaveLength(2);
+    expect((await start(SIM_ON)).feed).toBe('PAUSED · waiting for its owner');
+    await stop('SIGTERM');
+  }
+});
+
+/** Every run of a bot that saved any of the state files (a state put there by hand is `text:` and its hash). */
+function savedBy(): Set<string> {
+  const found = new Set<string>();
+  for (const x of Object.values(stateFiles())) for (const [run] of (JSON.parse(x) as { line?: [string, number][] }).line ?? []) if (!run.startsWith('text:')) found.add(run);
+  return found;
+}
+const PAUSED = 'PAUSED · waiting for its owner';
+/** As the health check of saving says it. */
+const OTHER_BOT = /^The state is not saved: Another NEONFX bot uses this data folder \(neonfx-state\.lock-1, started \S+ by process \d+ on .+\), so this one does nothing: it does not trade, it does not save and it writes over nothing\. Stop one of them\. Start this one again only after the other one has stopped$/;
+
+it('a second bot on the folder of one that runs does nothing at all, and the first one goes on as if it were alone', async () => {
+  account();
+  const [orders, id] = [onDisk().account.orders.length, onDisk().account.orders[0].id];
+  await start(SIM_ON);
+  const [first, firstPort] = [bot!, port];
+  others.push(first);
+  bot = null;
+  // From here on `output` is what the second one says.
+  let firstSaid = output;
+  for (const x of [first.stdout, first.stderr]) {
+    x?.removeAllListeners('data');
+    x?.on('data', (d: Buffer) => (firstSaid += d.toString()));
+  }
+  output = '';
+  try {
+    const second = await start({ ...SIM_ON, ...CTRADER, ...MESSAGES });
+    // It says why, and does nothing: not with prices, not with a broker and not by hand.
+    expect([second.feed, second.marketOpen, second.closedReason, check(second, 'save').state]).toEqual([PAUSED, false, ANOTHER_BOT, 'fail']);
+    expect(check(second, 'save').text).toMatch(OTHER_BOT);
+    expect((await api<EngineOpResult>('/api/engine', { op: 'cancelOrder', id }))[1]).toEqual({ ok: false, error: ANOTHER_BOT });
+    expect(output).toMatch(/^SENT NEONFX · Another NEONFX bot uses this data folder/m);
+    // The first one goes on as before: it trades, and can be asked to.
+    port = firstPort;
+    const s = await status();
+    expect([s.feed.startsWith('SIM · '), s.closedReason === ANOTHER_BOT]).toEqual([true, false]);
+    expect((await api<EngineOpResult>('/api/engine', { op: 'cancelOrder', id }))[1].ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 1500));
+    expect([(await status()).feed.startsWith('SIM · '), onDisk().account.orders.length]).toEqual([true, orders - 1]);
+    // Nothing on disk is of the second one: no state, no file kept aside, no lock, no prices and no tokens.
+    expect([savedBy().size, Object.keys(stateFiles()).filter((n) => /unsaved|original|unreadable/.test(n)), locks()]).toEqual([1, [], ['neonfx-state.lock-1']]);
+    expect([outside(), existsSync(path('ctrader-tokens.json'))]).toEqual([[], false]);
+  } finally {
+    await stop('SIGTERM'); // the second one: it gives back nothing that is not its own
+  }
+  expect([locks(), output]).toEqual([['neonfx-state.lock-1'], expect.stringMatching(/SENT NEONFX bot stopped \(SIGTERM\)\. Nothing was saved: the bot was waiting for its owner\./)]);
+  port = firstPort;
+  expect([(await status()).feed.startsWith('SIM · '), savedBy().size]).toEqual([true, 1]);
+  const gone = new Promise((r) => first.once('exit', r));
+  first.kill('SIGTERM');
+  await gone;
+  expect([locks(), /Crash|Fatal|PAUSED|another NEONFX bot/i.test(firstSaid)]).toEqual([['neonfx-state.lock-1.given'], false]);
+  // The next start is at once, without a word, and goes on with what the first one did.
+  const next = await start(SIM_ON);
+  expect([next.feed.startsWith('SIM · '), check(next, 'save').state === 'fail', locks()]).toEqual([true, false, ['neonfx-state.lock-2']]);
+  expect(onDisk().account.orders.length).toBe(orders - 1);
+});
+
+it('two bots that start at the same moment: one of them trades, the other one touches nothing', async () => {
+  account();
+  // As in a folder where a bot has run before: it has a token to ask the bots with.
+  writeFileSync(path('neonfx-token.txt'), 'a-token-that-is-long-enough\n');
+  const free = async () => {
+    const probe = createServer();
+    await new Promise<void>((r) => probe.listen(0, '127.0.0.1', r));
+    const p = (probe.address() as AddressInfo).port;
+    await new Promise((r) => probe.close(r));
+    return p;
+  };
+  const ports = [await free(), await free()];
+  const bots = ports.map((p) =>
+    spawn(process.execPath, ['--import', NO_NETWORK, join(built, 'neonfx-bot.mjs')], {
+      cwd: dir,
+      env: { PATH: process.env.PATH, NEONFX_DATA: path(''), NEONFX_PORT: String(p), NEONFX_HOST: '127.0.0.1', NEONFX_MODE: 'auto', NEONFX_LAB_DUTY: '0.1', ...SIM_ON },
+    }),
+  );
+  others.push(...bots);
+  let said = '';
+  for (const b of bots) for (const x of [b.stdout, b.stderr]) x?.on('data', (d: Buffer) => (said += d.toString()));
+  try {
+    const seen: BotStatus[] = [];
+    for (const p of ports) {
+      port = p;
+      for (const end = Date.now() + 40_000; !seen[ports.indexOf(p)] && Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+        const s = await status().catch(() => null);
+        if (s) seen.push(s);
+      }
+    }
+    expect(seen).toHaveLength(2);
+    await new Promise((r) => setTimeout(r, 1500));
+    const feeds: string[] = [];
+    for (const p of ports) {
+      port = p;
+      feeds.push((await status()).feed);
+    }
+    // Exactly one of them waits, because of the other one; the other one trades.
+    expect(feeds.filter((f) => f === PAUSED)).toHaveLength(1);
+    expect(feeds.filter((f) => f.startsWith('SIM · '))).toHaveLength(1);
+    port = ports[feeds.indexOf(PAUSED)];
+    const waiting = await status();
+    expect([waiting.closedReason, check(waiting, 'save').text]).toEqual([ANOTHER_BOT, expect.stringMatching(OTHER_BOT)]);
+    expect([savedBy().size, locks()]).toEqual([1, ['neonfx-state.lock-1']]);
+    expect(Object.keys(stateFiles()).filter((n) => /unsaved|original|unreadable/.test(n))).toEqual([]);
+  } finally {
+    for (const b of bots) {
+      const gone = new Promise((r) => b.once('exit', r));
+      b.kill('SIGTERM');
+      await gone;
+    }
+  }
+  expect([locks(), /Crash|Fatal/.test(said)]).toEqual([['neonfx-state.lock-1.given'], false]);
+});
+
 it('a bot that can\'t save when it stops says so, and never that it did', async () => {
   account();
   await start(MESSAGES);
@@ -416,4 +602,69 @@ it('the simulator runs when it is allowed and there is no broker at all, and nev
   expect(outside().filter((u) => !u.startsWith('https://api.frankfurter.app/'))).toEqual([]);
   await stop('SIGTERM');
   expect(existsSync(path('neonfx-market.json.gz'))).toBe(true);
+});
+
+/** Every setting that had to do with copying trades, and some that never existed. */
+const ASKED_FOR: [string, Record<string, string>][] = [
+  ['on', { NEONFX_OANDA_TRADE: 'on', NEONFX_OANDA_MAX_UNITS: '100000' }],
+  ['TRUE, with the address and everything else that sounds like it', { NEONFX_OANDA_TRADE: 'TRUE', NEONFX_OANDA_MAX_UNITS: '1', NEONFX_OANDA_URL: 'https://api-fxpractice.oanda.com', NEONFX_OANDA_MIRROR: 'on', NEONFX_MIRROR: 'on', NEONFX_TRADE: 'on', NEONFX_LIVE: 'on', NEONFX_MODE: 'explore' }],
+  ['1, with a local address and without an account', { NEONFX_OANDA_TRADE: '1', NEONFX_OANDA_URL: 'http://127.0.0.1:1', NEONFX_OANDA_ACCOUNT: '' }],
+  ['off', { NEONFX_OANDA_TRADE: 'off' }],
+];
+it.each(ASKED_FOR)('OANDA gives prices and is never sent an order, a close or another stop, with NEONFX_OANDA_TRADE %s', async (name, env) => {
+  const { account: before } = account();
+  const [held] = before.positions;
+  // As copying left it behind: this trade has one at the practice account.
+  const links = { trades: { [held.id]: '77' }, sent: { [held.id]: { sl: held.sl, tp: held.tp } } };
+  put('neonfx-state.json', { ...onDisk(), mirror: links } as never);
+  await start({ NEONFX_OANDA_TOKEN: 'made-up-token', NEONFX_OANDA_ACCOUNT: '101-001-0000000-001', ...MESSAGES, ...env }, MADE_UP_OANDA);
+  let s = await status();
+  for (const end = Date.now() + 20_000; !s.marketOpen && Date.now() < end; s = await status()) await new Promise((r) => setTimeout(r, 100));
+  expect([s.marketOpen, s.summary?.realPrices, s.positions.map((p) => p.id)]).toEqual([true, true, [held.id]]);
+
+  // Everything that happens to a paper trade: another stop, an order, half of it closed, turned around, closed.
+  const op = async (x: unknown) => expect([x, (await api<EngineOpResult>('/api/engine', x))[1]]).toEqual([x, { ok: true }]);
+  const wait = () => new Promise((r) => setTimeout(r, 700)); // past the rounds that sent other stops
+  const { guard, settings } = before;
+  await op({ op: 'config', guard: { ...guard, enabled: false }, leverage: settings.leverage, commissionPerLot: settings.commissionPerLot });
+  await op({ op: 'modify', id: held.id, changes: { sl: held.sl! - 0.001, tp: null } });
+  await wait();
+  await op({ op: 'submit', req: { symbol: 'AUDUSD', side: 'buy', units: 10_000, type: 'market', slPips: 20, tpPips: 40, trailPips: 10 } });
+  await wait();
+  const added = (await status()).positions.find((p) => p.symbol === 'AUDUSD')!;
+  await op({ op: 'close', id: added.id, units: 4000 });
+  await op({ op: 'reverse', id: added.id });
+  await op({ op: 'cancelOrder', id: before.orders[0].id });
+  await op({ op: 'close', id: held.id });
+  await op({ op: 'closeIds', ids: (await status()).positions.map((p) => p.id) });
+  await wait();
+  s = await status();
+  await stop('SIGTERM');
+  const requests = [...output.matchAll(/^OANDA (.+)$/gm)].map((m) => m[1]);
+  const origin = env.NEONFX_OANDA_URL ?? 'https://api-fxpractice.oanda.com';
+  const paths = new Set(requests.map((r) => r.replace(/[A-Z]{3}_[A-Z]{3}/, 'PAIR')));
+  expect([...paths].sort()).toEqual(
+    [...(env.NEONFX_OANDA_ACCOUNT === '' ? [`GET ${origin}/v3/accounts`] : []), `GET ${origin}/v3/accounts/101-001-0000000-001/pricing`, `GET ${origin}/v3/instruments/PAIR/candles`].sort(),
+  );
+  expect([requests.length > 30, outside()]).toEqual([true, []]);
+  // All of that happened in the paper account, and nowhere else.
+  expect([s.positions, s.account.trades]).toEqual([[], 5]);
+  expect([s.broker?.mirror, s.broker?.label.endsWith('prices only'), check(s, 'mode')]).toMatchObject([false, true, { state: 'ok', text: 'Paper account. The OANDA demo account only gives prices: no orders are sent' }]);
+  // What is known about the practice account is kept, and its owner is told about both.
+  expect((onDisk() as OnDisk & { mirror: unknown }).mirror).toEqual(links);
+  const ignored = /NEONFX_OANDA_TRADE is ignored: NEONFX never sends an order, a close or another stop to a broker/;
+  const told = output.split('\n').filter((l) => ignored.test(l));
+  expect(told.map((l) => l.startsWith('SENT '))).toEqual(name === 'off' ? [] : [false, true]);
+  expect(output.match(/^SENT NEONFX · 1 practice trade that was copied before may still be open at OANDA\. NEONFX does not touch it: check it there by hand$/gm)).toHaveLength(1);
+  expect(output).not.toMatch(/made-up-token|Crash|Fatal|mirrored/);
+});
+
+it('the bot as it is built knows no order, no close and no other stop for OANDA', () => {
+  const code = readFileSync(join(built, 'neonfx-bot.mjs'), 'utf8');
+  expect(code).toContain('api-fxpractice.oanda.com');
+  expect(code.match(/\/v3\/[a-z]+/g)?.sort()).toEqual(['/v3/accounts', '/v3/accounts', '/v3/instruments']);
+  // Parts of an address come after a value that is filled in; a text like "positions/orders" does not.
+  for (const word of [/\}\/(orders|close|trades|positions)\b/, /OnFill/, /positionFill/, /\bFOK\b/, /tradeOpened/, /["'`](PUT|PATCH|DELETE)["'`]/]) expect([word, word.test(code)]).toEqual([word, false]);
+  // Only messages to the owner are sent in another way than as a question.
+  expect(code.match(/method:\s*["'`]\w+["'`]/g)?.map((m) => m.replace(/\s|["'`]/g, '')).sort()).toEqual(['method:GET', 'method:POST']);
 });

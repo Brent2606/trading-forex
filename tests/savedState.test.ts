@@ -17,15 +17,24 @@ import { Rng } from '../src/core/rng';
  * same account and still not be the same.
  */
 
-// Waiting for the disk takes most of the time and changes nothing here. The tests of the real bot (botStart) do it.
-const disk = vi.hoisted(() => ({ full: false }));
+/**
+ * The disk as the bot sees it. `before` is called right before each step of the bot: a write, a
+ * sync or a rename (with its new name). There something else can do its work. Waiting for the
+ * disk takes most of the time and changes nothing here; the tests of the real bot (botStart) do it.
+ */
+const disk = vi.hoisted(() => ({ full: false, before: null as ((step: 'write' | 'sync' | 'rename', file: string) => void) | null }));
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof Fs>();
   const writeFileSync = (f: Fs.PathOrFileDescriptor, d: string | NodeJS.ArrayBufferView) => {
+    disk.before?.('write', String(f));
     if (disk.full) throw new Error('ENOSPC: no space left');
     fs.writeFileSync(f, d);
   };
-  return { ...fs, writeFileSync, fsyncSync: () => {} };
+  const renameSync = (a: Fs.PathLike, b: Fs.PathLike) => {
+    disk.before?.('rename', String(b));
+    fs.renameSync(a, b);
+  };
+  return { ...fs, writeFileSync, renameSync, fsyncSync: () => disk.before?.('sync', '') };
 });
 
 type State = Saved & Stored & Record<string, unknown>;
@@ -41,7 +50,7 @@ beforeEach(() => {
   clock = Date.UTC(2026, 11, 1);
 });
 afterEach(() => {
-  disk.full = false;
+  Object.assign(disk, { full: false, before: null });
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -668,12 +677,14 @@ describe('a state file that something else changes while the bot runs', () => {
     expect([again.got.from, again.save(), open().load().from]).toEqual(['file', true, 'file']);
     const name = 'neonfx-state.unsaved-0123456789ab.json';
     const keptOf = () => names().filter((n) => n.startsWith('neonfx-state.unsaved-0123456789ab.original-') && text(n) === mine).length;
-    // Also when it is a copy that holds it.
+    // Also when it is a copy that holds it. It stays where it is until that state has been saved.
     for (const from of ['file', 'copy']) {
       for (const n of names()) if (n.startsWith('neonfx-state.unsaved-0123456789ab')) rmSync(path(n));
       writeFileSync(path(name), mine);
       if (from === 'copy') rmSync(path(MAIN));
-      expect([open().load().from, own(), keptOf()]).toEqual([from, [], 1]);
+      for (let k = 0; k < 2; k++) expect([open().load().from, own()]).toEqual([from, [name]]);
+      const next = new Run();
+      expect([next.got.from, next.save(), own(), keptOf(), open().load().from]).toEqual([from, true, [], 1, 'file']);
     }
     expect(contents()).toContain(unsavedText);
   });
@@ -694,13 +705,13 @@ describe('a state file that something else changes while the bot runs', () => {
     expect([r.save(), r.file.error, unsaved(MAIN)]).toEqual([true, '', true]);
   });
 
-  it('another copy is kept before it is renewed', () => {
+  it('another copy is kept and not renewed, and the bot waits', () => {
     const r = running();
     const theirs = JSON.stringify(whole((s) => void (s.lab.stats.tested = 1)));
     writeFileSync(path(COPY), theirs);
-    expect([r.file.changed(), r.save(undefined, 61), text(COPY) === text(MAIN)]).toEqual([false, true, true]);
+    for (let k = 0; k < 2; k++) expect([r.file.changed(), r.save(undefined, 61), r.file.held, text(COPY)]).toEqual([true, false, true, theirs]);
     expect(names().filter((n) => n.includes('good.original-')).map(text)).toEqual([theirs]);
-    expect([r.save(undefined, 61), names().filter((n) => n.includes('original-')).length]).toEqual([true, 1]);
+    expect(new Run().got.from).toBe('unclear');
   });
 
   it('when its own state can\'t be kept it still waits, says why and tries again', () => {
@@ -722,7 +733,7 @@ describe('a state file that something else changes while the bot runs', () => {
     expect([error.includes('Stop the bot, move each file'), r.save(), r.file.error, own().length]).toEqual([true, false, error, 1]);
   });
 
-  it('two bots on one folder: at least one stops at once, and nothing that either of them saved is lost', () => {
+  it('two bots on one folder: one stops at once, the other at its next look, and nothing that either of them saved is lost', () => {
     for (const order of ['ab', 'abab', 'aabb', 'abba', 'baab']) {
       clear();
       put(MAIN, whole(), T1);
@@ -736,11 +747,387 @@ describe('a state file that something else changes while the bot runs', () => {
         bot.save((s) => void (bot.file.held || s.autopilot.blacklist.push(fact)));
       }
       expect([order, bots.a.file.held || bots.b.file.held]).toEqual([order, true]);
-      expect([bots.a.file.held && bots.b.file.held]).toEqual([false]);
+      // What the first one could not save any more is there now, and is not in the state of the other one.
+      for (const bot of Object.values(bots)) expect([order, bot.file.held || bot.file.changed(), bot.save(() => {}), bot.file.held]).toEqual([order, true, false, true]);
       const there = contents().join();
       for (const f of facts) expect([order, f, there.includes(`"${f}"`)]).toEqual([order, f, true]);
       const next = new Run();
       expect([order, next.got.from, next.save()]).toEqual([order, 'unclear', false]);
+    }
+  });
+});
+
+describe('a lock that another bot makes while this one claims the folder', () => {
+  const locks = () => names().filter((n) => n.includes('.lock-'));
+  const claim = () => new StateFile<State>(path(MAIN), stateProblem, 3_600_000, () => clock, stateSummary, { wait: 0, beat: 0 });
+
+  it('a newer lock is never removed: the bot that made it uses the folder, and this one waits from its first look on', () => {
+    put(MAIN, whole(), T1);
+    const main = text(MAIN);
+    writeFileSync(path('neonfx-state.lock-1'), ''); // of a bot that stopped without giving it back
+    // Right while this bot writes its own lock, another one takes the number after it.
+    disk.before = (step, file) => {
+      if (step === 'write' && /^\d+$/.test(file) && !existsSync(path('neonfx-state.lock-3'))) writeFileSync(path('neonfx-state.lock-3'), '');
+    };
+    const s = claim();
+    const got = s.load();
+    disk.before = null;
+    // Already the renewal of the copy at the start sees it.
+    expect([got.from, s.held, locks()]).toEqual(['unclear', true, ['neonfx-state.lock-2', 'neonfx-state.lock-3']]);
+    expect(got.problem).toMatch(/^Another bot has taken over this data folder \(neonfx-state\.lock-3 is newer than neonfx-state\.lock-2 of this bot\), so nothing is traded or saved/);
+    const before = contents();
+    expect([s.save(whole()), s.held, locks()]).toEqual([false, true, ['neonfx-state.lock-2', 'neonfx-state.lock-3']]);
+    // It wrote over nothing.
+    for (const c of before) expect(contents()).toContain(c);
+    expect(text(MAIN)).toBe(main);
+  });
+});
+
+/** All names under which something that may hold a state can appear, next to the state file itself. */
+const RUN = '0123456789abcdef';
+const UNSAVED_NAME = 'neonfx-state.unsaved-0123456789ab.json';
+const OTHERS = [`${MAIN}.tmp`, COPY, `${COPY}.tmp`, `${MAIN}.${RUN}.tmp`, `${COPY}.${RUN}.tmp`, UNSAVED_NAME, `${UNSAVED_NAME}.${RUN}.tmp`];
+
+describe('each file that may hold a state, when something else adds or changes it while the bot runs', () => {
+  const bytes = (name: string) => readFileSync(path(name));
+  /** Everything there is, byte by byte. */
+  const all = () => new Map(names().map((n) => [n, bytes(n).toString('hex')]));
+  const holds = (content: Buffer) => names().filter((n) => bytes(n).equals(content));
+  /** What this bot keeps of its own, and not what a test has put there. */
+  const isOwn = (n: string) => n !== UNSAVED_NAME && /^neonfx-state\.unsaved-[0-9a-f]{12}\.json$/.test(n) && autopilot(parse(n)).blacklist.includes('not saved yet');
+  /** A bot that has saved a few times, with a first save kept aside, and something that it has not saved yet. */
+  function running() {
+    const r = new Run();
+    r.save((s) => void (s.account = traded(account(s))));
+    const first = bytes(MAIN);
+    r.save((s) => void s.autopilot.lessons.push(lesson('vol:1')));
+    const last = bytes(MAIN);
+    r.save((s) => void (s.lab.stats.tested = 7000));
+    const now = bytes(MAIN);
+    expect([r.file.changed(), r.file.held]).toEqual([false, false]);
+    r.state.autopilot = { ...autopilot(r.state), blacklist: ['old', 'not saved yet'] };
+    return { r, first, last, now };
+  }
+  /** What another run of the bot makes of a state, as it saves it. */
+  function other(from: Buffer, change: Change[1]): Buffer {
+    const there = mkdtempSync(join(tmpdir(), 'neonfx-other-'));
+    try {
+      writeFileSync(join(there, MAIN), from);
+      const s = new StateFile<State>(join(there, MAIN), stateProblem, 1e15, () => clock);
+      const state = clone(s.load().data as State);
+      change(state as never);
+      expect(s.save(state)).toBe(true);
+      return readFileSync(join(there, MAIN));
+    } finally {
+      rmSync(there, { recursive: true });
+    }
+  }
+  const lost = (s: State & { autopilot: AutopilotState }) => void s.autopilot.blacklist.push('only there');
+
+  type Made = (r: ReturnType<typeof running>) => Buffer;
+  /** Each of these may hold something that this bot does not have. The last column: a restart can tell that nothing is in it. */
+  const dangers: [string, Made, boolean][] = [
+    ['another state, from before saves were numbered', () => Buffer.from(JSON.stringify(whole(lost))), false],
+    ['the same account with another status of a strategy', ({ r }) => Buffer.from(JSON.stringify({ ...clone(r.state), line: undefined, sum: undefined, autopilot: { ...autopilot(r.state), deployments: [strategy('one', 'benched')] } })), false],
+    ['a state of another run, made from an earlier save', ({ first }) => other(first, lost), false],
+    ['a newer state of another run, made from the last save', ({ now }) => other(now, lost), false],
+    ['a state of another run with nothing but a new time', ({ now }) => other(now, () => {}), false],
+    ['a state that was changed after it was saved', ({ now }) => Buffer.from(now.toString().replace('"blacklist":["old"]', '"blacklist":[]')), false],
+    ['a state with damaged strategies and a valid account', ({ r }) => Buffer.from(JSON.stringify({ ...clone(r.state), line: undefined, sum: undefined, autopilot: { version: 1 } })), false],
+    ['a state that is still being written', ({ now }) => now.subarray(0, now.length - 40), true],
+    ['an empty file', () => Buffer.alloc(0), true],
+    ['something that is not text', () => Buffer.from([0x7b, 0xff, 0xfe, 0x00, 0x80, 0x7d]), true],
+  ];
+  it.each(dangers.flatMap(([what, make, empty]) => OTHERS.map((name) => [name, what, make, empty] as const)))(
+    '%s: %s: the bot waits, nothing is written over, and a restart does not choose',
+    (name, _what, make, empty) => {
+      for (const later of [0, 61]) {
+        clear();
+        const was = running();
+        const theirs = make(was);
+        writeFileSync(path(name), theirs);
+        expect([was.r.file.changed(), was.r.save(() => {}, later), was.r.file.held, was.r.file.lost]).toEqual([true, false, true, false]);
+        expect(was.r.file.error).toContain(`${name} was changed by something else while the bot was running, so nothing is traded or saved. `);
+        // It is where it was, and kept exactly. So is what this bot had, saved or not.
+        expect([bytes(name).equals(theirs), holds(theirs).length > 1, bytes(MAIN).equals(was.now), names().filter(isOwn).length]).toEqual([true, true, true, 1]);
+        const after = all();
+        for (let k = 0; k < 3; k++) expect([was.r.save(undefined, 61), all()]).toEqual([false, after]);
+        for (let restart = 0; restart < 2; restart++) {
+          const next = new Run();
+          expect([restart, next.got.from, next.got.problem.includes(name)]).toEqual([restart, empty ? 'copy' : 'unclear', true]);
+          if (!empty) expect([next.save(() => {}), ...[...after].map(([n, content]) => all().get(n) === content)]).toEqual([false, ...[...after].map(() => true)]);
+          // Nothing is in it: the bot goes on with its own last state, and says so.
+          else if (restart) expect([autopilot(next.state).blacklist, next.save(() => {}), open().load().from]).toEqual([['old', 'not saved yet'], true, 'file']);
+        }
+        for (const content of [theirs, was.now]) expect(holds(content).length).toBeGreaterThan(0);
+      }
+    },
+  );
+
+  it('a file that is removed while the bot keeps what it saw, at each step of that: what it saw is kept, and so is its own state', () => {
+    for (const name of OTHERS) {
+      for (let at = 1; ; at++) {
+        clear();
+        const was = running();
+        const theirs = other(was.now, lost);
+        writeFileSync(path(name), theirs);
+        let steps = 0;
+        disk.before = () => {
+          if (++steps === at) rmSync(path(name), { force: true }); // as another bot does with its own write
+        };
+        const saved = was.r.save(() => {});
+        disk.before = null;
+        if (steps < at) break;
+        const f = was.r.file;
+        expect([name, at, saved, f.held, f.lost, f.error.includes('could not be kept either')]).toEqual([name, at, false, true, false, false]);
+        expect([name, at, names().filter(isOwn).length]).toEqual([name, at, 1]);
+        // Once it has looked at the file, what it saw there is kept, also when the file is gone now.
+        if (f.error.includes(`${name}: saved `)) expect([name, at, holds(theirs).length > 0]).toEqual([name, at, true]);
+      }
+    }
+  });
+
+  const safe: [string, Made][] = [
+    ['an earlier save of this run', ({ first }) => first],
+    ['the save before the last one', ({ last }) => last],
+    ['the last save itself', ({ now }) => now],
+  ];
+  it.each(safe.flatMap(([what, make]) => OTHERS.map((name) => [name, what, make] as const)))('%s: %s: that is all in its own state, so it goes on, and it is still kept exactly', (name, _what, make) => {
+    const was = running();
+    const theirs = make(was);
+    // When it was there already, nothing has changed. Of the last save itself, everything is in each later one.
+    const isKept = !theirs.equals(was.now) && !(existsSync(path(name)) && bytes(name).equals(theirs));
+    writeFileSync(path(name), theirs);
+    for (const minutes of [1, 61, 61]) {
+      expect([was.r.file.changed(), was.r.save(undefined, minutes), was.r.file.held]).toEqual([false, true, false]);
+      if (isKept) expect(holds(theirs).length).toBeGreaterThan(0);
+    }
+    const tested = was.r.state.lab.stats.tested;
+    for (let k = 0; k < 2; k++) {
+      const next = new Run();
+      expect([next.got.from, next.got.problem, next.state.lab.stats.tested, autopilot(next.state).blacklist]).toEqual(['file', '', tested, ['old', 'not saved yet']]);
+      if (k) expect([next.save(() => {}), open().load().from]).toEqual([true, 'file']);
+    }
+    if (isKept) expect(holds(theirs).length).toBeGreaterThan(0);
+  });
+
+  it('a file that can\'t be compared is never written over, and hides no change of another one', () => {
+    for (const name of OTHERS) {
+      clear();
+      const { r, now } = running();
+      rmSync(path(name), { force: true });
+      mkdirSync(path(name));
+      const ofCopy = name.startsWith(COPY);
+      // Next to the copy, the state itself can still be saved. The copy is then not renewed, and that is said.
+      expect([name, r.file.changed(), r.save(() => {}, 61), r.file.held, ofCopy ? r.file.copyError : r.file.error]).toEqual([name, false, ofCopy, false, expect.stringMatching(/EISDIR/)]);
+      if (!ofCopy) expect(bytes(MAIN).equals(now)).toBe(true);
+      if (name !== COPY) expect(parse(COPY).lab.stats.tested).not.toBe(7000);
+      const theirs = Buffer.from(JSON.stringify(whole(lost)));
+      writeFileSync(path(MAIN), theirs);
+      expect([name, r.file.changed(), r.save(() => {}), r.file.held, bytes(MAIN).equals(theirs), new Run().got.from]).toEqual([name, true, false, true, true, 'unclear']);
+    }
+  });
+
+  it('a file that can\'t be read for a moment stops nothing; when it lasts the bot waits, and keeps what it had', () => {
+    for (const name of [MAIN, ...OTHERS]) {
+      clear();
+      const { r } = running();
+      const there = existsSync(path(name)) ? bytes(name) : null;
+      const gone = () => (rmSync(path(name), { recursive: true, force: true }), mkdirSync(path(name)));
+      gone();
+      for (let look = 1; look < 10; look++) expect([name, look, r.file.changed()]).toEqual([name, look, false]);
+      rmSync(path(name), { recursive: true });
+      if (there) writeFileSync(path(name), there);
+      // It counts from the start again.
+      expect([r.file.changed(), r.save(undefined), r.file.held]).toEqual([false, true, false]);
+      gone();
+      for (let look = 1; look < 10; look++) expect([name, look, r.file.changed()]).toEqual([name, look, false]);
+      expect([name, r.file.changed(), r.save(() => {}), r.file.held, r.file.lost]).toEqual([name, true, false, true, false]);
+      expect(r.file.error).toMatch(new RegExp(`^${name.replaceAll('.', '\\.')} can't be read any more, so nothing is traded or saved\\. .*${name.replaceAll('.', '\\.')} can't be read \\(EISDIR`));
+      expect(names().filter((n) => n !== name && text(n).includes('"not saved yet"')).length).toBeGreaterThan(0);
+      for (let k = 0; k < 2; k++) expect(new Run().got.from).toBe('unclear');
+    }
+  });
+
+  it('a state that can\'t be saved itself does not hide a change of something else', () => {
+    for (const name of [MAIN, ...OTHERS]) {
+      clear();
+      const { r, now } = running();
+      const theirs = other(now, lost);
+      writeFileSync(path(name), theirs);
+      const broken = (s: State) => void ((s.lab.stats as unknown) = 5);
+      expect([name, r.file.changed(), r.save(broken as never), r.file.held, r.file.lost, bytes(name).equals(theirs)]).toEqual([name, true, false, true, false, true]);
+      // What this bot had is kept, also when it can't be used.
+      expect(contents().some((c) => c.includes('"not saved yet"'))).toBe(true);
+      for (let k = 0; k < 2; k++) expect(new Run().got.from).toBe('unclear');
+      expect(holds(theirs).length).toBeGreaterThan(1);
+    }
+  });
+
+  it('a write of this run never goes over one of something else, and leaves nothing behind', () => {
+    const { r } = running();
+    const written: string[] = [];
+    disk.before = (step, file) => void (step === 'write' && written.push(file));
+    for (let k = 0; k < 3; k++) expect(r.save(undefined, 61)).toBe(true);
+    disk.before = null;
+    const mine = /\.([0-9a-f]{16})\.tmp$/;
+    const runs = new Set(written.map((f) => mine.exec(f)?.[1]));
+    expect([written.length >= 6, runs.size, runs.has(undefined), names()]).toEqual([true, 1, false, [COPY, MAIN]]);
+    const next = new Run();
+    disk.before = (_step, file) => void (file.endsWith('.tmp') && expect(runs.has(mine.exec(file)?.[1])).toBe(false));
+    expect(next.save()).toBe(true);
+  });
+
+  it('a file that appears or changes during a save or a renewal of the copy, at each step of it', { timeout: 60_000 }, () => {
+    let held = 0;
+    for (const name of [MAIN, ...OTHERS]) {
+      for (let at = 1; ; at++) {
+        clear();
+        const { r, now } = running();
+        const theirs = other(now, lost);
+        let steps = 0;
+        let mainWas = now;
+        disk.before = (step, to) => {
+          if (++steps !== at) return;
+          // Only between the last look and its rename, a moment without any other step, nothing can be noticed.
+          if (step === 'rename' && to.endsWith(name)) return void (steps = -1000);
+          mainWas = step === 'rename' && to.endsWith(`/${MAIN}`) ? Buffer.alloc(0) : bytes(MAIN);
+          writeFileSync(path(name), theirs);
+        };
+        const ok = r.save(() => {}, 61);
+        disk.before = null;
+        if (steps < 0) continue;
+        if (steps < at) break;
+        // Also when it was saved, and something turned up at the renewal of the copy: then it did not all work.
+        expect([name, at, ok]).toEqual([name, at, !r.file.held]);
+        // From then on the state file is not saved any more either, and no unfinished write stays behind.
+        if (name !== MAIN && mainWas.length) expect([name, at, bytes(MAIN).equals(mainWas)]).toEqual([name, at, true]);
+        if (r.file.held) expect(names().filter((n) => n.endsWith('.tmp') && n !== name)).toEqual([]);
+        // Right now or at the next look, and never after something was written over it.
+        const noticed = r.file.held || r.file.changed();
+        expect([name, at, noticed, bytes(name).equals(theirs)]).toEqual([name, at, true, true]);
+        expect([r.save(() => {}), r.file.held, r.file.lost]).toEqual([false, true, false]);
+        held++;
+        const mine = contents().some((c) => c.includes('"not saved yet"'));
+        expect([name, at, mine, bytes(name).equals(theirs), holds(theirs).length > 1]).toEqual([name, at, true, true, true]);
+        for (let k = 0; k < 2; k++) expect([name, at, new Run().got.from]).toEqual([name, at, 'unclear']);
+        expect(holds(theirs).length).toBeGreaterThan(1);
+      }
+    }
+    expect(held).toBeGreaterThan(40);
+  });
+
+  it('a file that appears or changes while the bot starts, at each step of that: it is never lost, and the bot waits', { timeout: 60_000 }, () => {
+    // A normal start, and one that goes on with a write that only missed its name.
+    for (const restore of [false, true]) {
+      for (const name of [MAIN, ...OTHERS]) {
+        for (let at = 1; ; at++) {
+          clear();
+          const { first, now } = running();
+          const theirs = other(first, lost); // not made from the last save
+          const newest = `${MAIN}.fedcba9876543210.tmp`;
+          if (restore) {
+            writeFileSync(path(MAIN), first);
+            writeFileSync(path(newest), now);
+          } else writeFileSync(path(COPY), first);
+          let steps = 0;
+          disk.before = (step, to) => {
+            if (++steps !== at) return;
+            if (step === 'rename' && to.endsWith(name)) return void (steps = -1000);
+            writeFileSync(path(name), theirs);
+          };
+          const s = open();
+          const { from } = s.load();
+          disk.before = null;
+          if (steps < 0) continue;
+          if (steps < at) break;
+          expect([restore, name, at, bytes(name).equals(theirs)]).toEqual([restore, name, at, true]);
+          expect([restore, name, at, s.held === (from === 'unclear'), s.held || s.changed(), s.save(whole()), s.held]).toEqual([restore, name, at, true, true, false, true]);
+          // The last state of the bot is still there as well.
+          expect([holds(now).length > 0, holds(theirs).length > 1]).toEqual([true, true]);
+          for (let k = 0; k < 2; k++) expect([restore, name, at, new Run().got.from]).toEqual([restore, name, at, 'unclear']);
+        }
+      }
+    }
+  });
+
+  it('what is kept under a name that is already there is only kept when it holds the same', () => {
+    for (const damaged of ['', 'cut off']) {
+      for (const name of [MAIN, ...OTHERS]) {
+        clear();
+        const { r, now } = running();
+        const theirs = other(now, lost);
+        const kept = `${name.replace(/(\.json)?$/, '')}.original-${createHash('sha256').update(theirs).digest('hex').slice(0, 12)}.json`;
+        writeFileSync(path(kept), damaged);
+        writeFileSync(path(name), theirs);
+        expect([name, r.file.changed(), r.save(() => {}), bytes(kept).equals(theirs), bytes(name).equals(theirs)]).toEqual([name, true, false, true, true]);
+      }
+    }
+  });
+
+  it('it looks at the bytes: what is not text can look the same as text', () => {
+    const { r } = running();
+    const start = (what: number) => Buffer.from([0x7b, what, 0x7d]);
+    expect(start(0xfe).toString()).toBe(start(0xff).toString());
+    for (const [was, now] of [[0xfe, 0xff], [0xff, 0xfe]]) {
+      clear();
+      running();
+      writeFileSync(path(`${MAIN}.tmp`), start(was));
+      const next = new Run();
+      expect([next.got.from, next.file.changed()]).toEqual(['file', false]);
+      writeFileSync(path(`${MAIN}.tmp`), start(now));
+      expect([next.file.changed(), next.save(() => {}), holds(start(was)).length, holds(start(now)).length]).toEqual([true, false, 1, 2]);
+    }
+    expect(r.file.held).toBe(false);
+  });
+
+  it('a second bot that saves during each step of a save: both stop, nothing of either is lost, and a restart does not choose', { timeout: 60_000 }, () => {
+    let rounds = 0;
+    for (const every of [0, 3_600_000]) {
+      for (let at = 1; ; at++) {
+        clear();
+        put(MAIN, whole(), T1);
+        const [a, b] = [new Run(every), new Run(every)];
+        let steps = 0;
+        disk.before = () => {
+          if (++steps !== at) return;
+          disk.before = null;
+          b.save((s) => void s.autopilot.blacklist.push('of b'));
+        };
+        a.save((s) => void s.autopilot.blacklist.push('of a'));
+        disk.before = null;
+        if (steps < at) break;
+        rounds++;
+        // Each of them looks every second. One of them knows at once, and the other one by what that one has kept.
+        for (let look = 0; look < 2; look++) for (const bot of [a, b]) if (bot.file.held || bot.file.changed()) bot.save(() => {});
+        expect([every, at, a.file.held, b.file.held, a.file.lost, b.file.lost]).toEqual([every, at, true, true, false, false]);
+        const after = all();
+        for (const fact of ['of a', 'of b']) expect([every, at, fact, contents().some((c) => c.includes(`"${fact}"`))]).toEqual([every, at, fact, true]);
+        for (let restart = 0; restart < 2; restart++) {
+          const next = new Run(every);
+          expect([every, at, next.got.from, next.save()]).toEqual([every, at, 'unclear', false]);
+        }
+        for (const [n, content] of after) expect([n, all().get(n) === content]).toEqual([n, true]);
+      }
+    }
+    expect(rounds).toBeGreaterThan(8);
+  });
+
+  it('a second bot that starts and saves next to a running one: the same', () => {
+    for (const first of ['a', 'b']) {
+      clear();
+      put(MAIN, whole(), T1);
+      const a = new Run(0);
+      expect(a.save((s) => void s.autopilot.blacklist.push('of a'))).toBe(true);
+      // Its start only renews the copy, with what is in the state file. That changes nothing for the other one.
+      const b = new Run(0);
+      expect([b.got.from, a.file.changed(), b.file.changed()]).toEqual(['file', false, false]);
+      const [one, two] = first === 'a' ? [a, b] : [b, a];
+      expect(one.save((s) => void s.autopilot.blacklist.push('of one'))).toBe(true);
+      expect([two.file.changed(), two.save((s) => void s.autopilot.blacklist.push('of two')), two.file.held]).toEqual([true, false, true]);
+      expect([one.file.changed(), one.save(() => {}), one.file.held]).toEqual([true, false, true]);
+      for (const fact of ['of a', 'of one', 'of two']) expect(contents().some((c) => c.includes(`"${fact}"`))).toBe(true);
+      for (let k = 0; k < 2; k++) expect(new Run().got.from).toBe('unclear');
     }
   });
 });
@@ -750,7 +1137,7 @@ it('saves, restarts, forks, backups, damage and deletions in any order: no file 
   const pick = <T>(list: readonly T[]) => list[Math.floor(rng.next() * list.length)];
   const FOUR = [MAIN, COPY, `${MAIN}.tmp`, `${COPY}.tmp`];
   /** Everything that a start looks at. */
-  const compared = () => names().filter((n) => FOUR.includes(n) || /^neonfx-state\.unsaved-\w{12}\.json$/.test(n));
+  const compared = () => names().filter((n) => /^neonfx-state(\.good|\.unsaved-[0-9a-f]{12})?\.json((\.[0-9a-f]{16})?\.tmp)?$/.test(n));
   const seen = { file: 0, copy: 0, new: 0, unclear: 0, held: 0 };
   /** The facts in each state that can be read; null when it can't. */
   const factsOf = (content: string): string[] | null => {
@@ -762,6 +1149,7 @@ it('saves, restarts, forks, backups, damage and deletions in any order: no file 
     }
   };
   let fact = 0;
+  let puts = 0;
   for (let round = 0; round < 60; round++) {
     clear();
     const backups: string[] = [];
@@ -780,12 +1168,36 @@ it('saves, restarts, forks, backups, damage and deletions in any order: no file 
       }
       for (let k = Math.floor(rng.next() * 4); k > 0; k--) {
         const event = rng.next();
-        if (event < 0.08 && backups.length) writeFileSync(path(MAIN), pick(backups)); // put back while the bot runs
-        else if (event < 0.12 && files().length) writeFileSync(path(MAIN), text(pick(files())));
+        // Something else puts a file there while the bot runs: before a save, or during one.
+        const name = event < 0.06 ? MAIN : pick([MAIN, ...OTHERS]);
+        const from = backups.length && rng.next() < 0.7 ? pick(backups) : files().length ? text(pick(files())) : '';
+        const theirs = rng.next() < 0.2 ? from.slice(0, Math.floor(from.length * rng.next())) : from;
+        let step = event < 0.12 ? 0 : event < 0.18 ? 1 + Math.floor(rng.next() * 6) : -1;
+        let put = '';
+        const write = () => {
+          writeFileSync(path(name), theirs);
+          put = theirs;
+        };
+        if (step === 0) write();
+        disk.before = (what, to) => {
+          if (--step === 0 && !(what === 'rename' && to.endsWith(name))) write();
+        };
         const overwritten = existsSync(path(MAIN)) ? text(MAIN) : null;
+        const { savedAt } = r.file;
         const ok = r.save((s) => void (r.file.held || s.autopilot.blacklist.push(`fact ${++fact}`)), 20);
+        disk.before = null;
         if (r.file.held && r.got.from !== 'unclear') seen.held++;
-        if (!ok && overwritten !== null) expect([round, turn, text(MAIN) === overwritten]).toEqual([round, turn, true]);
+        // Only when it was really saved, and then found something at the renewal of the copy, there is a newer state.
+        const had = overwritten === null ? null : factsOf(overwritten);
+        const inMain = () => r.file.savedAt !== savedAt && had !== null && had.every((f) => factsOf(text(MAIN))?.includes(f));
+        if (!ok && overwritten !== null && !(put && name === MAIN)) expect([round, turn, text(MAIN) === overwritten || inMain()]).toEqual([round, turn, true]);
+        // It is still there exactly, also when the bot goes on. Only of a save of this bot itself something newer may be there instead.
+        if (put) {
+          const facts = factsOf(put);
+          const later = facts !== null && (JSON.parse(put) as State).line !== undefined && contents().some((c) => facts.every((f) => factsOf(c)?.includes(f)));
+          expect([round, turn, name, contents().includes(put) || later]).toEqual([round, turn, name, true]);
+          puts++;
+        }
         if (rng.next() < 0.3 && existsSync(path(MAIN))) backups.push(text(MAIN));
       }
       // Whatever was there at the start is still there, or is in the state that is there now.
@@ -816,5 +1228,5 @@ it('saves, restarts, forks, backups, damage and deletions in any order: no file 
       }
     }
   }
-  expect(Math.min(seen.file / 150, seen.copy / 25, seen.new / 10, seen.unclear / 40, seen.held / 5)).toBeGreaterThan(1);
+  expect(Math.min(seen.file / 150, seen.copy / 25, seen.new / 10, seen.unclear / 40, seen.held / 25, puts / 60)).toBeGreaterThan(1);
 });

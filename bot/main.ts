@@ -43,12 +43,12 @@ import { DAY, isFxOpen, nextFxChange, tradingDayKey } from '../src/core/time';
 import { bucketStart, TF_MS } from '../src/core/candles';
 import { channelsFromEnv, createNotifier } from './notify';
 import { setLang, trLines } from '../src/core/i18n';
-import { freshMirrorState, OandaClient, OandaMarket, OandaMirror, resolveBaseUrl } from './oanda';
+import { OandaClient, OandaMarket, resolveBaseUrl } from './oanda';
 import type { Candle, Timeframe } from '../src/core/candles';
 import type { Quote } from '../src/core/rates';
 import { handleRequest, loadOrCreateToken } from './api';
 import { CTraderMarket, type Tokens } from './ctrader';
-import { BrokerLink, choosePrices, NO_BROKER, ON_HOLD, PriceFeed, researchRetry, simulatorAllowed, type BotMarket } from './feed';
+import { ANOTHER_BOT, BrokerLink, choosePrices, NO_BROKER, PriceFeed, researchRetry, simulatorAllowed, type BotMarket } from './feed';
 import { chooseLabData, fileDatasets } from './labData';
 import { stateProblem, stateSummary, type Saved } from './savedState';
 import { soon, StateFile } from './stateFile';
@@ -153,7 +153,7 @@ function saveMarketSnapshot(market: MarketSim): void {
 /** A broker that is connected. */
 interface Connection {
   market: BotMarket;
-  oanda: { client: OandaClient; account: string; market: OandaMarket } | null;
+  oanda: { account: string; market: OandaMarket } | null;
   ctrader: CTraderMarket | null;
 }
 
@@ -181,7 +181,8 @@ function saveCtraderTokens(t: Tokens): void {
 
 async function main(): Promise<void> {
   // What has to be kept is kept first; if even that fails the bot does not start.
-  const stateFile = new StateFile<Saved>(STATE_FILE, stateProblem, undefined, undefined, stateSummary);
+  // One bot per data folder. One that stops without giving it back is waited for this long (see StateFile.own).
+  const stateFile = new StateFile<Saved>(STATE_FILE, stateProblem, undefined, undefined, stateSummary, { wait: 20_000, beat: 1000 });
   const loaded = stateFile.load();
   const saved = loaded.data;
   log(`NEONFX bot starting · data ${DATA}`);
@@ -203,6 +204,7 @@ async function main(): Promise<void> {
    * the bot runs (see blocked).
    */
   feed.hold = stateFile.held;
+  if (stateFile.refused) feed.holdReason = ANOTHER_BOT;
   let sim = null as MarketSim | null;
   let oanda = null as Connection['oanda'];
   let ctrader = null as CTraderMarket | null;
@@ -219,7 +221,7 @@ async function main(): Promise<void> {
     const market = await OandaMarket.create(client, account, (m) => log(m, 'warn'));
     market.start(1000);
     log(`OANDA connected: real prices and ${market.candles.EURUSD.H1.length} hourly bars per pair`, 'ok');
-    return { market, oanda: { client, account, market }, ctrader: null };
+    return { market, oanda: { account, market }, ctrader: null };
   };
   const connectCtrader = async (): Promise<Connection> => {
     if (!env.NEONFX_CTRADER_CLIENT_ID || !env.NEONFX_CTRADER_CLIENT_SECRET) throw new Error('Set both NEONFX_CTRADER_CLIENT_ID and NEONFX_CTRADER_CLIENT_SECRET');
@@ -262,7 +264,7 @@ async function main(): Promise<void> {
   };
   const first = link ? await link.attempt() : null;
   const snap = prices.from === 'simulator' && !feed.hold ? loadMarketSnapshot() : null;
-  if (feed.hold) log(ON_HOLD, 'err');
+  if (feed.hold) log(feed.holdReason, 'err');
   else if (first) useBroker(first);
   else if (link) feed.waitingFor = brokers;
   else if (prices.from === 'simulator') {
@@ -305,33 +307,15 @@ async function main(): Promise<void> {
     log(`Market history restored (${sim.candles.EURUSD.H1.length} hourly bars). Simulating the ${behind.toFixed(1)} hours the bot was off...`);
     sim.advanceTo(Date.now(), () => engine.onTick());
   }
-  /** Copies paper trades to the OANDA practice account. Only there when that is switched on. */
-  let mirror = null as OandaMirror | null;
-  const startMirror = async () => {
-    if (!oanda || mirror) return;
-    if (!flag(env.NEONFX_OANDA_TRADE, false)) {
-      log('OANDA order mirroring OFF (prices only). Set NEONFX_OANDA_TRADE=on to copy trades to the practice account');
-      return;
-    }
-    const m = new OandaMirror(
-      oanda.client,
-      oanda.account,
-      saved.mirror ?? freshMirrorState(),
-      engine,
-      feed.mid,
-      Math.max(1, Number(env.NEONFX_OANDA_MAX_UNITS) || 100_000),
-      (msg, important) => {
-        log(msg, important ? 'err' : 'info');
-        if (important) notifier.send(`NEONFX · ${msg}`, 'broker', true);
-      },
-    );
-    mirror = m;
-    await m.refreshAccount();
-    log(`OANDA order mirroring ON: account ${m.currency} NAV ${m.nav ?? '?'}`, 'ok');
-    setInterval(() => void m.syncStops(), 15_000);
-    setInterval(() => void m.refreshAccount(), 60_000);
+  // Nothing is ever sent to a broker but a question for data (see bot/oanda.ts and bot/ctrader.ts).
+  const tell = (msg: string) => {
+    log(msg, 'warn');
+    notifier.send(`NEONFX · ${msg}`, 'broker', true);
   };
-  if (first) await startMirror();
+  if (flag(env.NEONFX_OANDA_TRADE, false)) tell('NEONFX_OANDA_TRADE is ignored: NEONFX never sends an order, a close or another stop to a broker');
+  const copied = feed.hold ? 0 : Object.keys(saved.mirror?.trades ?? {}).length;
+  if (copied === 1) tell('1 practice trade that was copied before may still be open at OANDA. NEONFX does not touch it: check it there by hand');
+  else if (copied) tell(`${copied} practice trades that were copied before may still be open at OANDA. NEONFX does not touch them: check them there by hand`);
   const apState = parseAutopilotState(saved.autopilot) ?? freshAutopilotState();
   // Auto-trading is locked ON unless NEONFX_AUTO_LOCK=off: the bot is meant to trade 24/7.
   const AUTO_LOCK = flag(env.NEONFX_AUTO_LOCK, true);
@@ -483,7 +467,6 @@ async function main(): Promise<void> {
       notifier.send(`NEONFX · Connected after ${link.attempts} attempts: ${feed.label}. The bot goes on.`, 'broker', true);
       refreshData();
       withPrices();
-      void startMirror();
     });
   // A restart must look like a change to a terminal that is already open.
   const notesBase = Date.now();
@@ -497,14 +480,12 @@ async function main(): Promise<void> {
       const msg = `FILLED #${p.id} ${p.side.toUpperCase()} ${unitsToLots(p.units)} ${displaySymbol(p.symbol)} @ ${p.entry} SL ${p.sl ?? '-'} TP ${p.tp ?? '-'}`;
       log(msg, 'ok');
       notifier.send(`NEONFX · ${msg}`, 'fill', false);
-      if (mirror) void mirror.onOpen(p);
     } else if (e.type === 'close') {
       const t = e.trade;
       const msg = `CLOSED #${t.positionId} ${displaySymbol(t.symbol)} ${moneySigned(t.net)} (${t.r === null ? '-' : t.r.toFixed(2) + 'R'}) · ${t.reason}`;
       log(msg, t.net >= 0 ? 'ok' : 'warn');
       notifier.send(`NEONFX · ${msg}`, 'close', t.reason === 'stopout');
       autopilot.onClose(t);
-      if (mirror) void mirror.onClose(t);
     } else if (e.type === 'guard-lock') {
       log(`RISK GUARD LOCK: ${e.reason}`, 'err');
       notifier.send(`NEONFX · Risk guard locked trading: ${e.reason}`, 'guard', true);
@@ -555,6 +536,7 @@ async function main(): Promise<void> {
 
   // ---- persistence
   let saveError = stateFile.error;
+  let copyError = '';
   function persist(): void {
     const data: Saved = {
       // Also what this version does not know.
@@ -563,8 +545,6 @@ async function main(): Promise<void> {
       account: engine.state,
       autopilot: autopilot.state,
       market: { t: feed.time, rates: sim ? sim.snapshotRates() : (saved.market?.rates ?? null) },
-      // Without a connection the links to the practice trades are kept as they were.
-      mirror: mirror?.state ?? saved.mirror,
       lab: { ...saved.lab, hof: [...hofToSave, ...otherRules], stats: { ...saved.lab?.stats, ...labStats } },
       equity: equityLog,
       report,
@@ -572,9 +552,13 @@ async function main(): Promise<void> {
     stateFile.save(data);
     if (stateFile.held && !feed.hold) {
       feed.hold = true;
-      if (mirror) mirror.paused = true;
       link?.stop();
-      log(ON_HOLD, 'err');
+      log(feed.holdReason, 'err');
+    }
+    if (stateFile.copyError !== copyError) {
+      copyError = stateFile.copyError;
+      log(copyError || 'The good copy is renewed again', copyError ? 'err' : 'ok');
+      if (copyError) notifier.send(`NEONFX · ${copyError}`, 'state', true);
     }
     if (stateFile.error === saveError) return;
     saveError = stateFile.error;
@@ -644,16 +628,16 @@ async function main(): Promise<void> {
     oanda
       ? {
           connected: oanda.market.online,
-          label: `practice ${maskId(oanda.account)} · ${mirror ? 'mirroring trades' : 'prices only'}`,
-          mirror: !!mirror,
-          nav: mirror?.nav ?? null,
-          openTrades: mirror?.openTrades ?? 0,
-          error: oanda.market.error || mirror?.error || '',
+          label: `practice ${maskId(oanda.account)} · prices only`,
+          mirror: false,
+          nav: null,
+          openTrades: 0,
+          error: oanda.market.error,
         }
       : ctrader
         ? { connected: ctrader.online, label: `${ctrader.label} · prices only`, mirror: false, nav: null, openTrades: 0, error: ctrader.error }
         : brokers
-          ? { connected: false, label: `${brokers}: not connected`, mirror: false, nav: null, openTrades: 0, error: link?.error ?? ON_HOLD }
+          ? { connected: false, label: `${brokers}: not connected`, mirror: false, nav: null, openTrades: 0, error: link?.error ?? feed.holdReason }
           : null;
   const health = () => {
     const b = brokerStatus();
@@ -692,7 +676,7 @@ async function main(): Promise<void> {
         locked: engine.state.guard.enabled && engine.state.day.locked ? engine.state.day.lockReason : '',
         risk: engine.openRisk(),
       },
-      save: { at: stateFile.savedAt, error: stateFile.error, problem: loaded.problem },
+      save: { at: stateFile.savedAt, error: stateFile.error, problem: [loaded.problem, stateFile.copyError].filter(Boolean).join('. ') },
     });
     return { state: worst(items), items };
   };
@@ -842,7 +826,7 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
   };
   const access = loadOrCreateToken(DATA, env.NEONFX_TOKEN);
   const control = (c: BotControl) => {
-    if (blocked()) return log(`Request from the terminal ignored. ${ON_HOLD}`, 'warn');
+    if (blocked()) return log(`Request from the terminal ignored. ${feed.holdReason}`, 'warn');
     if (c.auto === false && AUTO_LOCK) {
       log('Request to switch the autopilot OFF ignored: auto-trading is locked on (NEONFX_AUTO_LOCK)', 'warn');
     } else if (c.auto !== undefined && c.auto !== apState.config.enabled) {
@@ -920,7 +904,7 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
   };
   const res = (r: { ok: boolean; error?: string }): EngineOpResult => (r.ok ? { ok: true } : { ok: false, error: r.error ?? 'Rejected' });
   const engineOp = (op: EngineOp): EngineOpResult => {
-    if (blocked()) return { ok: false, error: ON_HOLD };
+    if (blocked()) return { ok: false, error: feed.holdReason };
     let out: EngineOpResult;
     switch (op.op) {
       case 'submit':
@@ -977,10 +961,14 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
     log(feed.hold ? `${sig}: stopping, without saving anything` : `${sig}: saving state and stopping`);
     persist();
     saveMarket();
+    // From here on nothing is traded or saved any more, so the next bot may use the files at once.
+    const held = feed.hold;
+    feed.hold = true;
+    stateFile.release();
     link?.stop();
     oanda?.market.stop();
     ctrader?.stop();
-    const ending = feed.hold ? `Nothing was saved: the bot was waiting for its owner.${stateFile.lost ? ` ${stateFile.error}` : ''}` : `Equity ${money(engine.metrics().equity)}. ${stateFile.error ? `State NOT saved: ${stateFile.error}` : 'State saved.'}`;
+    const ending = held ? `Nothing was saved: the bot was waiting for its owner.${stateFile.lost ? ` ${stateFile.error}` : ''}` : `Equity ${money(engine.metrics().equity)}. ${stateFile.error ? `State NOT saved: ${stateFile.error}` : 'State saved.'}`;
     notifier.send(`NEONFX bot stopped (${sig}). ${ending}`, 'stop', true);
     await notifier.flush(8000);
     process.exit(0);
@@ -991,6 +979,8 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
     log(`Crash: ${e.stack ?? e.message}`, 'err');
     persist();
     saveMarket();
+    feed.hold = true;
+    stateFile.release();
     notifier.send(`NEONFX bot CRASHED: ${e.message}. It will restart if run under Docker or a service manager.`, 'crash', true);
     void notifier.flush(4000).finally(() => process.exit(1));
   });

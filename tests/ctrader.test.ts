@@ -3,6 +3,7 @@ import {
   CTraderClient,
   CTraderError,
   CTraderMarket,
+  MAY_SEND,
   normalizeBrokerSymbol,
   PT,
   resolveCtraderUrl,
@@ -69,6 +70,21 @@ describe('cTrader helpers', () => {
     await expect(c.request(PT.APP_AUTH_REQ, { clientId: 'id', clientSecret: 'nope' })).rejects.toMatchObject({ code: 'CH_CLIENT_AUTH_FAILURE' });
     await expect(c.request(PT.APP_AUTH_REQ, { clientId: 'id', clientSecret: 'secret' })).resolves.toEqual({});
     c.close();
+  });
+
+  it('never sends an order, a close, a cancel or a stop change, whatever it is asked: those never leave this computer', async () => {
+    const fake = new FakeCtrader();
+    const c = new CTraderClient('ws://127.0.0.1:1', fake.factory);
+    await c.connect();
+    const sent = fake.received.length;
+    // ProtoOANewOrderReq, ProtoOACancelOrderReq, ProtoOAAmendOrderReq, ProtoOAAmendPositionSLTPReq, ProtoOAClosePositionReq, and one that does not exist.
+    for (const order of [2106, 2108, 2109, 2110, 2111, 2999]) {
+      await expect(c.request(order, { ctidTraderAccountId: 1, symbolId: 1, orderType: 1, tradeSide: 1, volume: 100_000 })).rejects.toMatchObject({ code: 'NOT_ALLOWED' });
+    }
+    expect(fake.received.length).toBe(sent);
+    c.close();
+    // Only what logs in and asks for accounts, symbols, prices and bars.
+    expect([...MAY_SEND].sort()).toEqual([PT.HEARTBEAT, PT.APP_AUTH_REQ, PT.ACCOUNT_AUTH_REQ, PT.SYMBOLS_LIST_REQ, PT.SYMBOL_BY_ID_REQ, PT.SUBSCRIBE_SPOTS_REQ, PT.TRENDBARS_REQ, PT.ACCOUNT_LIST_REQ, PT.REFRESH_TOKEN_REQ].sort());
   });
 });
 

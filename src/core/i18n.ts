@@ -784,6 +784,12 @@ const RULES: Rule[] = [
     `De bot staat op pauze: er is geen broker ingesteld. Stel er een in, of sta nagemaakte koersen toe met NEONFX_SIMULATOR=on${more ? '. Tot dan opent en sluit er niets en wachten open posities' : ''}`],
   [/^The bot is paused: it is not clear which saved account is the right one, so it waits for its owner$/, () =>
     'De bot staat op pauze: het is niet duidelijk welke bewaarde rekening de juiste is, dus hij wacht op zijn eigenaar'],
+  [/^NEONFX_OANDA_TRADE is ignored: NEONFX never sends an order, a close or another stop to a broker$/, () =>
+    'NEONFX_OANDA_TRADE wordt genegeerd: NEONFX stuurt nooit een order, sluiting of andere stop naar een broker'],
+  [/^1 practice trade that was copied before may still be open at OANDA\. NEONFX does not touch it: check it there by hand$/, () =>
+    '1 oefentrade die eerder is gekopieerd, staat misschien nog open bij OANDA. NEONFX doet daar niets mee: controleer die daar zelf'],
+  [/^(\d+) practice trades that were copied before may still be open at OANDA\. NEONFX does not touch them: check them there by hand$/, (n) =>
+    `${n} oefentrades die eerder zijn gekopieerd, staan misschien nog open bij OANDA. NEONFX doet daar niets mee: controleer ze daar zelf`],
   [/^PAUSED · waiting for its owner$/, () => 'GEPAUZEERD · wacht op de eigenaar'],
   [/^PAUSED · no broker is set up$/, () => 'GEPAUZEERD · geen broker ingesteld'],
   [/^The simulator is on \(NEONFX_SIMULATOR\): this paper account now trades on made-up prices$/, () => 'De simulator staat aan (NEONFX_SIMULATOR): deze papieren rekening handelt nu op nagemaakte koersen'],
@@ -794,13 +800,30 @@ const RULES: Rule[] = [
   [/^No new prices from (.+): trading waits until they return$/, (b) => `Geen nieuwe koersen van ${b}: handelen wacht tot ze terug zijn`],
   [/^(.+) unavailable: (.+)\. The bot is paused: no prices and no trades, and open positions wait\. It tries again in (\d+) min$/, (b, e, n) => `${b} niet bereikbaar: ${e}. De bot staat op pauze: geen koersen en geen trades, en open posities wachten. Over ${n} min probeert hij het opnieuw`],
   [/^Connected after (\d+) attempts: (.+)\. The bot goes on\.$/, (n, l) => `Verbonden na ${n} pogingen: ${l}. De bot gaat verder.`],
-  [/^(It is not clear .+ the right one|\S+ was changed by something else .+), so nothing is traded or saved\. (.+?)(?:\. Not the same in each: ([\w, ]+))?(?:\. Kept as ([^ ]+(?:, [^ ]+)*))?\. Stop the bot, move each file that should not be used to another folder, and start it again$/, (why, files, parts, kept) =>
+  // Who owns the data folder (bot/stateFile.ts, own).
+  [/^The bot is paused: another NEONFX bot uses this data folder, so this one does nothing until it is started again$/, () =>
+    'De bot staat op pauze: een andere NEONFX-bot gebruikt deze datamap, dus deze doet niets tot hij opnieuw is gestart'],
+  [/^Another NEONFX bot uses this data folder \((.+)\), so this one does nothing: it does not trade, it does not save and it writes over nothing\. Stop one of them\. Start this one again only after the other one has stopped$/, (who) =>
+    `Een andere NEONFX-bot gebruikt deze datamap (${tr(who)}), dus deze doet niets: hij handelt niet, slaat niets op en schrijft nergens overheen. Stop een van beide. Start deze pas opnieuw als de andere gestopt is`],
+  [/^A bot that used this data folder stopped without giving it back \((.+?)\)\. This bot uses it now, and compares the files as after a power cut(?:\. (.+))?$/, (who, rest) =>
+    `Een bot die deze datamap gebruikte, is gestopt zonder hem vrij te geven (${tr(who)}). Deze bot gebruikt hem nu en vergelijkt de bestanden zoals na een stroomstoring${rest ? `. ${tr(rest)}` : ''}`],
+  [/^(\S+\.lock-\d+), started (\S+) by process (\S+) on (.+)$/, (lock, at, pid, host) => `${lock}, gestart ${at} door proces ${pid} op ${host}`],
+  [/^Another bot has taken over this data folder \((\S+) is newer than (\S+) of this bot\)$/, (newer, mine) => `Een andere bot heeft deze datamap overgenomen (${newer} is nieuwer dan ${mine} van deze bot)`],
+  [/^The lock of this bot \((\S+)\) is gone or was given back: another bot may use this data folder$/, (mine) => `Het slot van deze bot (${mine}) is weg of vrijgegeven: een andere bot kan deze datamap gebruiken`],
+  [/^The bot can't claim this data folder, so it does nothing \((\S+\.lock-\d+) is the last lock there can be: remove the locks of runs that have stopped\)$/, (lock) =>
+    `De bot kan deze datamap niet in gebruik nemen, dus hij doet niets (${lock} is het laatst mogelijke slot: verwijder de sloten van bots die gestopt zijn)`],
+  [/^The bot can't claim this data folder, so it does nothing \((.+)\)$/, (e) => `De bot kan deze datamap niet in gebruik nemen, dus hij doet niets (${e})`],
+  [/^Other NEONFX bots keep starting on this data folder, so this one does nothing$/, () => 'Er starten steeds andere NEONFX-bots op deze datamap, dus deze doet niets'],
+  [/^(It is not clear .+ the right one|\S+ was changed by something else .+|\S+ does not hold what was written to it|\S+ can't be read any more|Another bot has taken over this data folder \(.+?\)|The lock of this bot \(\S+\) is gone or was given back: another bot may use this data folder), so nothing is traded or saved\. (.+?)(?:\. Not the same in each: ([\w, ]+))?(?:\. Kept as ([^ ]+(?:, [^ ]+)*))?\. Stop the bot, move each file that should not be used to another folder, and start it again$/, (why, files, parts, kept) =>
     `${tr(why)}, dus er wordt niet gehandeld en niets opgeslagen. ${files.split('; ').map(tr).join('; ')}${parts ? `. Niet overal gelijk: ${parts.split(', ').map((p) => STATE_PARTS_NL[p] ?? p).join(', ')}` : ''}${kept ? `. Bewaard als ${kept}` : ''}. Stop de bot, verplaats elk bestand dat niet gebruikt moet worden naar een andere map en start hem opnieuw`],
-  [/^(\S+ was changed by something else .+), so nothing is traded or saved\. What this bot had not saved yet could not be kept either: (.+)$/, (why, e) =>
+  [/^(\S+ was changed by something else .+|\S+ does not hold what was written to it|\S+ can't be read any more|Another bot has taken over this data folder \(.+?\)|The lock of this bot \(\S+\) is gone or was given back: another bot may use this data folder), so nothing is traded or saved\. What this bot had not saved yet could not be kept either: (.+)$/, (why, e) =>
     `${tr(why)}, dus er wordt niet gehandeld en niets opgeslagen. Ook wat deze bot nog niet had opgeslagen, kon niet worden bewaard: ${e}`],
   [/^It is not clear which saved account is the right one$/, () => 'Het is niet duidelijk welke bewaarde rekening de juiste is'],
-  [/^(\S+\.json) was changed by something else while the bot was running$/, (f) => `${f} is door iets anders gewijzigd terwijl de bot draaide`],
-  [/^(\S+\.(?:json|tmp)): saved (\S+?)(?:, (balance .+))?$/, (f, at, figures) => `${f}: opgeslagen ${at}${figures ? `, ${tr(figures)}` : ''}`],
+  [/^(\S+\.(?:json|tmp)) was changed by something else while the bot was running$/, (f) => `${f} is door iets anders toegevoegd of gewijzigd terwijl de bot draaide`],
+  [/^(\S+\.(?:json|tmp)) can't be read any more$/, (f) => `${f} is niet meer te lezen`],
+  [/^(\S+\.json) does not hold what was written to it$/, (f) => `in ${f} staat niet wat is weggeschreven`],
+  [/^(?:(.+)\. )?The good copy can't be renewed: (.+)$/, (w, e) => `${w ? `${tr(w)}. ` : ''}De goede kopie kan niet worden vernieuwd: ${e}`],
+  [/^(\S+\.(?:json|tmp)): saved (\S+?|an unknown time)(?:, (balance .+))?$/, (f, at, figures) => `${f}: opgeslagen ${at === 'an unknown time' ? 'op een onbekend moment' : at}${figures ? `, ${tr(figures)}` : ''}`],
   [/^balance (\S+), (\d+) closed trades, (\d+) open positions, (\d+) waiting orders, next number (\d+)(?:, (.+))?$/, (b, t, p, o, n, more) =>
     `saldo ${b}, ${t} gesloten trades, ${p} open posities, ${o} wachtende orders, volgend nummer ${n}${more ? `, ${tr(more)}` : ''}`],
   [/^(\d+) strategies, (\d+) earlier ones, (\d+) lessons, (\d+) benched for good(?:, (\d+) rules on the leaderboard, (\d+) tested)?$/, (d, r, l, b, rules, tested) =>

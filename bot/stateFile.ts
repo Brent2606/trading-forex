@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { parseState, type AccountState } from '../src/core/account';
@@ -40,18 +41,40 @@ export interface LoadedState<T> {
   problem: string;
 }
 
-type Usable<T> = { kind: 'state'; source: string; text: string; data: Partial<T>; account: AccountState | null; line: Line };
+type Usable<T> = { kind: 'state'; source: string; bytes: Buffer; text: string; data: Partial<T>; account: AccountState | null; line: Line };
 /** `account` and `line`: those in a damaged file, when they at least can be read. They prove nothing for it. */
-type Damaged = { kind: 'damaged'; source: string; text: string; why: string; account: AccountState | null; line: Line | null };
+type Damaged = { kind: 'damaged'; source: string; bytes: Buffer; why: string; account: AccountState | null; line: Line | null };
 type Content<T> = Usable<T> | Damaged | { kind: 'missing'; source: string } | { kind: 'unreadable'; source: string; why: string };
+
+/**
+ * Who may use the files: at most one run of the bot at a time (see StateFile.own). `wait` is how
+ * long (ms) the lock of another run has to stay the same before it counts as left behind, `beat`
+ * how often (ms) a run shows that it is alive. `wait` has to be many times `beat`: a run that
+ * shows nothing for that long is taken for stopped. The bot uses 20 s and 1 s.
+ */
+export interface Ownership {
+  wait: number;
+  beat: number;
+}
+
+/** The highest number of a lock: one more would not be read back as a lock. */
+const MAX_LOCK = 999_999_999_999_999;
 
 /** In the name of what a bot had not saved yet when something else had written the state file. */
 const UNSAVED = 'unsaved';
 /** How many runs a state remembers. Only files of the last few are ever compared. */
 const LINE_CAP = 200;
 
+/** The end of the name of a write that is not finished, or only missed its name. It names the run, except in older versions. */
+const UNFINISHED = /(\.[0-9a-f]{16})?\.tmp$/;
+
+/** After so many looks in a row (see changed) at which a file can't be read, it is no longer a moment without an answer. */
+const BLIND_LOOKS = 10;
+
 const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const sha256 = (content: string | Buffer) => createHash('sha256').update(content).digest('hex');
+
+const same = (a: Buffer | null, b: Buffer | null) => a === b || (!!a && !!b && a.equals(b));
 
 /** Adds the checksum to a saved state, as its last field. */
 const seal = (json: string) => `${json.slice(0, -1)},"sum":"${sha256(json)}"}`;
@@ -116,8 +139,8 @@ function covers<T extends Stored>(a: Usable<T>, b: Content<T>): boolean {
 
 /**
  * The bot's state on disk: the account, the strategies and the leaderboard. There is the state
- * file, a good copy of an earlier moment, after a power cut maybe a write that was finished and
- * only missed its name, and after a conflict (see there) what one of two bots had not saved yet.
+ * file, a good copy of an earlier moment, after a power cut maybe writes that were finished and
+ * only missed their name, and after a conflict (see there) what a bot had not saved yet.
  *
  * The bot only goes on with one of them when that one provably holds everything of the others
  * (see covers). Usually that is the state file. When it is another one, because the file is
@@ -131,28 +154,54 @@ function covers<T extends Stored>(a: Usable<T>, b: Content<T>): boolean {
  * until the restored state is in the state file itself. The state is also looked at before it is
  * written: one that the bot could not load again never replaces a good file.
  *
- * It only ever writes over what it has read or written itself. When something else has changed
- * the state file, it becomes unclear as well, also while the bot runs (see changed).
+ * While it runs, it knows what each of those files holds, byte by byte. Every write first gets a
+ * name that only this run uses, so it never goes over a write of something else. It only takes
+ * the place of a file that still holds what is known. When something else has added or changed
+ * one of those files, that is never written over, and it becomes unclear as well, unless all of
+ * it is provably in the state of this run (see foreign).
  */
 export class StateFile<T extends Stored> {
   /** When the state was last written (0 = not yet), and why the last attempt failed ('' = it did not). */
   savedAt = 0;
   error = '';
+  /** Why the copy could not be renewed ('' = it could, or there was no need to). */
+  copyError = '';
   /** It is unclear which state is right: nothing may be traded, and none is written. */
   held = false;
   readonly copy: string;
   private copiedAt = 0;
   /** The newest time in a state, read or saved. */
   private newest = 0;
-  /** What the state file and the copy hold, as far as this bot has read or written it (null = there is none). */
-  private known: string | null = null;
-  private knownCopy: string | null = null;
+  /** What each file that may hold a state is known to hold: what this run has read or written. One that is not here is not there. */
+  private readonly known = new Map<string, Buffer>();
+  /** What this run went on with, or has saved last. */
+  private mine: Usable<T> | null = null;
+  /** These were compared at the start, and are in the state that was used. They get the name under which they are kept. */
+  private compared: { source: string; what: string }[] = [];
   /** What this run went on with, its own name, and how many times it has tried to save. */
   private line: Line = [];
   private readonly run = randomBytes(8).toString('hex');
   private saves = 0;
-  /** On hold, and this is what this bot had not saved yet and still has to keep. */
-  private unkept = '';
+  /** At how many looks in a row a file could not be read, and which one that was. */
+  private blind = 0;
+  private blindTo = '';
+  /** The lock of this run (see own), '' when it has none, and whether it has given the files back. */
+  private lock = '';
+  private given = false;
+  private beating: ReturnType<typeof setInterval> | null = null;
+  /** The time its lock shows: one second more at each beat, so it changes without a clock (see beat). */
+  private beatAt = 0;
+  /** Why this run may not use the files any more ('' = it may). */
+  private ousted = '';
+  /** Another run uses the files: this one never did, and never looks at them again. */
+  private refusedBy = false;
+  get refused(): boolean {
+    return this.refusedBy;
+  }
+  /** Said once when this run took over from one that stopped without giving the files back. */
+  private tookOver = '';
+  /** On hold because of this file, and this state of the bot itself still has to be kept. */
+  private pending: { source: string; mine: Buffer; what: string } | null = null;
 
   constructor(
     readonly file: string,
@@ -163,66 +212,292 @@ export class StateFile<T extends Stored> {
     private readonly now: () => number = Date.now,
     /** A state in a few figures, for its owner to choose by. */
     private readonly summary: (data: Partial<T>) => string = ({ account }) => ((a) => (a ? accountSummary(a) : ''))(parseState(account)),
+    /**
+     * Null: no lock, as in the tests of what is in the files. The bot always has one, so a second
+     * bot on the same files does nothing (see own).
+     */
+    private readonly ownership: Ownership | null = null,
   ) {
     this.copy = file.replace(/(\.json)?$/, '.good.json');
   }
 
   load(): LoadedState<T> {
+    // Before anything is read for good or written: is this run the only one?
+    const refused = this.ownership ? this.own(this.ownership) : '';
+    if (refused) {
+      this.held = true;
+      this.refusedBy = true;
+      this.error = refused;
+      const shown = this.read(this.file);
+      return { data: shown.kind === 'state' ? shown.data : {}, from: 'unclear', problem: refused };
+    }
     const found = this.look();
     const [main, ...others] = found;
-    [this.known, this.knownCopy] = found.map((f) => ('text' in f ? f.text : null));
+    for (const f of found) if ('bytes' in f) this.known.set(f.source, f.bytes);
     const states = found.filter((f): f is Usable<T> => f.kind === 'state');
     this.newest = Math.max(0, ...states.map((f) => savedAt(f.data)).filter((t) => t > 0));
     const best = states.find((a) => found.every((b) => covers(a, b)));
     // What can't be read may be fine, and newer. What is damaged may be all that is left of an account.
     if (!best && found.some((f) => f.kind === 'unreadable' || f.kind === 'state' || (f.kind === 'damaged' && f.account))) return this.hold(found);
 
-    const damaged = (list: readonly Content<T>[]) => list.flatMap((f) => (f.kind === 'damaged' ? [`${basename(f.source)} can't be used (${f.why}); it is kept as ${this.setAside(f.source)}`] : []));
+    const damaged = (list: readonly Content<T>[]) => list.flatMap((f) => (f.kind === 'damaged' ? [`${basename(f.source)} can't be used (${f.why}); it is kept as ${this.setAside(f)}`] : []));
     // What it goes on with, and before that what only has the same content: that is in it as well.
+    if (best) this.mine = best;
+    this.compared = found.slice(2).flatMap((f) => (f === best || !('bytes' in f) ? [] : [{ source: f.source, what: f.kind === 'state' ? 'original' : 'unreadable' }]));
     if (best) this.line = [...states.filter((f) => f !== best && !madeFrom(best.line, f.line)).map((f) => f.line[f.line.length - 1]), ...best.line].slice(-LINE_CAP);
     if (best === main) {
-      const problem = damaged(others).join('. ');
-      this.settle(found, best);
-      this.keepCopy(best.text);
-      return { data: best.data, from: 'file', problem };
+      const problem = [this.tookOver, ...damaged(others)].filter(Boolean).join('. ');
+      this.keepCopy(best);
+      return this.held ? { data: best.data, from: 'unclear', problem: this.error } : { data: best.data, from: 'file', problem };
     }
     const problems = [
       main.kind === 'damaged'
-        ? `The saved state can't be used (${main.why}); it is kept as ${this.setAside(this.file)}`
+        ? `The saved state can't be used (${main.why}); it is kept as ${this.setAside(main)}`
         : main.kind === 'state' && best
-          ? `The saved state of ${this.when(main)} is older than ${basename(best.source)} of ${this.when(best)}; it is kept as ${this.setAside(this.file, 'original')}`
+          ? `The saved state of ${this.when(main)} is older than ${basename(best.source)} of ${this.when(best)}; it is kept as ${this.setAside(main, 'original')}`
           : 'The saved state is missing',
       ...damaged(others),
     ];
     if (best) {
-      problems.push(`Restored from ${basename(best.source)} of ${this.when(best)}, kept as ${this.setAside(best.source, 'original')}: what happened after that is not in it`);
-      for (const f of others) if (f.kind === 'state' && f !== best) problems.push(`${basename(f.source)} is not used; it is kept as ${this.setAside(f.source, 'original')}`);
-      // Under its own name the next write would go over it.
-      if (best.source !== this.copy) {
-        renameSync(best.source, this.copy);
-        this.knownCopy = best.text;
+      problems.push(`Restored from ${basename(best.source)} of ${this.when(best)}, kept as ${this.setAside(best, 'original')}: what happened after that is not in it`);
+      for (const f of others) if (f.kind === 'state' && f !== best) problems.push(`${basename(f.source)} is not used; it is kept as ${this.setAside(f, 'original')}`);
+      if (best.source !== this.copy && !this.replace(best.source, this.copy, best.bytes)) {
+        this.conflict(this.copy, best.bytes);
+        return { data: best.data, from: 'unclear', problem: this.error };
       }
-      this.settle(found, best);
       this.copiedAt = this.now();
-      return { data: best.data, from: 'copy', problem: problems.join('. ') };
+      return { data: best.data, from: 'copy', problem: [this.tookOver, ...problems].filter(Boolean).join('. ') };
     }
     // Without anything that was kept this is simply the first start.
     const kept = this.kept();
-    if (!kept.length) return { data: {}, from: 'new', problem: '' };
-    return { data: {}, from: 'new', problem: `${problems.join('. ')}. There is no good copy, so this is a new start. Kept here: ${kept.join(', ')}` };
+    if (!kept.length) return { data: {}, from: 'new', problem: this.tookOver };
+    return { data: {}, from: 'new', problem: [this.tookOver, `${problems.join('. ')}. There is no good copy, so this is a new start. Kept here: ${kept.join(', ')}`].filter(Boolean).join('. ') };
   }
 
   /**
-   * Whether something else has changed the state file since this bot last read or wrote it, such
-   * as its owner or a second bot. Then nothing may be traded: the next save() keeps both states
-   * and waits for the owner. A file that is gone is no state, and is simply written again.
+   * Whether something else has added or changed a file that may hold a state, such as its owner
+   * with a backup or a second bot. Then nothing may be traded: the next save() keeps everything
+   * and waits for the owner. A file that is gone holds no state: when needed it is written again.
+   *
+   * One that can't be read is never written over. For a moment that can be a problem of the
+   * disk, and a save then says why it fails. When it lasts, it is not known what is there.
    */
   changed(): boolean {
+    if (this.given || this.refusedBy) return false;
     try {
-      const there = this.textOf(this.file);
-      return there !== null && there !== this.known;
+      const found = this.foreign(true) !== '';
+      this.blind = 0;
+      return found;
     } catch {
-      return false; // it can't be written over either, and the next save says why
+      return ++this.blind >= BLIND_LOOKS;
+    }
+  }
+
+  /**
+   * The first file with something that this run has not read or written and that is not provably
+   * in its own state, or ''. An earlier moment of that state is, and is kept as it is before it
+   * counts as known. Anything else may be a state that is needed, also when it can't be used
+   * (yet): it may still be being written. For the state file itself, any change counts.
+   *
+   * Throws when there is none, but a file can't be read and so can't be compared. Then nothing
+   * may be written over. Next to a copy that can't be read (and not `withCopy`), the state itself
+   * can still be saved.
+   */
+  private foreign(withCopy = false): string {
+    let failed: unknown = null;
+    // First of all: this run still is the one that may use the files.
+    if (this.lock && !this.owner()) return this.lock;
+    // The state file last: it is the one that is written over next.
+    for (const source of this.sources().reverse()) {
+      if (source.endsWith(`.${this.run}.tmp`)) continue; // only this run writes there
+      try {
+        const bytes = this.bytesOf(source);
+        if (same(bytes, this.known.get(source) ?? null)) continue;
+        if (bytes) {
+          const f = this.read(source, bytes);
+          if (source === this.file || f.kind !== 'state' || !this.mine || !replaces(this.mine, f)) return source;
+          if (!same(bytes, this.mine.bytes)) this.keep(source, 'original', bytes);
+          this.known.set(source, bytes);
+        } else this.known.delete(source);
+      } catch (e) {
+        if (!withCopy && source.startsWith(this.copy)) continue;
+        failed ??= e;
+        this.blindTo = source;
+      }
+    }
+    if (failed) throw failed;
+    return '';
+  }
+
+  /**
+   * Makes this run the one that may use the files, or says why it can't be.
+   *
+   * Each run that uses them has a lock of its own: a file with a number, which is made only when
+   * there is none with that number yet. So of two runs that start at the same moment, one gets
+   * it. A run that uses the files touches its lock all the time. When the newest lock is not
+   * given back and keeps changing, another run uses the files: then this one does nothing at
+   * all. When it stays the same for `wait`, that run has stopped without giving it back (after a
+   * crash or a power cut), and this one takes the next number. A lock is never taken away or
+   * written over for this: what is left of it is only removed once this run has its own.
+   *
+   * Nothing here goes by a process number or a clock: in a container each bot can have the same
+   * number, and clocks can be set. A run that was only frozen, and wakes up after its lock was
+   * taken over, sees a newer number before it writes anything (see owner).
+   */
+  private own({ wait, beat }: Ownership): string {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      this.tookOver = '';
+      const newest = this.locks().at(-1);
+      if (newest && !newest.given) {
+        const was = this.markOf(newest.name);
+        if (was && this.alive(newest.name, was, wait)) {
+          return `Another NEONFX bot uses this data folder (${this.lockInfo(newest.name)}), so this one does nothing: it does not trade, it does not save and it writes over nothing. Stop one of them. Start this one again only after the other one has stopped`;
+        }
+        // Only when it stood still all that time: one that was given back meanwhile is no takeover.
+        if (was && this.markOf(newest.name) === was) this.tookOver = `A bot that used this data folder stopped without giving it back (${this.lockInfo(newest.name)}). This bot uses it now, and compares the files as after a power cut`;
+      }
+      const number = (newest?.number ?? 0) + 1;
+      if (number > MAX_LOCK) return `The bot can't claim this data folder, so it does nothing (${newest?.name} is the last lock there can be: remove the locks of runs that have stopped)`;
+      const name = this.lockName(number);
+      let fd: number;
+      try {
+        fd = openSync(name, 'wx');
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'EEXIST') continue; // another run was just faster
+        return `The bot can't claim this data folder, so it does nothing (${reason(e)})`;
+      }
+      try {
+        try {
+          writeFileSync(fd, JSON.stringify({ run: this.run, process: process.pid, host: hostname(), started: new Date().toISOString() }));
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+      } catch (e) {
+        // Only this run made it, a moment ago: the next run need not wait for it.
+        rmSync(name, { force: true });
+        return `The bot can't claim this data folder, so it does nothing (${reason(e)})`;
+      }
+      this.lock = name;
+      this.beatAt = Math.floor(Date.now() / 1000);
+      // What is left of earlier runs. Without effect on what is decided: only the newest counts.
+      for (const old of this.locks()) {
+        try {
+          if (old.number < number) rmSync(old.path, { force: true });
+        } catch {
+          /* Stays: it counts for nothing any more. */
+        }
+      }
+      if (beat > 0) {
+        this.beating = setInterval(() => this.beat(), beat);
+        this.beating.unref();
+      }
+      return '';
+    }
+    return 'Other NEONFX bots keep starting on this data folder, so this one does nothing';
+  }
+
+  /**
+   * Shows that this run is alive, by touching its lock (see own). Also on hold: the run is still
+   * there, and still keeps what it had not saved. Its time goes one second further at each beat,
+   * whatever the clock says, so a clock that is set back or stands still can't hide it.
+   */
+  beat(): void {
+    if (!this.lock || this.given) return;
+    try {
+      this.beatAt++;
+      utimesSync(this.lock, this.beatAt, this.beatAt);
+    } catch {
+      /* Gone: the next look at the files says so (see owner). */
+    }
+  }
+
+  /** Gives the files back, when this run stops: the next one can then start at once. After this nothing is saved. */
+  release(): void {
+    this.given = true;
+    if (this.beating) clearInterval(this.beating);
+    this.beating = null;
+    try {
+      // Only its own lock, and only while that still counts.
+      if (this.lock && this.owner()) renameSync(this.lock, `${this.lock}.given`);
+    } catch {
+      /* The next run then waits until it sees that nothing touches it any more. */
+    }
+  }
+
+  /**
+   * Whether this run still is the one that may use the files: its lock is there, and none is
+   * newer. Once it is not, it stays so, with the reason in `ousted`.
+   */
+  private owner(): boolean {
+    if (this.ousted) return false;
+    const all = this.locks();
+    const newest = all.at(-1);
+    if (newest && newest.path === this.lock) return true;
+    const mine = basename(this.lock);
+    const number = Number(mine.slice(mine.lastIndexOf('-') + 1));
+    this.ousted = newest && newest.number > number
+      ? `Another bot has taken over this data folder (${newest.name} is newer than ${mine} of this bot)`
+      : `The lock of this bot (${mine}) is gone or was given back: another bot may use this data folder`;
+    return false;
+  }
+
+  /** As owner(), but a folder that can't be read is no reason by itself. */
+  private stillOwner(): boolean {
+    try {
+      return this.owner();
+    } catch {
+      return !this.ousted;
+    }
+  }
+
+  /** All locks there are, oldest first. */
+  private locks(): { name: string; path: string; number: number; given: boolean }[] {
+    const dir = dirname(this.file);
+    const start = `${basename(this.file, '.json')}.lock-`;
+    return readdirSync(dir)
+      .flatMap((n) => {
+        const m = n.startsWith(start) ? /^([1-9]\d{0,14})(\.given)?$/.exec(n.slice(start.length)) : null;
+        return m ? [{ name: `${start}${m[1]}`, path: join(dir, n), number: Number(m[1]), given: !!m[2] }] : [];
+      })
+      .sort((a, b) => a.number - b.number);
+  }
+
+  private lockName(n: number): string {
+    return join(dirname(this.file), `${basename(this.file, '.json')}.lock-${n}`);
+  }
+
+  /** What changes when a lock is touched, made again or given back. Null when it is not there. */
+  private markOf(name: string): string | null {
+    try {
+      const s = statSync(join(dirname(this.file), name));
+      return `${s.ino} ${s.size} ${s.mtimeMs}`;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Whether the run of this lock shows within `wait` ms that it is alive. A lock that is gone is
+   * not. Counted in steps, not by the clock.
+   */
+  private alive(name: string, was: string, wait: number): boolean {
+    const sleep = new Int32Array(new SharedArrayBuffer(4));
+    for (let waited = 0; waited < wait; waited += 100) {
+      Atomics.wait(sleep, 0, 0, 100);
+      const now = this.markOf(name);
+      if (now !== was) return now !== null;
+    }
+    return false;
+  }
+
+  /** What a lock says about the run that made it, for its owner. */
+  private lockInfo(name: string): string {
+    try {
+      const l = JSON.parse(readFileSync(join(dirname(this.file), name), 'utf8')) as { process?: number; host?: string; started?: string };
+      return `${name}, started ${l.started ?? 'at an unknown time'} by process ${l.process ?? '?'} on ${l.host ?? '?'}`;
+    } catch {
+      return name;
     }
   }
 
@@ -237,12 +512,12 @@ export class StateFile<T extends Stored> {
       if (f.kind === 'unreadable') items.push(`${name} can't be read (${f.why})`);
       if (f.kind === 'damaged') {
         items.push(`${name} can't be used (${f.why})${f.account ? `, but the account in it is valid: ${accountSummary(f.account)}` : ''}`);
-        kept.push(basename(this.setAside(f.source)));
+        kept.push(basename(this.setAside(f)));
       }
       if (f.kind === 'state') {
         const figures = this.summary(f.data);
         items.push(`${name}: saved ${this.when(f)}${figures ? `, ${figures}` : ''}`);
-        kept.push(basename(this.setAside(f.source, 'original')));
+        kept.push(basename(this.setAside(f, 'original')));
       }
     }
     // Two states with the same account look the same, so it says what is not.
@@ -259,40 +534,65 @@ export class StateFile<T extends Stored> {
   }
 
   /**
-   * Something else has written the state file while the bot ran. It stays as it is. What this
-   * bot had not saved yet gets a name of its own, and the next start compares it with the other
-   * files. When that fails it is tried again with the next save.
+   * Something else has added or changed this file while the bot ran. It stays as it is, and so
+   * does everything else. The state of this bot gets a name of its own when it is nowhere else,
+   * and the next start compares it with the other files. When that fails it is tried again with
+   * the next save.
    */
-  private conflict(): void {
-    const why = `${basename(this.file)} was changed by something else while the bot was running`;
+  private conflict(source: string, mine: Buffer, what = 'was changed by something else while the bot was running'): void {
+    // When another bot has taken over, that is why, whatever file it showed first.
+    const why = this.lock && !this.stillOwner() ? this.ousted : `${basename(source)} ${what}`;
+    this.held = true;
+    this.pending = { source, mine, what };
+    const holds = (f: Content<T>) => 'bytes' in f && same(f.bytes, mine);
     try {
-      this.write(this.named(this.file, UNSAVED, this.unkept), this.unkept);
+      if (![this.file, this.copy].some((f) => holds(this.read(f)))) this.keep(this.file, UNSAVED, mine);
+      // These hold nothing but what is kept now, or an earlier moment of it.
+      for (const f of [this.file, this.copy]) rmSync(this.unnamed(f), { force: true });
       this.hold(this.look(), why);
-      this.unkept = '';
+      this.pending = null;
     } catch (e) {
       this.error = `${why}, so nothing is traded or saved. What this bot had not saved yet could not be kept either: ${reason(e)}`;
     }
   }
 
-  /** Those states are in the one that is used, so they stay as they are but are not compared again. */
-  private settle(found: readonly Content<T>[], best: Content<T>): void {
-    for (const f of found) if (f !== best && this.unsaved().includes(f.source)) renameSync(f.source, this.setAside(f.source, 'original'));
+  /** Gives what was compared at the start the name under which it is kept, once the state that holds it is saved. */
+  private settle(): void {
+    this.compared = this.compared.filter(({ source, what }) => {
+      try {
+        const bytes = this.bytesOf(source);
+        if (!bytes) return false;
+        renameSync(source, this.keep(source, what, bytes));
+        this.known.delete(source);
+        return false;
+      } catch {
+        return true; // it stays as it is, and is tried again with the next save
+      }
+    });
   }
 
   /** The time to show for a state: the one it was saved at, or else the one of its file. */
   private when(f: Usable<T>): string {
-    return new Date(savedAt(f.data) || statSync(f.source).mtimeMs).toISOString();
+    const at = savedAt(f.data) || ((): number => {
+      try {
+        return statSync(f.source).mtimeMs;
+      } catch {
+        return 0; // gone since it was read
+      }
+    })();
+    return at ? new Date(at).toISOString() : 'an unknown time';
   }
 
   /** On hold, and what this bot had not saved yet is kept nowhere so far. */
   get lost(): boolean {
-    return this.unkept !== '';
+    return this.pending !== null;
   }
 
   /** Writes the state. Returns false, with the reason in `error`, when it was not written. */
   save(data: T): boolean {
+    if (this.given) return false;
     if (this.held) {
-      if (this.unkept) this.conflict();
+      if (this.pending) this.conflict(this.pending.source, this.pending.mine, this.pending.what);
       return false;
     }
     try {
@@ -300,45 +600,67 @@ export class StateFile<T extends Stored> {
       // Also an attempt that fails has a number: what it wrote may be found later.
       const line: Line = [...this.line, [this.run, ++this.saves]];
       const text = seal(JSON.stringify({ ...data, savedAt: this.newest, line, sum: undefined }));
+      const bytes = Buffer.from(text);
+      const stop = () => {
+        const source = this.foreign();
+        if (source) this.conflict(source, bytes);
+        return source !== '';
+      };
+      // First of all: whatever this bot has to save, something else comes before it.
+      if (this.blind >= BLIND_LOOKS) this.conflict(this.blindTo, bytes, "can't be read any more");
+      if (this.held || stop()) return false;
       // As it will be read back: in JSON a number that went wrong has become null.
       const why = this.check(JSON.parse(text) as T);
       if (why) throw new Error(`not saved, because it could not be loaded again: ${why}`);
-      const there = this.textOf(this.file);
-      if (there !== null && there !== this.known) {
-        this.held = true;
-        this.unkept = text;
-        this.conflict();
+      const unnamed = this.unnamed(this.file);
+      this.put(unnamed, bytes);
+      // Again, now that the slow part is done.
+      if (stop()) return false;
+      if (!this.replace(unnamed, this.file, bytes)) {
+        this.conflict(this.file, bytes);
         return false;
       }
-      this.write(this.file, text);
-      this.known = text;
       // Before anything takes the place of the copy: the state file really holds it.
-      const back = this.textOf(this.file);
-      if (back !== text) {
-        if (back !== null) this.setAside(this.file, 'original');
-        this.known = back;
-        throw new Error('the file does not hold what was written to it');
+      const back = this.bytesOf(this.file);
+      if (!back) throw new Error('the file does not hold what was written to it');
+      if (!same(back, bytes)) {
+        // The disk, or something that wrote at the same moment: there is no way to tell.
+        this.conflict(this.file, bytes, 'does not hold what was written to it');
+        return false;
       }
+      const saved = this.read(this.file, back);
+      if (saved.kind === 'state') this.mine = saved;
+      this.settle();
       this.savedAt = this.now();
       this.error = '';
-      if (this.savedAt - this.copiedAt >= this.copyEvery) this.keepCopy(text);
-      return true;
+      if (this.mine && this.savedAt - this.copiedAt >= this.copyEvery) this.keepCopy(this.mine);
+      return !this.held;
     } catch (e) {
       this.error = reason(e);
       return false;
     }
   }
 
-  /** Everything that may hold a state, the state file first and then its copy. */
+  /** Everything that may hold a state, as it is now. */
   private look(): Content<T>[] {
-    return [this.file, this.copy, `${this.file}.tmp`, `${this.copy}.tmp`, ...this.unsaved()].map((source) => this.read(source));
+    return this.sources().map((source) => this.read(source));
   }
 
-  /** The files with what a bot had not saved yet (see conflict). */
-  private unsaved(): string[] {
+  /**
+   * All files that may hold a state: the state file, its copy, and then those that are there of
+   * the writes that were not finished or only missed their name, also of other runs, and of
+   * what a bot had not saved yet (see conflict).
+   */
+  private sources(): string[] {
+    const dir = dirname(this.file);
+    const [main, copy] = [basename(this.file), basename(this.copy)];
     const start = `${basename(this.file, '.json')}.${UNSAVED}-`;
-    // What was kept of such a file has a longer name.
-    return this.kept().filter((n) => n.startsWith(start) && n.length === start.length + 17).map((n) => join(dirname(this.file), n));
+    // What was kept of these files has a longer name.
+    const unsaved = (n: string) => n.startsWith(start) && n.length === start.length + 17 && /[0-9a-f]{12}\.json$/.test(n);
+    const of = (n: string) => n.replace(UNFINISHED, '');
+    const order = (n: string) => (of(n) === main ? 0 : of(n) === copy ? 1 : 2);
+    const more = readdirSync(dir).filter((n) => n !== main && n !== copy && (of(n) === main || of(n) === copy || unsaved(of(n))));
+    return [this.file, this.copy, ...more.sort((a, b) => order(a) - order(b) || (a < b ? -1 : 1)).map((n) => join(dir, n))];
   }
 
   /** The names of all files that were kept here, now or before. */
@@ -352,27 +674,28 @@ export class StateFile<T extends Stored> {
   }
 
   /** The content of a file, or null when there is none. */
-  private textOf(source: string): string | null {
+  private bytesOf(source: string): Buffer | null {
     try {
-      return readFileSync(source, 'utf8');
+      return readFileSync(source);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
       throw e;
     }
   }
 
-  private read(source: string): Content<T> {
-    let text: string | null;
+  private read(source: string, content?: Buffer): Content<T> {
+    let found: Buffer | null;
     try {
-      text = this.textOf(source);
+      found = content ?? this.bytesOf(source);
     } catch (e) {
       return { kind: 'unreadable', source, why: reason(e) };
     }
-    if (text === null) return { kind: 'missing', source };
-    const content = text;
+    if (!found) return { kind: 'missing', source };
+    const bytes = found;
+    const text = bytes.toString('utf8');
     let account: AccountState | null = null;
     let readable: Line | null = null;
-    const damaged = (why: string): Damaged => ({ kind: 'damaged', source, text: content, why, account, line: readable });
+    const damaged = (why: string): Damaged => ({ kind: 'damaged', source, bytes, why, account, line: readable });
     try {
       const data: unknown = JSON.parse(text);
       if (!isRecord(data)) return damaged('it is not a saved state');
@@ -381,7 +704,7 @@ export class StateFile<T extends Stored> {
       const line = lineOf(text, data as Stored);
       if (!line) return damaged('it was changed after the bot saved it');
       const why = this.check(data as Partial<T>);
-      return why ? damaged(why) : { kind: 'state', source, text, data: data as Partial<T>, account, line };
+      return why ? damaged(why) : { kind: 'state', source, bytes, text, data: data as Partial<T>, account, line };
     } catch (e) {
       return damaged(text.trim() ? reason(e) : 'the file is empty');
     }
@@ -391,35 +714,62 @@ export class StateFile<T extends Stored> {
    * Keeps the content of a file under its own name (see named), so the same content is kept
    * once, however often the bot restarts. Throws when that is not possible: then the
    * bot must not start, because its first save would overwrite the only copy.
+   *
+   * It is the content that was looked at and judged, not what is there now: another bot can
+   * have changed or renamed the file since.
    */
-  private setAside(file: string, what = 'unreadable'): string {
-    const bytes = readFileSync(file);
+  private setAside(f: { source: string; bytes: Buffer }, what = 'unreadable'): string {
+    return this.keep(f.source, what, f.bytes);
+  }
+
+  private keep(file: string, what: string, bytes: Buffer): string {
     const kept = this.named(file, what, bytes);
-    if (!existsSync(kept)) this.write(kept, bytes);
+    // Not only when there is such a name: what it holds can be damaged.
+    if (!same(this.bytesOf(kept), bytes)) this.write(kept, bytes);
     return kept;
   }
 
-  private keepCopy(text: string): void {
+  /** Renews the copy, unless something else has changed one of the files meanwhile. */
+  private keepCopy(state: Usable<T>): void {
     try {
-      const there = this.textOf(this.copy);
-      if (there !== null && there !== this.knownCopy) this.setAside(this.copy, 'original');
-      this.write(this.copy, text);
-      this.knownCopy = text;
+      const unnamed = this.unnamed(this.copy);
+      this.put(unnamed, state.bytes);
+      const source = this.foreign(true);
+      if (source || !this.replace(unnamed, this.copy, state.bytes)) return this.conflict(source || this.copy, state.bytes);
       this.copiedAt = this.now();
-    } catch {
-      /* The state itself is written; the copy is tried again with the next save. */
+      this.copyError = '';
+    } catch (e) {
+      // The state itself is written; the copy is tried again with the next save.
+      this.copyError = `The good copy can't be renewed: ${reason(e)}`;
     }
   }
 
-  /** Writes to another file first, so a power cut leaves the old or the new one. */
-  private write(file: string, content: string | Buffer): void {
-    const tmp = `${file}.tmp`;
-    this.put(tmp, content);
-    renameSync(tmp, file);
+  /**
+   * Gives `from`, which holds these bytes, the name `to`. Only when `to` still holds what is
+   * known: otherwise nothing happens. This is the last look, right before it would be lost.
+   */
+  private replace(from: string, to: string, bytes: Buffer): boolean {
+    if (!same(this.bytesOf(to), this.known.get(to) ?? null)) return false;
+    renameSync(from, to);
+    this.known.delete(from);
+    this.known.set(to, bytes);
+    return true;
+  }
+
+  /** The name of a write that is not finished. Only this run uses it, so it can't go over a write of something else. */
+  private unnamed(file: string): string {
+    return `${file}.${this.run}.tmp`;
+  }
+
+  /** Writes to another file first, so a power cut leaves the old or the new one. Only for a name that is made from its content. */
+  private write(file: string, content: Buffer): void {
+    const unnamed = this.unnamed(file);
+    this.put(unnamed, content);
+    renameSync(unnamed, file);
   }
 
   /** Writes a file all the way to the disk. */
-  private put(file: string, content: string | Buffer): void {
+  private put(file: string, content: Buffer): void {
     writeFileSync(file, content);
     const fd = openSync(file, 'r+');
     try {

@@ -49,6 +49,23 @@ export const PT = {
   REFRESH_TOKEN_RES: 2174,
 } as const;
 
+/**
+ * The only messages NEONFX ever sends to cTrader: logging in, the accounts, the symbols, prices
+ * and bars. No order, close, cancel or stop change can leave this file, also not by mistake
+ * (see CTraderClient.sendRaw). NEONFX is a paper account; cTrader only gives it prices.
+ */
+export const MAY_SEND: ReadonlySet<number> = new Set([
+  PT.HEARTBEAT,
+  PT.APP_AUTH_REQ,
+  PT.ACCOUNT_AUTH_REQ,
+  PT.ACCOUNT_LIST_REQ,
+  PT.REFRESH_TOKEN_REQ,
+  PT.SYMBOLS_LIST_REQ,
+  PT.SYMBOL_BY_ID_REQ,
+  PT.SUBSCRIBE_SPOTS_REQ,
+  PT.TRENDBARS_REQ,
+]);
+
 /** ProtoOATrendbarPeriod values. */
 const PERIOD = { M1: 1, H1: 9 } as const;
 const PRICE_SCALE = 100_000;
@@ -182,6 +199,7 @@ export class CTraderClient {
   }
 
   private sendRaw(msg: Envelope): void {
+    if (!MAY_SEND.has(msg.payloadType)) throw new CTraderError(`NEONFX never sends cTrader message ${msg.payloadType}: it only asks for prices and bars`, 'NOT_ALLOWED');
     if (!this.ws) throw new CTraderError('Not connected to cTrader', 'DISCONNECTED');
     this.ws.send(JSON.stringify(msg));
   }
