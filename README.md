@@ -225,7 +225,9 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
 * **Eén bot per datamap.** Nog voordat de bot iets leest of schrijft, neemt hij de datamap in
   gebruik met een slotbestand (`neonfx-state.lock-1`, `-2`, enzovoort). Zo'n bestand wordt alleen
   gemaakt als dat nummer nog niet bestaat, dus van twee bots die tegelijk starten krijgt er één de
-  map. Een draaiende bot raakt zijn slot elke seconde aan, ook in HOLD.
+  map. Een draaiende bot raakt zijn slot elke seconde aan, ook in HOLD, maar alleen zolang hij
+  aantoonbaar eigenaar is, en alleen het bestand dat hij zelf maakte. Kan hij dat even niet nagaan
+  (de map antwoordt niet), dan slaat hij een slag over.
   * **Een tweede bot** die ziet dat het nieuwste slot verandert, doet niets: geen koersen, geen
     broker, geen trades, geen opslag en geen bestanden, ook geen regels in het logboek en geen
     terminaltoken. Hij staat op pauze met de melding dat een andere NEONFX-bot de map gebruikt.
@@ -327,8 +329,11 @@ SSH-tunnel: `ssh -N -L 8787:127.0.0.1:8787 root@<server>` en ga naar http://loca
 * De **?**-knop rechtsboven toont wat waar staat.
 * De API (`/api/...`) werkt alleen met het token uit `data/neonfx-token.txt`; pagina's worden
   alleen aan lokale hostnamen geserveerd. Zet de poort niet open naar internet. Alleen de bot die
-  de datamap gebruikt, maakt dat token (in één keer) of vervangt een onbruikbaar token; een token
-  dat niet te lezen is, overschrijft hij nooit. Voert de bot een verzoek niet uit (in HOLD, of
+  de datamap gebruikt, maakt dat token (in één keer). Een bestaand tokenbestand overschrijft hij
+  nooit. Een bestand zonder bruikbaar token zet hij eerst opzij (`neonfx-token.txt.unusable-….`,
+  dat blijft bewaard); alleen als dat precies het bestand was dat hij bekeek, krijgt het nieuwe
+  token de naam. Heeft intussen een andere bot een token gemaakt, dan gebruikt hij dat. Een token
+  dat niet te lezen is, vervangt hij nooit. Voert de bot een verzoek niet uit (in HOLD, of
   zolang hij niet kan nagaan of de map van hem is), dan antwoordt hij met HTTP 409 en de reden.
 * De losse terminal (`npm run dev`) blijft een eigen oefenrekening in de browser; via het tabblad
   **24/7-bot** kan die ook met adres en token naar een bot kijken.
@@ -628,7 +633,18 @@ A lock counts only for the run that made it: it holds that run's id, and `StateF
 it at every look, so a lock that was removed by hand and made again with the same number ousts the
 first bot. Only a lock that is not there is gone: any other error when looking at it means that the
 new bot does nothing (`StateFile.own`). Only the bot that owns the folder writes the log file and the
-terminal token (`logToFile` in `bot/main.ts`, `loadOrCreateToken` in `bot/api.ts`). After an
+terminal token (`logToFile` in `bot/main.ts`, `loadOrCreateToken` in `bot/api.ts`).
+
+The heartbeat (`StateFile.beat`) first looks whether this run still owns the folder, and skips the
+beat when it does not or when that can't be checked. It then opens the lock and touches it through
+that descriptor, only when it is the very file this run made (device and inode, kept when it was
+made) with this run's id in it. So a lock that gets the same name in between is never touched. The
+owner check compares the same identity. Giving the folder back renames the lock to `.given`: a file
+system has no rename "only if it is still this file", so the result is checked right after, and a
+file that was not its own gets its name back (`StateFile.release`). The terminal token is never
+written over: a new one only gets the name with `link` (fails when a file has it), and a file
+without a usable token is first renamed aside and only replaced when it is the very file that was
+looked at (same inode, size, time and text); otherwise it gets its name back and is used. After an
 uncaught error the state in memory is never saved over the checked one: it is kept aside as
 `neonfx-state.crash-….json`, which no start reads, and the next start goes on from the last save.
 
