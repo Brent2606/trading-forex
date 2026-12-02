@@ -872,7 +872,8 @@ it('the daily report is not sent while the bot can not check that it owns its fo
     expect((await api('/api/control', { lab: false }))[0]).toBe(409); // it knows now
     writeFileSync(join(dir, 'report-now'), '');
     await sleep(1500); // five rounds of the report
-    expect(output).not.toMatch(/^SENT NEONFX daily report/m);
+    // Not made at all: the bot logs it at once when it is made, also before the message goes out.
+    expect(output).not.toMatch(/NEONFX daily report \(paper trading\)/);
   } finally {
     chmodSync(path(''), 0o700);
   }
