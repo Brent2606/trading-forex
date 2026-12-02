@@ -213,13 +213,23 @@ export class StateFile<T extends Stored> {
     return this.unsure;
   }
   /**
-   * A save that failed only because ownership could not be checked is still to be made, and it
-   * can be made now: the last look showed that this run owns the files. The bot then saves at
-   * once, and not with its next round of saves. Until that save goes through its message stands,
-   * so the bot never says that a state is saved which is on no disk.
+   * A save is still to be made, and it can be made now: the last look showed that this run owns
+   * the files. The bot then saves at once, and not with its next round of saves (see due). Until
+   * that save goes through its message stands, so the bot never says that a state is saved which
+   * is on no disk.
    */
   get owed(): boolean {
-    return this.due && !this.held && this.unsure === '';
+    return this.due && !this.held && !this.given && this.unsure === '';
+  }
+  /**
+   * Whether this run may write a file of its own next to the state, such as the tokens of its
+   * broker: only while it provably still owns the folder. 'unknown' (the folder does not answer,
+   * with the reason in `doubt`) is never a yes. A run that gave the files back, never had them or
+   * lost them gets 'no'.
+   */
+  mayWrite(): 'yes' | 'no' | 'unknown' {
+    if (this.given || this.refusedBy || this.ousted) return 'no';
+    return this.owns();
   }
   /** Said once when this run took over from one that stopped without giving the files back. */
   private tookOver = '';
@@ -233,9 +243,10 @@ export class StateFile<T extends Stored> {
    */
   private unconfirmed: { bytes: Buffer; at: number; save: number } | null = null;
   /**
-   * A save failed only because ownership could not be checked, and nothing went over the state
-   * file since. What it held is on no disk, so its message stands until a save goes through; the
-   * bot makes that save as soon as it knows that this run owns the files again (see owed).
+   * The state is on no disk, and nothing went over the state file since: a save failed only
+   * because ownership could not be checked, or the state file is gone. Its message stands until
+   * a save goes through; the bot makes that save as soon as it knows that this run owns the
+   * files (see owed).
    */
   private due = false;
 
@@ -364,7 +375,14 @@ export class StateFile<T extends Stored> {
           if (source === this.file || f.kind !== 'state' || !this.mine || !replaces(this.mine, f)) return source;
           if (!same(bytes, this.mine.bytes)) this.keep(source, 'original', bytes);
           this.known.set(source, bytes);
-        } else this.known.delete(source);
+        } else {
+          this.known.delete(source);
+          // Nothing on disk holds the state any more: it is saved again at once (see owed).
+          if (source === this.file && !this.held) {
+            this.due = true;
+            this.error = `${basename(this.file)} is gone, so the state is written again`;
+          }
+        }
       } catch (e) {
         if (!withCopy && source.startsWith(this.copy)) continue;
         failed ??= e;
