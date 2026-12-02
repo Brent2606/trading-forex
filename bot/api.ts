@@ -48,11 +48,28 @@ export function tokenOk(given: string | undefined, expected: string): boolean {
 export function loadOrCreateToken(dataDir: string, envToken: string | undefined): { token: string; file: string; created: boolean } {
   const file = join(dataDir, 'neonfx-token.txt');
   if (envToken && envToken.length >= 12) return { token: envToken, file, created: false };
-  if (existsSync(file)) {
+  const stored = (): string | null => {
+    if (!existsSync(file)) return null;
     const t = readFileSync(file, 'utf8').trim();
-    if (t.length >= 12) return { token: t, file, created: false };
-  }
+    return t.length >= 12 ? t : null;
+  };
+  const found = stored();
+  if (found) return { token: found, file, created: false };
   const token = randomBytes(18).toString('base64url');
+  try {
+    // Only when there is none yet: of two bots that start at the same moment, both use the one that is there.
+    writeFileSync(file, token + '\n', { mode: 0o600, flag: 'wx' });
+    return { token, file, created: true };
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+  }
+  // Another bot was just faster, or the file holds no usable token: give it a moment, then use it or replace it.
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (let k = 0; k < 20; k++) {
+    const t = stored();
+    if (t) return { token: t, file, created: false };
+    Atomics.wait(pause, 0, 0, 50);
+  }
   writeFileSync(file, token + '\n', { mode: 0o600 });
   return { token, file, created: true };
 }
