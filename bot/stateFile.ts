@@ -202,6 +202,16 @@ export class StateFile<T extends Stored> {
   get displaced(): boolean {
     return this.ousted !== '';
   }
+  /** Why it can't be checked now that this run still owns the files ('' = it was checked, see ownership). */
+  private unsure = '';
+  /**
+   * Not '' while it is not known whether this run still owns the files, because the folder does
+   * not answer: then nothing may be traded or saved. It is '' again once a look gets an answer;
+   * when that lasts ten looks, the bot waits for its owner (see changed).
+   */
+  get doubt(): string {
+    return this.unsure;
+  }
   /** Said once when this run took over from one that stopped without giving the files back. */
   private tookOver = '';
   /** On hold because of this file, and this state of the bot itself still has to be kept. */
@@ -309,12 +319,12 @@ export class StateFile<T extends Stored> {
    */
   private foreign(withCopy = false): string {
     let failed: unknown = null;
-    // First of all: this run still is the one that may use the files.
-    try {
-      if (this.lock && !this.owner()) return this.lock;
-    } catch (e) {
+    // First of all: this run still is the one that may use the files. Not knowing is no yes.
+    const own = this.owns();
+    if (own === 'no') return this.lock;
+    if (own === 'unknown') {
       this.blindTo = dirname(this.file); // the folder itself can't be listed
-      throw e;
+      throw new Error(this.unsure);
     }
     // The state file last: it is the one that is written over next.
     for (const source of this.sources().reverse()) {
@@ -451,12 +461,20 @@ export class StateFile<T extends Stored> {
     return false;
   }
 
-  /** As owner(), but a folder that can't be read is no reason by itself. */
-  private stillOwner(): boolean {
+  /**
+   * As owner(), but a folder that can't be listed gives 'unknown', with the reason in `doubt`. Only
+   * 'yes' lets this run go on: 'unknown' is never taken for 'yes'. Without a lock it is 'yes'.
+   */
+  private owns(): 'yes' | 'no' | 'unknown' {
+    if (!this.lock) return 'yes';
     try {
-      return this.owner();
-    } catch {
-      return !this.ousted;
+      const yes = this.owner();
+      this.unsure = '';
+      return yes ? 'yes' : 'no';
+    } catch (e) {
+      // owner() only reads the folder when this run was not ousted yet.
+      this.unsure = reason(e);
+      return 'unknown';
     }
   }
 
@@ -551,7 +569,7 @@ export class StateFile<T extends Stored> {
   private conflict(source: string, mine: Buffer, what = 'was changed by something else while the bot was running'): void {
     // When another bot has taken over, that is why, whatever file it showed first.
     const name = source === dirname(this.file) ? 'The data folder' : basename(source);
-    const why = this.lock && !this.stillOwner() ? this.ousted : `${name} ${what}`;
+    const why = this.owns() === 'no' ? this.ousted : `${name} ${what}`;
     this.held = true;
     this.pending = { source, mine, what };
     const holds = (f: Content<T>) => 'bytes' in f && same(f.bytes, mine);
@@ -641,8 +659,15 @@ export class StateFile<T extends Stored> {
       // The rename is the one step that no look can come right before. Another bot that took over
       // in that moment finds this write before it saves anything itself (see sources), or it is
       // here now: then this bot stops at once, and does not say that it saved.
-      if (this.lock && !this.stillOwner()) {
+      const own = this.owns();
+      if (own === 'no') {
         this.conflict(this.file, bytes);
+        return false;
+      }
+      if (own === 'unknown') {
+        // It is written, but it may be over the state of another bot: so it does not count. The next
+        // look decides: owner again, taken over (then this bot waits), or ten looks without an answer.
+        this.error = `The state is written, but this bot can't check that it still owns the data folder, so it does not count as saved: ${this.unsure}`;
         return false;
       }
       // Before anything takes the place of the copy: the state file really holds it.
@@ -663,7 +688,9 @@ export class StateFile<T extends Stored> {
     } catch (e) {
       this.error = reason(e);
       // When another bot has taken over meanwhile, that is why: then this bot stops at once.
-      if (attempt && this.lock && !this.stillOwner()) this.conflict(this.file, attempt);
+      const own = this.owns();
+      if (own === 'no' && attempt) this.conflict(this.file, attempt);
+      if (own === 'unknown') this.error = `This bot can't check that it still owns the data folder, so nothing is saved now: ${this.unsure}`;
       return false;
     }
   }
@@ -778,7 +805,9 @@ export class StateFile<T extends Stored> {
   private replace(from: string, to: string, bytes: Buffer): boolean {
     if (!same(this.bytesOf(to), this.known.get(to) ?? null)) return false;
     // And this run still is the one that may use the files: the last look before the rename.
-    if (this.lock && !this.owner()) return false;
+    const own = this.owns();
+    if (own === 'unknown') throw new Error(this.unsure);
+    if (own === 'no') return false;
     renameSync(from, to);
     this.known.delete(from);
     this.known.set(to, bytes);

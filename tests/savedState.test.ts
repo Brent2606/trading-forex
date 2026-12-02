@@ -27,6 +27,8 @@ const disk = vi.hoisted(() => ({
   before: null as ((step: 'write' | 'sync' | 'rename', file: string) => void) | null,
   /** Called right before a file is read: the bot reads a file to compare it, and right before it would be replaced. */
   read: null as ((file: string) => void) | null,
+  /** Called right before a folder is listed; it can throw, as a disk that does not answer. */
+  list: null as ((folder: string) => void) | null,
 }));
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof Fs>();
@@ -43,7 +45,11 @@ vi.mock('node:fs', async (original) => {
     disk.before?.('rename', String(b));
     fs.renameSync(a, b);
   };
-  return { ...fs, readFileSync, writeFileSync, renameSync, fsyncSync: () => disk.before?.('sync', '') };
+  const readdirSync = ((f: Fs.PathLike, ...rest: unknown[]) => {
+    disk.list?.(String(f));
+    return (fs.readdirSync as (...a: unknown[]) => unknown)(f, ...rest);
+  }) as typeof fs.readdirSync;
+  return { ...fs, readFileSync, readdirSync, writeFileSync, renameSync, fsyncSync: () => disk.before?.('sync', '') };
 });
 
 type State = Saved & Stored & Record<string, unknown>;
@@ -59,7 +65,7 @@ beforeEach(() => {
   clock = Date.UTC(2026, 11, 1);
 });
 afterEach(() => {
-  Object.assign(disk, { full: false, before: null, read: null });
+  Object.assign(disk, { full: false, before: null, read: null, list: null });
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -885,6 +891,137 @@ describe('another bot that takes over in the last moments of a save', () => {
     expect([text(MAIN), text(COPY)]).toEqual([main, copy]);
     const unsaved = names().filter((n) => /^neonfx-state\.unsaved-[0-9a-f]{12}\.json$/.test(n));
     expect(unsaved.map((n) => account(parse(n)).balance)).toEqual([account(next).balance]);
+  });
+});
+
+describe('a folder that does not answer when the bot checks that it still owns it', () => {
+  const locks = () => names().filter((n) => n.includes('.lock-'));
+  const claim = () => new StateFile<State>(path(MAIN), stateProblem, 3_600_000, () => clock, stateSummary, { wait: 0, beat: 0 });
+  /** The folder can't be listed until `ok` is called again. */
+  const eio = () => {
+    const e = new Error('EIO: i/o error, scandir') as NodeJS.ErrnoException;
+    e.code = 'EIO';
+    return e;
+  };
+  const silent = () => {
+    disk.list = (folder) => {
+      if (folder === dir) throw eio();
+    };
+  };
+  const ok = () => void (disk.list = null);
+  function running() {
+    put(MAIN, whole(), T1);
+    const s = claim();
+    expect(s.load().from).toBe('file');
+    expect(s.save(whole((x) => void (x.account = traded(x.account))))).toBe(true);
+    clock += 60_000;
+    const next = whole((x) => void (x.account = traded(traded(x.account), 20)));
+    return { s, next, saved: s.savedAt, main: text(MAIN), copy: text(COPY) };
+  }
+
+  it('before a save: nothing is written, nothing counts as saved, and nothing may be done until it is known again', () => {
+    const { s, next, saved, main, copy } = running();
+    silent();
+    expect([s.changed(), s.doubt !== '', s.held]).toEqual([false, true, false]);
+    expect([s.save(next), s.savedAt, s.held]).toEqual([false, saved, false]);
+    expect(s.error).toMatch(/^This bot can't check that it still owns the data folder, so nothing is saved now: EIO/);
+    ok();
+    expect([text(MAIN), text(COPY), names().filter((n) => n.endsWith('.tmp'))]).toEqual([main, copy, []]);
+  });
+
+  it('right after the last look, before the rename: nothing is written over, and nothing counts as saved', () => {
+    const { s, next, saved, main, copy } = running();
+    let armed = false;
+    disk.before = (step, file) => {
+      if (step === 'write' && file.startsWith(path(`${MAIN}.`))) armed = true;
+    };
+    disk.read = (file) => {
+      if (!armed || file !== path(MAIN)) return;
+      [disk.before, disk.read] = [null, null];
+      silent(); // the last look has just listed the folder; the next one gets no answer
+    };
+    expect([s.save(next), s.savedAt, s.held, s.doubt !== '']).toEqual([false, saved, false, true]);
+    expect(s.error).toMatch(/^This bot can't check that it still owns the data folder, so nothing is saved now: EIO/);
+    ok();
+    expect([text(MAIN), text(COPY)]).toEqual([main, copy]);
+  });
+
+  it('right after the rename: the state is in the file, but it does not count as saved, and nothing may be done until it is known again', () => {
+    const { s, next, saved } = running();
+    disk.before = (step, file) => {
+      if (step !== 'rename' || file !== path(MAIN)) return;
+      disk.before = null;
+      silent(); // from the next look on
+    };
+    expect([s.save(next), s.savedAt, s.held, s.doubt !== '']).toEqual([false, saved, false, true]);
+    expect(s.error).toMatch(/^The state is written, but this bot can't check that it still owns the data folder, so it does not count as saved: EIO/);
+    ok();
+    expect(account(parse(MAIN)).balance).toBe(account(next).balance);
+  });
+
+  it('a second bot that takes over while the folder does not answer: once it answers, this bot waits, and writes nothing over', () => {
+    const { s, next, main, copy } = running();
+    silent();
+    expect(s.save(next)).toBe(false);
+    writeFileSync(path('neonfx-state.lock-2'), ''); // the other bot
+    ok();
+    expect([s.changed(), s.doubt]).toEqual([true, '']);
+    expect([s.save(next), s.held]).toEqual([false, true]);
+    expect(s.error).toMatch(/^Another bot has taken over this data folder \(neonfx-state\.lock-2 is newer than neonfx-state\.lock-1 of this bot\), so nothing is traded or saved/);
+    expect([text(MAIN), text(COPY), locks()]).toEqual([main, copy, ['neonfx-state.lock-1', 'neonfx-state.lock-2']]);
+  });
+
+  it('a second bot that takes over right after the rename, while the folder does not answer: this bot never says it saved, and waits once it answers', () => {
+    const { s, next, saved } = running();
+    disk.before = (step, file) => {
+      if (step !== 'rename' || file !== path(MAIN)) return;
+      disk.before = null;
+      writeFileSync(path('neonfx-state.lock-2'), '');
+      silent();
+    };
+    expect([s.save(next), s.savedAt, s.held]).toEqual([false, saved, false]);
+    ok();
+    expect(s.changed()).toBe(true);
+    expect([s.save(next), s.held]).toEqual([false, true]);
+    expect(s.error).toMatch(/^Another bot has taken over this data folder/);
+    // What this bot wrote is in the file, and its last attempt is kept as `unsaved`: the next bot
+    // goes on with that newest one, says so, and nothing is lost.
+    const after = claim();
+    const got = after.load();
+    expect([got.from, after.held, account(got.data as State).balance, account(parse(MAIN)).balance]).toEqual(['copy', false, account(next).balance, account(next).balance]);
+  });
+
+  it('a read error that passes: the bot is the owner again, goes on, and saves as usual', () => {
+    const { s, next } = running();
+    silent();
+    expect([s.changed(), s.changed(), s.save(next), s.doubt !== '']).toEqual([false, false, false, true]);
+    ok();
+    expect([s.changed(), s.doubt, s.held]).toEqual([false, '', false]);
+    expect(s.save(next)).toBe(true);
+    expect([s.error, account(parse(MAIN)).balance, s.savedAt]).toEqual(['', account(next).balance, clock]);
+  });
+
+  it('only the look for the lock gets no answer: that look counts as one without an answer, also when the files can be listed', () => {
+    const { s, next, main } = running();
+    disk.list = (folder) => {
+      if (folder === dir && /\.locks \(/.test(new Error().stack ?? '')) throw eio();
+    };
+    expect([s.changed(), s.doubt !== '']).toEqual([false, true]);
+    expect([s.save(next), s.held]).toEqual([false, false]);
+    expect(Array.from({ length: 9 }, () => s.changed()).at(-1)).toBe(true);
+    expect([s.save(next), s.held]).toEqual([false, true]);
+    ok();
+    expect(text(MAIN)).toBe(main);
+  });
+
+  it('a read error that lasts: after ten looks the bot waits for its owner, as for any file that can not be read', () => {
+    const { s, next, main } = running();
+    silent();
+    expect(Array.from({ length: 10 }, () => s.changed())).toEqual([...Array(9).fill(false), true]);
+    expect([s.save(next), s.held]).toEqual([false, true]);
+    expect(s.error).toMatch(/^The data folder can't be read any more, so nothing is traded or saved/);
+    ok();
+    expect(text(MAIN)).toBe(main);
   });
 });
 
