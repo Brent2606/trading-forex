@@ -1191,6 +1191,13 @@ describe('a folder that does not answer when the bot checks that it still owns i
         expect([s.save(next), s.error, s.owed, s.savedAt]).toEqual([true, '', false, clock]);
       });
 
+      it('a bot that gave the files back owes nothing', () => {
+        const { s } = heldBack();
+        ok();
+        s.release();
+        expect([s.owed, s.changed(), s.mayWrite()]).toEqual([false, false, 'no']);
+      });
+
       it('a save that fails for another reason is not owed: it waits for the next round of saves', () => {
         const { s, next, saved } = running();
         disk.full = true;
@@ -1334,6 +1341,19 @@ describe('a folder that does not answer when the bot checks that it still owns i
       clock += 5_000;
       expect([s.changed(), s.held, s.doubt, s.error, s.owed, s.savedAt]).toEqual([false, false, '', '', false, writtenAt]);
       expect([inside(s).mine?.bytes.equals(written), account(parse(MAIN)).balance, ownFiles()]).toEqual([true, account(next).balance, []]);
+    });
+
+    it('whether the bot may write a file of its own next to the state: only while it provably owns the folder', () => {
+      const { s } = running();
+      expect(s.mayWrite()).toBe('yes');
+      silent();
+      expect([s.mayWrite(), s.doubt !== '']).toEqual(['unknown', true]);
+      ok();
+      expect([s.mayWrite(), s.doubt]).toEqual(['yes', '']);
+      writeFileSync(path('neonfx-state.lock-2'), ''); // another bot takes the folder over
+      expect(s.mayWrite()).toBe('no');
+      rmSync(path('neonfx-state.lock-2'));
+      expect(s.mayWrite()).toBe('no'); // once lost, it stays lost
     });
 
     describe('the state file is gone while the bot runs', () => {

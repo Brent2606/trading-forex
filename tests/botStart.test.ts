@@ -85,11 +85,12 @@ const SAVE_ON_USR2 = `data:text/javascript,${encodeURIComponent(`${decodeURIComp
 /**
  * A made-up cTrader demo account inside the bot's own process: nothing leaves this computer. It
  * answers as a demo account with made-up prices, and gives a new token pair each time one is
- * asked for (written to the log as CTRADER refresh n). Here the bot asks for one every second,
- * instead of a few days before the old one expires, and the pause between requests for history
- * is left out.
+ * asked for (written to the log as CTRADER refresh n), until a file no-more-pairs is next to the
+ * data folder. Here the bot asks for one every second, instead of a few days before the old one
+ * expires, and the pause between requests for history is left out.
  */
 const MADE_UP_CTRADER = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
+  import { existsSync } from 'node:fs';
   const H = 3600000, MIN = 60000, S = 100000;
   const BASE = { EURUSD: 1.08, GBPUSD: 1.27, USDJPY: 151, USDCHF: 0.88, AUDUSD: 0.66, USDCAD: 1.36, NZDUSD: 0.6, EURGBP: 0.85, EURJPY: 163, GBPJPY: 192, AUDJPY: 99, EURCHF: 0.95, EURAUD: 1.64, GBPCHF: 1.12, CADJPY: 111, AUDNZD: 1.09 };
   const NAMES = Object.keys(BASE);
@@ -112,7 +113,11 @@ const MADE_UP_CTRADER = `data:text/javascript,${encodeURIComponent(`${decodeURIC
       switch (q.payloadType) {
         case 51: return;
         case 2100: return reply(2101, {});
-        case 2173: pairs++; console.log('CTRADER refresh ' + pairs); return reply(2174, { accessToken: 'rotated-access-' + pairs, refreshToken: 'rotated-refresh-' + pairs, expiresIn: 2592000 });
+        case 2173:
+          if (existsSync('no-more-pairs')) return reply(2142, { errorCode: 'UNKNOWN', description: 'no new pair in this test' });
+          pairs++;
+          console.log('CTRADER refresh ' + pairs);
+          return reply(2174, { accessToken: 'rotated-access-' + pairs, refreshToken: 'rotated-refresh-' + pairs, expiresIn: 2592000 });
         case 2149: return reply(2150, { ctidTraderAccount: [{ ctidTraderAccountId: 777, isLive: false, traderLogin: 5550001, brokerTitleShort: 'MadeUp' }] });
         case 2102: return reply(2103, { ctidTraderAccountId: 777 });
         case 2114: return reply(2115, { symbol: NAMES.map((n, i) => ({ symbolId: 100 + i, symbolName: n, enabled: true })) });
@@ -847,6 +852,22 @@ describe('the cTrader session of a bot that may not use its data folder', () => 
     expect([read(TOKENS), pairs() - asked]).toEqual([kept, 0]);
   });
 
+  it('taken over on OANDA: the session ends too, and no request leaves the bot after it', async () => {
+    account();
+    let s = await start({ NEONFX_OANDA_TOKEN: 'made-up-token', NEONFX_OANDA_ACCOUNT: '101-001-0000000-001', ...MESSAGES }, MADE_UP_OANDA);
+    for (const end = Date.now() + 20_000; !s.marketOpen && Date.now() < end; s = await status()) await sleep(100);
+    expect(s.marketOpen).toBe(true);
+    const requests = () => [...output.matchAll(/^OANDA (.+)$/gm)].length;
+    writeFileSync(path('neonfx-state.lock-2'), '{}');
+    for (const end = Date.now() + 9000; s.closedReason !== TAKEN_OVER && Date.now() < end; s = await status()) await sleep(50);
+    expect(s.closedReason).toBe(TAKEN_OVER);
+    await sleep(300); // a request that was under way has its answer by now
+    const asked = requests();
+    await sleep(2000); // prices are asked for every 200 ms here
+    expect(requests() - asked).toBe(0);
+    await stop('SIGTERM');
+  });
+
   it('while it can not check that it owns its folder, a new token pair is kept in memory, and written once it can', async () => {
     await connected();
     const kept = read(TOKENS);
@@ -857,14 +878,17 @@ describe('the cTrader session of a bot that may not use its data folder', () => 
       await sleep(2500);
       during = pairs() - asked;
       expect([during > 0, read(TOKENS)]).toEqual([true, kept]);
+      // From here on the broker gives no new pair: what is written next can only come from memory.
+      writeFileSync(join(dir, 'no-more-pairs'), '');
+      await sleep(1200);
     } finally {
       chmodSync(path(''), 0o700);
     }
     expect(output).toMatch(/The new cTrader token pair is not saved yet: this bot can't check now that it still owns its data folder/);
-    // Once it can check again, the newest pair is written.
+    const newest = `rotated-access-${pairs()}`;
+    // Once it can check again, the newest pair is written: at its next look, not at the next pair.
     for (const end = Date.now() + 5000; read(TOKENS) === kept && Date.now() < end; ) await sleep(50);
-    const now = tokens().accessToken;
-    expect([now === JSON.parse(kept).accessToken, Number(now.split('-').pop()) >= pairs() - 1]).toEqual([false, true]);
+    expect([tokens().accessToken, output.includes('The new cTrader token pair is saved')]).toEqual([newest, true]);
     expect((await status()).closedReason === TAKEN_OVER).toBe(false);
     await stop('SIGTERM');
   });
