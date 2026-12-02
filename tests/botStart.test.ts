@@ -77,6 +77,11 @@ const FAST_HOUR = `data:text/javascript,${encodeURIComponent(`${decodeURICompone
 const CRASH_ON_USR2 = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
   process.on('SIGUSR2', () => setTimeout(() => { throw new Error('a crash made by the test'); }));
 `)}`;
+/** As NO_NETWORK, and the save of every 30 seconds does not come by itself: it comes when the test sends SIGUSR2. */
+const SAVE_ON_USR2 = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
+  const every = globalThis.setInterval;
+  globalThis.setInterval = (f, ms, ...a) => (ms === 30000 && String(f).includes('stateFile.save(') ? (process.on('SIGUSR2', () => f()), every(() => {}, 3600000)) : every(f, ms, ...a));
+`)}`;
 const CTRADER = {
   NEONFX_CTRADER_CLIENT_ID: 'made-up-id',
   NEONFX_CTRADER_CLIENT_SECRET: 'made-up-secret',
@@ -676,6 +681,70 @@ it('a data folder that does not answer for a moment: nothing is done until it do
   expect([s.feed.startsWith('SIM · '), s.closedReason === IN_DOUBT, onDisk().account.orders.length]).toEqual([true, false, before.account.orders.length - 1]);
   expect(output).toMatch(/Trading waits: this bot can't check now that it still owns its data folder \(.*EACCES/);
   expect(output).toMatch(/This bot can check again that it owns its data folder: trading goes on/);
+  await stop('SIGTERM');
+  expect([locks(), /Crash|Fatal/.test(output)]).toEqual([['neonfx-state.lock-1.given'], false]);
+});
+
+it('a save that came by while the data folder did not answer is made as soon as it does: until then the bot does not say that the state is saved', async () => {
+  account();
+  const order = onDisk().account.orders[0].id;
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const op = async (x: unknown) => (await api<EngineOpResult>('/api/engine', x))[1];
+  /** Which file the state file is now: every save puts a new one in its place. */
+  const file = () => {
+    const f = statSync(path('neonfx-state.json'));
+    return `${f.ino} ${f.mtimeMs}`;
+  };
+  const save = async () => check(await status(), 'save');
+  const saveNumber = () => (onDisk() as OnDisk & { line: [string, number][] }).line.at(-1)![1];
+  // Nothing but the save of every 30 seconds can save here, and that one only comes when this test
+  // asks for it: the autopilot is off, and the account has no position or order left to trade.
+  let s = await start({ ...SIM_ON, ...MESSAGES, NEONFX_AUTO_LOCK: 'off', NEONFX_AUTO: 'off' }, SAVE_ON_USR2);
+  expect(await op({ op: 'cancelOrder', id: order })).toEqual({ ok: true });
+  for (const end = Date.now() + 10_000; s.positions.length && Date.now() < end; s = await status()) {
+    for (const p of s.positions) await op({ op: 'close', id: p.id });
+    await sleep(100);
+  }
+  bot!.kill('SIGUSR2');
+  for (const end = Date.now() + 10_000; ((await save()).state !== 'ok' || onDisk().account.orders.length) && Date.now() < end; ) await sleep(50);
+  await sleep(300); // a save right after the last trade has been made by now
+  expect([(await save()).state, s.autopilot.enabled, s.positions.length, onDisk().account.positions.length, onDisk().account.orders.length]).toEqual(['ok', false, 0, 0, 0]);
+  const before = file();
+  const state = read('neonfx-state.json');
+  const made = saveNumber();
+  // The folder can't be listed any more, and the save comes by.
+  chmodSync(path(''), 0o300);
+  try {
+    expect(await op({ op: 'cancelOrder', id: order })).toEqual({ ok: false, error: IN_DOUBT });
+    bot!.kill('SIGUSR2');
+    for (const end = Date.now() + 5000; (await save()).state !== 'fail' && Date.now() < end; ) await sleep(50);
+    expect((await save()).text).toMatch(/^The state is not saved: This bot can't check that it still owns the data folder, so nothing is saved now/);
+  } finally {
+    chmodSync(path(''), 0o700);
+  }
+  expect([file(), read('neonfx-state.json')]).toEqual([before, state]);
+  // It answers again. What follows can only be the bot making that save again.
+  const t0 = Date.now();
+  /** Each time the bot said that the state is saved while the state file was still the one from before that save. */
+  const tooEarly: string[] = [];
+  let written = false;
+  while (!written && Date.now() - t0 < 6000) {
+    const said = await save();
+    written = file() !== before;
+    if (said.state === 'ok' && !written) tooEarly.push(said.text);
+    await sleep(25);
+  }
+  expect([tooEarly, written, Date.now() - t0 < 4000]).toEqual([[], true, true]);
+  s = await status();
+  expect([check(s, 'save').state, s.closedReason === IN_DOUBT, s.feed.startsWith('SIM · ')]).toEqual(['ok', false, true]);
+  expect(check(s, 'save').text).toMatch(/^Saved \d seconds ago$/);
+  // The one that failed had a number too, so this is the second save after the last good one.
+  expect([saveNumber() - made, onDisk().savedAt! > (JSON.parse(state) as OnDisk).savedAt!]).toEqual([2, true]);
+  expect(output).toMatch(/Could not save state: This bot can't check that it still owns the data folder, so nothing is saved now/);
+  expect(output).toMatch(/The state is saved again/);
+  // It is made once, and not at every look from then on.
+  await sleep(2500);
+  expect(saveNumber() - made).toBe(2);
   await stop('SIGTERM');
   expect([locks(), /Crash|Fatal/.test(output)]).toEqual([['neonfx-state.lock-1.given'], false]);
 });

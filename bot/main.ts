@@ -577,6 +577,10 @@ async function main(): Promise<void> {
   let doubted = '';
   function blocked(): boolean {
     if (!feed.hold && stateFile.changed()) persist();
+    // A save that could not be made while it was not known that this bot owns its data folder is
+    // made as soon as that is known again, and not with the next round of saves: until it is on
+    // disk, the bot says that the state is not saved.
+    if (stateFile.owed) persist();
     if (feed.hold) return true;
     // Not knowing whether this bot still owns its data folder is no yes: nothing is done until it is known again.
     if (stateFile.doubt !== doubted) {
