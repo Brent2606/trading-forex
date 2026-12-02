@@ -302,6 +302,20 @@ describe('locks that are left behind', () => {
     expect(locks()).toEqual(['neonfx-state.lock-2']);
   });
 
+  it('a bot that gives the folder back while the next one waits: that one starts right then, without a word', async () => {
+    stopped();
+    const lock = join(dir, locks()[0]);
+    // The bot of that lock stops as it should a moment later, in a process of its own.
+    const stopping = spawn(process.execPath, ['-e', `setTimeout(()=>require('fs').renameSync(${JSON.stringify(lock)},${JSON.stringify(`${lock}.given`)}),300)`]);
+    running.push(stopping);
+    await pause(50);
+    const s = open(5000);
+    const started = Date.now();
+    const got = s.load();
+    expect([got.from, got.problem, parseState(got.data.account)?.balance, locks()]).toEqual(['file', '', 100, ['neonfx-state.lock-2']]);
+    expect(Date.now() - started).toBeLessThan(4000);
+  });
+
   it('only the newest lock counts: one that was given back after an older one that was not', () => {
     stopped();
     writeFileSync(join(dir, 'neonfx-state.lock-5.given'), '');

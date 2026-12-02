@@ -353,7 +353,8 @@ export class StateFile<T extends Stored> {
         if (was && this.alive(newest.name, was, wait)) {
           return `Another NEONFX bot uses this data folder (${this.lockInfo(newest.name)}), so this one does nothing: it does not trade, it does not save and it writes over nothing. Stop one of them. Start this one again only after the other one has stopped`;
         }
-        if (was) this.tookOver = `A bot that used this data folder stopped without giving it back (${this.lockInfo(newest.name)}). This bot uses it now, and compares the files as after a power cut`;
+        // Only when it stood still all that time: one that was given back meanwhile is no takeover.
+        if (was && this.markOf(newest.name) === was) this.tookOver = `A bot that used this data folder stopped without giving it back (${this.lockInfo(newest.name)}). This bot uses it now, and compares the files as after a power cut`;
       }
       const number = (newest?.number ?? 0) + 1;
       if (number > MAX_LOCK) return `The bot can't claim this data folder, so it does nothing (${newest?.name} is the last lock there can be: remove the locks of runs that have stopped)`;

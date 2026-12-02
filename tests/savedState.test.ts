@@ -757,6 +757,32 @@ describe('a state file that something else changes while the bot runs', () => {
   });
 });
 
+describe('a lock that another bot makes while this one claims the folder', () => {
+  const locks = () => names().filter((n) => n.includes('.lock-'));
+  const claim = () => new StateFile<State>(path(MAIN), stateProblem, 3_600_000, () => clock, stateSummary, { wait: 0, beat: 0 });
+
+  it('a newer lock is never removed: the bot that made it uses the folder, and this one waits from its first look on', () => {
+    put(MAIN, whole(), T1);
+    const main = text(MAIN);
+    writeFileSync(path('neonfx-state.lock-1'), ''); // of a bot that stopped without giving it back
+    // Right while this bot writes its own lock, another one takes the number after it.
+    disk.before = (step, file) => {
+      if (step === 'write' && /^\d+$/.test(file) && !existsSync(path('neonfx-state.lock-3'))) writeFileSync(path('neonfx-state.lock-3'), '');
+    };
+    const s = claim();
+    const got = s.load();
+    disk.before = null;
+    // Already the renewal of the copy at the start sees it.
+    expect([got.from, s.held, locks()]).toEqual(['unclear', true, ['neonfx-state.lock-2', 'neonfx-state.lock-3']]);
+    expect(got.problem).toMatch(/^Another bot has taken over this data folder \(neonfx-state\.lock-3 is newer than neonfx-state\.lock-2 of this bot\), so nothing is traded or saved/);
+    const before = contents();
+    expect([s.save(whole()), s.held, locks()]).toEqual([false, true, ['neonfx-state.lock-2', 'neonfx-state.lock-3']]);
+    // It wrote over nothing.
+    for (const c of before) expect(contents()).toContain(c);
+    expect(text(MAIN)).toBe(main);
+  });
+});
+
 /** All names under which something that may hold a state can appear, next to the state file itself. */
 const RUN = '0123456789abcdef';
 const UNSAVED_NAME = 'neonfx-state.unsaved-0123456789ab.json';
@@ -837,6 +863,29 @@ describe('each file that may hold a state, when something else adds or changes i
       }
     },
   );
+
+  it('a file that is removed while the bot keeps what it saw, at each step of that: what it saw is kept, and so is its own state', () => {
+    for (const name of OTHERS) {
+      for (let at = 1; ; at++) {
+        clear();
+        const was = running();
+        const theirs = other(was.now, lost);
+        writeFileSync(path(name), theirs);
+        let steps = 0;
+        disk.before = () => {
+          if (++steps === at) rmSync(path(name), { force: true }); // as another bot does with its own write
+        };
+        const saved = was.r.save(() => {});
+        disk.before = null;
+        if (steps < at) break;
+        const f = was.r.file;
+        expect([name, at, saved, f.held, f.lost, f.error.includes('could not be kept either')]).toEqual([name, at, false, true, false, false]);
+        expect([name, at, names().filter(isOwn).length]).toEqual([name, at, 1]);
+        // Once it has looked at the file, what it saw there is kept, also when the file is gone now.
+        if (f.error.includes(`${name}: saved `)) expect([name, at, holds(theirs).length > 0]).toEqual([name, at, true]);
+      }
+    }
+  });
 
   const safe: [string, Made][] = [
     ['an earlier save of this run', ({ first }) => first],
