@@ -31,6 +31,8 @@ const disk = vi.hoisted(() => ({
   list: null as ((folder: string) => void) | null,
   /** Called right before a file is looked at (stat); it can throw, as a disk that does not answer. */
   stat: null as ((file: string) => void) | null,
+  /** Called right before a file is opened, linked, unlinked or removed; apart from `before`, so it changes no count of steps. */
+  names: null as ((op: 'open' | 'link' | 'unlink' | 'rm', file: string) => void) | null,
 }));
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof Fs>();
@@ -55,7 +57,23 @@ vi.mock('node:fs', async (original) => {
     disk.stat?.(String(f));
     return (fs.statSync as (...a: unknown[]) => unknown)(f, ...rest);
   }) as typeof fs.statSync;
-  return { ...fs, readFileSync, readdirSync, writeFileSync, renameSync, statSync, fsyncSync: () => disk.before?.('sync', '') };
+  const openSync = ((f: Fs.PathLike, ...rest: unknown[]) => {
+    disk.names?.('open', String(f));
+    return (fs.openSync as (...a: unknown[]) => unknown)(f, ...rest);
+  }) as typeof fs.openSync;
+  const linkSync = ((a: Fs.PathLike, b: Fs.PathLike) => {
+    disk.names?.('link', String(b));
+    return fs.linkSync(a, b);
+  }) as typeof fs.linkSync;
+  const unlinkSync = ((f: Fs.PathLike) => {
+    disk.names?.('unlink', String(f));
+    return fs.unlinkSync(f);
+  }) as typeof fs.unlinkSync;
+  const rmSync = ((f: Fs.PathLike, ...rest: unknown[]) => {
+    disk.names?.('rm', String(f));
+    return (fs.rmSync as (...a: unknown[]) => unknown)(f, ...rest);
+  }) as typeof fs.rmSync;
+  return { ...fs, readFileSync, readdirSync, writeFileSync, renameSync, statSync, openSync, linkSync, unlinkSync, rmSync, fsyncSync: () => disk.before?.('sync', '') };
 });
 
 type State = Saved & Stored & Record<string, unknown>;
@@ -71,7 +89,7 @@ beforeEach(() => {
   clock = Date.UTC(2026, 11, 1);
 });
 afterEach(() => {
-  Object.assign(disk, { full: false, before: null, read: null, list: null, stat: null });
+  Object.assign(disk, { full: false, before: null, read: null, list: null, stat: null, names: null });
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -1154,22 +1172,6 @@ describe('a folder that does not answer when the bot checks that it still owns i
       expect([theirs !== '', meta(LOCK)]).toEqual([true, theirs]);
     });
 
-    it('the lock is made again in the very moment before it is given back: the other one gets its name back, as it was', () => {
-      const { s } = running();
-      let theirs = '';
-      disk.before = (step, to) => {
-        if (step !== 'rename' || !to.endsWith(`${LOCK}.given`) || theirs) return;
-        rmSync(path(LOCK));
-        writeFileSync(path(LOCK), JSON.stringify({ run: 'another run' }));
-        theirs = meta(LOCK);
-      };
-      s.release();
-      disk.before = null;
-      const [ino, size, mtime] = theirs.split(' ');
-      const now = meta(LOCK).split(' ');
-      expect([theirs !== '', locks(), [now[0], now[1], now[2]], text(LOCK)]).toEqual([true, [LOCK], [ino, size, mtime], JSON.stringify({ run: 'another run' })]);
-    });
-
     it('when it stops right after its lock was made again by another run, it gives back nothing that is not its own', () => {
       const { s } = running();
       rmSync(path(LOCK));
@@ -1178,6 +1180,139 @@ describe('a folder that does not answer when the bot checks that it still owns i
       const theirs = meta(LOCK);
       s.release();
       expect([locks(), meta(LOCK)]).toEqual([[LOCK], theirs]);
+    });
+  });
+
+  describe('giving the folder back', () => {
+    const LOCK = 'neonfx-state.lock-1';
+    /** Everything of a lock that giving it back could change. */
+    const meta = (name: string) => {
+      const f = statSync(path(name));
+      return `${f.ino} ${f.size} ${f.mtimeMs} ${text(name)}`;
+    };
+    const given = (name: string) => Boolean((JSON.parse(text(name)) as { given?: unknown }).given);
+    /** Every name the bot makes, moves or removes while this runs: none, for giving back. */
+    function watching(): string[] {
+      const seen: string[] = [];
+      disk.names = (op, f) => void (op !== 'open' && seen.push(`${op} ${f.slice(dir.length + 1)}`));
+      disk.before = (step, to) => void (step === 'rename' && seen.push(`rename ${to.slice(dir.length + 1)}`));
+      return seen;
+    }
+    const later = () => whole((x) => void (x.account = traded(traded(traded(x.account), 20), 30)));
+
+    it('its own lock: it is marked as given back in the file itself, under the same name, and the next bot starts at once and without a word', () => {
+      const { s, next } = running();
+      const ino = statSync(path(LOCK)).ino;
+      const run = (JSON.parse(text(LOCK)) as { run: string }).run;
+      const seen = watching();
+      s.release();
+      Object.assign(disk, { names: null, before: null });
+      expect([locks(), statSync(path(LOCK)).ino === ino, (JSON.parse(text(LOCK)) as { run: string }).run === run, given(LOCK), seen]).toEqual([[LOCK], true, true, true, []]);
+      expect([s.mayWrite(), s.save(next)]).toEqual(['no', false]);
+      // The next one, with a real wait: it does not wait, and has nothing to say about it.
+      const second = new StateFile<State>(path(MAIN), stateProblem, 3_600_000, () => clock, stateSummary, { wait: 2000, beat: 0 });
+      const t0 = Date.now();
+      const got = second.load();
+      expect([got.from, got.problem, Date.now() - t0 < 1000, locks()]).toEqual(['file', '', true, ['neonfx-state.lock-2']]);
+    });
+
+    it('another run makes the lock again right before it is opened to be given back: that lock stays exactly as it is, and its bot stays the owner', () => {
+      const { s } = running();
+      let other: StateFile<State> | null = null;
+      let theirs = '';
+      disk.names = (op, f) => {
+        if (op !== 'open' || f !== path(LOCK) || other) return;
+        disk.names = null;
+        rmSync(path(LOCK));
+        other = claim();
+        other.load();
+        theirs = meta(LOCK);
+      };
+      s.release();
+      disk.names = null;
+      expect([theirs !== '', meta(LOCK), given(LOCK), locks()]).toEqual([true, theirs, false, [LOCK]]);
+      // Its bot, looking meanwhile and after: still the owner, and it can save.
+      clock += 1_000;
+      expect([other!.changed(), other!.mayWrite(), other!.save(later()), other!.held]).toEqual([false, 'yes', true, false]);
+    });
+
+    it('another run makes the name again right after the bot opened its own lock: the mark goes into its own file only, never into the new one', () => {
+      const { s } = running();
+      let other: StateFile<State> | null = null;
+      let theirs = '';
+      // Right after it has read its own lock through the descriptor it writes the mark with.
+      disk.read = (f) => {
+        if (!/^\d+$/.test(f) || other) return;
+        disk.read = null;
+        rmSync(path(LOCK));
+        other = claim();
+        other.load();
+        theirs = meta(LOCK);
+      };
+      s.release();
+      disk.read = null;
+      expect([theirs !== '', meta(LOCK), given(LOCK), locks()]).toEqual([true, theirs, false, [LOCK]]);
+      clock += 1_000;
+      expect([other!.changed(), other!.mayWrite(), other!.save(later()), other!.held]).toEqual([false, 'yes', true, false]);
+    });
+
+    it('giving back needs no rename, link, unlink or removal: when each of those fails, it is given back all the same, and nothing else changes', () => {
+      const { s } = running();
+      const seen: string[] = [];
+      disk.names = (op, f) => {
+        if (op === 'open') return;
+        seen.push(`${op} ${f}`);
+        throw Object.assign(new Error(`EIO: i/o error, ${op}`), { code: 'EIO' });
+      };
+      disk.before = (step, to) => {
+        if (step !== 'rename') return;
+        seen.push(`rename ${to}`);
+        throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' });
+      };
+      s.release();
+      Object.assign(disk, { names: null, before: null });
+      expect([seen, locks(), given(LOCK)]).toEqual([[], [LOCK], true]);
+    });
+
+    it('the folder can not be listed while it gives it back: it gives nothing back and touches nothing, and the next bot waits as after a power cut', () => {
+      const { s } = running();
+      const mine = meta(LOCK);
+      silent();
+      const seen = watching();
+      s.release();
+      Object.assign(disk, { names: null, before: null });
+      ok();
+      expect([meta(LOCK), given(LOCK), locks(), seen]).toEqual([mine, false, [LOCK], []]);
+      const next = claim();
+      const got = next.load();
+      expect([got.from, got.problem]).toEqual(['file', expect.stringMatching(/stopped without giving it back/)]);
+    });
+
+    it('an error it did not expect (its lock can not be opened): nothing is given back, renamed or removed, and it does not throw', () => {
+      const { s } = running();
+      const mine = meta(LOCK);
+      const seen = watching();
+      disk.names = (op, f) => {
+        if (op === 'open' && f === path(LOCK)) throw Object.assign(new Error('EIO: i/o error, open'), { code: 'EIO' });
+        if (op !== 'open') seen.push(`${op} ${f}`);
+      };
+      expect(() => s.release()).not.toThrow();
+      Object.assign(disk, { names: null, before: null });
+      expect([meta(LOCK), given(LOCK), locks(), seen]).toEqual([mine, false, [LOCK], []]);
+    });
+
+    it('a lock whose content can not be read when the next bot starts is never taken for given back: that bot does nothing', () => {
+      const { s } = running();
+      disk.read = (f) => {
+        if (f === path(LOCK)) throw Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' });
+      };
+      const other = claim();
+      const got = other.load();
+      disk.read = null;
+      expect([got.from, other.refused, locks()]).toEqual(['unclear', true, [LOCK]]);
+      expect(other.error).toMatch(/^This bot can't check whether another bot uses this data folder \(neonfx-state\.lock-1: EIO/);
+      clock += 1_000;
+      expect([s.changed(), s.held]).toEqual([false, false]);
     });
   });
 

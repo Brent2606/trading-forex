@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, fstatSync, fsyncSync, futimesSync, linkSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
+import { closeSync, fstatSync, fsyncSync, ftruncateSync, futimesSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync, type Stats } from 'node:fs';
 import { hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -427,7 +427,8 @@ export class StateFile<T extends Stored> {
       if (newest && !newest.given) {
         // Only a lock that is not there is gone: one that can't be looked at may be of a bot that runs.
         try {
-          const was = this.markOf(newest.name);
+          // One that says itself that it was given back (see release) is not waited for.
+          const was = this.givenBack(newest.name) ? null : this.markOf(newest.name);
           if (was && this.alive(newest.name, was, wait)) {
             return `Another NEONFX bot uses this data folder (${this.lockInfo(newest.name)}), so this one does nothing: it does not trade, it does not save and it writes over nothing. Stop one of them. Start this one again only after the other one has stopped`;
           }
@@ -510,26 +511,61 @@ export class StateFile<T extends Stored> {
     }
   }
 
-  /** Gives the files back, when this run stops: the next one can then start at once. After this nothing is saved. */
+  /**
+   * Gives the files back, when this run stops: the next one can then start at once. After this
+   * nothing is saved.
+   *
+   * The lock keeps its name: what says that it was given back is written into the lock itself
+   * (`given`). That is done through the file it was opened as, and only when that is the very
+   * file this run made, with its run in it (see isOwnLock). So no name is made, moved or removed,
+   * and a lock that another run made under the same name, whenever that happens, is never touched.
+   * When it can't be checked that this run still owns the folder, nothing is given back: the next
+   * run then waits until the lock stands still, as after a power cut.
+   */
   release(): void {
     this.given = true;
     if (this.beating) clearInterval(this.beating);
     this.beating = null;
     try {
-      // Only its own lock, and only while that still counts.
-      if (this.lock && this.owner()) {
-        const given = `${this.lock}.given`;
-        renameSync(this.lock, given);
-        // A file system has no rename "only if it is still this file", so it is checked right after.
-        // Was it another file after all (a lock made again by hand in that very moment), it gets its
-        // name back, without going over anything.
-        if (!this.isOwnLock(statSync(given), readFileSync(given, 'utf8'))) {
-          linkSync(given, this.lock);
-          unlinkSync(given);
-        }
-      }
+      if (!this.lock || !this.owner()) return;
     } catch {
-      /* The next run then waits until it sees that nothing touches it any more. */
+      return;
+    }
+    let fd: number | null = null;
+    try {
+      fd = openSync(this.lock, 'r+');
+      const content = readFileSync(fd, 'utf8');
+      if (!this.isOwnLock(fstatSync(fd), content)) return;
+      const text = JSON.stringify({ ...(JSON.parse(content) as Record<string, unknown>), given: new Date().toISOString() });
+      writeSync(fd, text, 0, 'utf8');
+      ftruncateSync(fd, Buffer.byteLength(text));
+      fsyncSync(fd);
+    } catch {
+      /* Not given back: the next run then waits until it sees that nothing touches it any more. */
+    } finally {
+      if (fd !== null) closeSync(fd);
+    }
+  }
+
+  /**
+   * Whether a lock says that it was given back by what is in it (see release); `.given` in its name
+   * is seen in locks(). A lock that is gone or a folder says nothing; one that can't be read
+   * throws, as it may be of a bot that runs.
+   */
+  private givenBack(name: string): boolean {
+    let content: string;
+    try {
+      content = readFileSync(join(dirname(this.file), name), 'utf8');
+    } catch (e) {
+      // Gone, or a folder: it holds no mark. It then counts only by whether it changes (see alive).
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'EISDIR') return false;
+      throw e;
+    }
+    try {
+      return Boolean((JSON.parse(content) as { given?: unknown }).given);
+    } catch {
+      return false; // being written, or not a lock of this version: it is not taken for given back
     }
   }
 
@@ -612,7 +648,8 @@ export class StateFile<T extends Stored> {
     for (let waited = 0; waited < wait; waited += 100) {
       Atomics.wait(sleep, 0, 0, 100);
       const now = this.markOf(name);
-      if (now !== was) return now !== null;
+      // It changes when it is touched, and also when it is given back.
+      if (now !== was) return now !== null && !this.givenBack(name);
     }
     return false;
   }

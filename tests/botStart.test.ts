@@ -350,6 +350,8 @@ const put = (name: string, state: OnDisk) => writeFileSync(path(name), JSON.stri
 /** All that may hold a state. The locks (see locks) do not: they only say which bot uses the folder. */
 const stateFiles = () => Object.fromEntries(readdirSync(path('')).filter((n) => n.startsWith('neonfx-state') && !n.includes('.lock-')).map((n) => [n, read(n)]));
 const locks = () => readdirSync(path('')).filter((n) => n.startsWith('neonfx-state.lock-')).sort();
+/** The locks, each with whether it says that it was given back: a lock keeps its name (see StateFile.release). */
+const lockStates = () => locks().map((n) => `${n}${(JSON.parse(read(n)) as { given?: unknown }).given ? ' given back' : ''}`);
 
 it('a bot whose state file is older than its copy goes on with the copy, once, and keeps both', async () => {
   const older = { ...account(), savedAt: Date.UTC(2026, 10, 30, 10) };
@@ -421,7 +423,7 @@ it('a bot with two accounts that contradict each other waits for its owner, and 
     expect(stateFiles()).toMatchObject(before);
     expect(Object.keys(stateFiles())).toHaveLength(4);
     // Waiting, it still had the folder: another bot could not start on it. Now it has given it back.
-    expect(locks()).toEqual([expect.stringMatching(/^neonfx-state\.lock-\d+\.given$/)]);
+    expect(lockStates()).toEqual([expect.stringMatching(/^neonfx-state\.lock-\d+ given back$/)]);
     expect([existsSync(path('neonfx-market.json.gz')), existsSync(path('ctrader-tokens.json')), /made-up-|Crash|Fatal|State saved/.test(output)]).toEqual([false, false, false]);
     if (env !== everything) continue;
     const sent = output.match(/^SENT .+$/gm)!;
@@ -608,7 +610,7 @@ it('a second bot on the folder of one that runs does nothing at all, and the fir
   const gone = new Promise((r) => first.once('exit', r));
   first.kill('SIGTERM');
   await gone;
-  expect([locks(), /Crash|Fatal|PAUSED|another NEONFX bot/i.test(firstSaid)]).toEqual([['neonfx-state.lock-1.given'], false]);
+  expect([lockStates(), /Crash|Fatal|PAUSED|another NEONFX bot/i.test(firstSaid)]).toEqual([['neonfx-state.lock-1 given back'], false]);
   // The next start is at once, without a word, and goes on with what the first one did.
   const next = await start(SIM_ON);
   expect([next.feed.startsWith('SIM · '), check(next, 'save').state === 'fail', locks()]).toEqual([true, false, ['neonfx-state.lock-2']]);
@@ -667,7 +669,7 @@ it('two bots that start at the same moment: one of them trades, the other one to
       await gone;
     }
   }
-  expect([locks(), /Crash|Fatal/.test(said)]).toEqual([['neonfx-state.lock-1.given'], false]);
+  expect([lockStates(), /Crash|Fatal/.test(said)]).toEqual([['neonfx-state.lock-1 given back'], false]);
 });
 
 it('a running bot whose folder another bot takes over stops at once: it trades nothing, writes nothing over, and gives back nothing that is not its own', async () => {
@@ -755,7 +757,7 @@ it('a data folder that does not answer for a moment: nothing is done until it do
   expect(output).toMatch(/Trading waits: this bot can't check now that it still owns its data folder \(.*EACCES/);
   expect(output).toMatch(/This bot can check again that it owns its data folder: trading goes on/);
   await stop('SIGTERM');
-  expect([locks(), /Crash|Fatal/.test(output)]).toEqual([['neonfx-state.lock-1.given'], false]);
+  expect([lockStates(), /Crash|Fatal/.test(output)]).toEqual([['neonfx-state.lock-1 given back'], false]);
 });
 
 // Also without prices: the look at the files does not wait for a broker.
@@ -826,7 +828,7 @@ it(`a save that came by while the data folder did not answer is made as soon as 
   await sleep(2500);
   expect(saveNumber() - made).toBe(2);
   await stop('SIGTERM');
-  expect([locks(), /Crash|Fatal/.test(output)]).toEqual([['neonfx-state.lock-1.given'], false]);
+  expect([lockStates(), /Crash|Fatal/.test(output)]).toEqual([['neonfx-state.lock-1 given back'], false]);
 });
 }
 

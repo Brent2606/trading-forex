@@ -89,6 +89,8 @@ async function end(p: ChildProcess, signal: NodeJS.Signals): Promise<void> {
 }
 const names = () => readdirSync(dir).sort();
 const locks = () => names().filter((n) => n.includes('.lock-'));
+/** A lock that was given back says so itself, and keeps its name (see StateFile.release). */
+const givenBack = (name: string) => Boolean((JSON.parse(readFileSync(join(dir, name), 'utf8')) as { given?: unknown }).given);
 /** Every run that has a state in one of the files, or a write that is not finished. */
 function runs(): Set<string> {
   const found = new Set<string>();
@@ -152,7 +154,7 @@ describe('with bots that are processes of their own', () => {
       await until(() => owner.saved > now + 20);
       expect([owner.held, runs().size, locks()]).toEqual([null, 1, ['neonfx-state.lock-1']]);
       await end(owner.p, 'SIGTERM');
-      expect(locks()).toEqual(['neonfx-state.lock-1.given']);
+      expect([locks(), givenBack('neonfx-state.lock-1')]).toEqual([['neonfx-state.lock-1'], true]);
       expect(highest()).toBe(owner.saved);
     }
   });
@@ -170,7 +172,7 @@ describe('with bots that are processes of their own', () => {
     expect([first.held, second.saves, runs().size]).toEqual([null, 0, 1]);
     await end(second.p, 'SIGTERM');
     await end(first.p, 'SIGTERM');
-    expect([highest(), locks()]).toEqual([first.saved, ['neonfx-state.lock-1.given']]);
+    expect([highest(), locks(), givenBack('neonfx-state.lock-1')]).toEqual([first.saved, ['neonfx-state.lock-1'], true]);
   });
 
   it('a bot that was killed in the middle of its saves is taken over only after its lock stood still, and nothing it saved is lost', async () => {
@@ -292,7 +294,7 @@ describe('locks that are left behind', () => {
     s.load();
     s.save(state(7));
     s.release();
-    expect(locks()).toEqual(['neonfx-state.lock-1.given']);
+    expect([locks(), givenBack('neonfx-state.lock-1')]).toEqual([['neonfx-state.lock-1'], true]);
     // After it gave the folder back, it writes nothing more.
     expect([s.save(state(8)), s.changed()]).toEqual([false, false]);
     const next = open(60_000);
@@ -314,6 +316,21 @@ describe('locks that are left behind', () => {
     const got = s.load();
     expect([got.from, got.problem, parseState(got.data.account)?.balance, locks()]).toEqual(['file', '', 100, ['neonfx-state.lock-2']]);
     expect(Date.now() - started).toBeLessThan(4000);
+  });
+
+  it('a bot whose lock stands still gives the folder back while the next one waits: that one starts right then, without a word', async () => {
+    // A bot of its own that does not touch its lock, so the next one waits for it.
+    const first = bot(60_000, 0);
+    await until(() => first.saves > 5);
+    // It is stopped as it should be a moment later, by a process of its own: this one waits meanwhile.
+    running.push(spawn(process.execPath, ['-e', `setTimeout(()=>process.kill(${first.p.pid},'SIGTERM'),300)`]));
+    await pause(50);
+    const s = open(5000);
+    const started = Date.now();
+    const got = s.load();
+    expect([got.from, got.problem, Date.now() - started < 4000, locks()]).toEqual(['file', '', true, ['neonfx-state.lock-2']]);
+    await until(() => first.p.exitCode !== null || first.p.signalCode !== null);
+    expect([first.out.includes('GIVEN'), highest()]).toEqual([true, first.saved]);
   });
 
   it('only the newest lock counts: one that was given back after an older one that was not', () => {
