@@ -101,7 +101,7 @@ const MADE_UP_CTRADER = `data:text/javascript,${encodeURIComponent(`${decodeURIC
     return { low, deltaOpen: Math.round(o * S) - low, deltaHigh: high - low, deltaClose: Math.round(c * S) - low, utcTimestampInMinutes: t / MIN, volume: 100 };
   };
   const later = globalThis.setTimeout;
-  globalThis.setTimeout = (f, ms, ...a) => later(f, String(f).includes('refreshTokens') ? 1000 : ms > 0 && ms <= 250 && String(f).includes('[native code]') ? 0 : ms, ...a);
+  globalThis.setTimeout = (f, ms, ...a) => later(f, String(f).includes('refreshTokens') ? 1000 : /CTraderClient\.history/.test(new Error().stack ?? '') ? 0 : ms, ...a);
   let pairs = 0;
   globalThis.WebSocket = class {
     constructor() { queueMicrotask(() => this.onopen?.()); }
@@ -743,7 +743,9 @@ it('a data folder that does not answer for a moment: nothing is done until it do
   expect([locks(), /Crash|Fatal/.test(output)]).toEqual([['neonfx-state.lock-1.given'], false]);
 });
 
-it('a save that came by while the data folder did not answer is made as soon as it does: until then the bot does not say that the state is saved', async () => {
+// Also without prices: the look at the files does not wait for a broker.
+for (const [where, prices] of [['on the simulator', SIM_ON], ['without a broker', {}]] as const) {
+it(`a save that came by while the data folder did not answer is made as soon as it does: until then the bot does not say that the state is saved (${where})`, async () => {
   account();
   const order = onDisk().account.orders[0].id;
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -757,16 +759,21 @@ it('a save that came by while the data folder did not answer is made as soon as 
   const saveNumber = () => (onDisk() as OnDisk & { line: [string, number][] }).line.at(-1)![1];
   // Nothing but the save of every 30 seconds can save here, and that one only comes when this test
   // asks for it: the autopilot is off, and the account has no position or order left to trade.
-  let s = await start({ ...SIM_ON, ...MESSAGES, NEONFX_AUTO_LOCK: 'off', NEONFX_AUTO: 'off' }, SAVE_ON_USR2);
+  // Without a broker there are no prices: nothing trades, and the open position can't be closed.
+  let s = await start({ ...prices, ...MESSAGES, NEONFX_AUTO_LOCK: 'off', NEONFX_AUTO: 'off' }, SAVE_ON_USR2);
+  const priced = s.feed.startsWith('SIM · ');
+  const feed = s.feed;
+  expect([priced, s.marketOpen === false || priced]).toEqual([where === 'on the simulator', true]);
   expect(await op({ op: 'cancelOrder', id: order })).toEqual({ ok: true });
-  for (const end = Date.now() + 10_000; s.positions.length && Date.now() < end; s = await status()) {
+  for (const end = Date.now() + 10_000; priced && s.positions.length && Date.now() < end; s = await status()) {
     for (const p of s.positions) await op({ op: 'close', id: p.id });
     await sleep(100);
   }
   bot!.kill('SIGUSR2');
   for (const end = Date.now() + 10_000; ((await save()).state !== 'ok' || onDisk().account.orders.length) && Date.now() < end; ) await sleep(50);
   await sleep(300); // a save right after the last trade has been made by now
-  expect([(await save()).state, s.autopilot.enabled, s.positions.length, onDisk().account.positions.length, onDisk().account.orders.length]).toEqual(['ok', false, 0, 0, 0]);
+  const open = priced ? 0 : 1;
+  expect([(await save()).state, s.autopilot.enabled, s.positions.length, onDisk().account.positions.length, onDisk().account.orders.length]).toEqual(['ok', false, open, open, 0]);
   const before = file();
   const state = read('neonfx-state.json');
   const made = saveNumber();
@@ -794,7 +801,7 @@ it('a save that came by while the data folder did not answer is made as soon as 
   }
   expect([tooEarly, written, Date.now() - t0 < 4000]).toEqual([[], true, true]);
   s = await status();
-  expect([check(s, 'save').state, s.closedReason === IN_DOUBT, s.feed.startsWith('SIM · ')]).toEqual(['ok', false, true]);
+  expect([check(s, 'save').state, s.closedReason === IN_DOUBT, s.feed]).toEqual(['ok', false, feed]);
   expect(check(s, 'save').text).toMatch(/^Saved \d seconds ago$/);
   // The one that failed had a number too, so this is the second save after the last good one.
   expect([saveNumber() - made, onDisk().savedAt! > (JSON.parse(state) as OnDisk).savedAt!]).toEqual([2, true]);
@@ -806,6 +813,7 @@ it('a save that came by while the data folder did not answer is made as soon as 
   await stop('SIGTERM');
   expect([locks(), /Crash|Fatal/.test(output)]).toEqual([['neonfx-state.lock-1.given'], false]);
 });
+}
 
 describe('the cTrader session of a bot that may not use its data folder', () => {
   const TOKENS = 'ctrader-tokens.json';

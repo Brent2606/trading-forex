@@ -240,7 +240,10 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
     geldt als alleen het teruglezen direct na het wegschrijven mislukte. Een opslag die alleen
     mislukte omdat het eigendom niet te controleren was, haalt de bot in zodra dat weer kan, en
     niet pas bij de volgende ronde van 30 seconden. Tot die opslag gelukt is, blijft de melding
-    staan: de status zegt dan niet dat de toestand is opgeslagen. Is de map
+    staan: de status zegt dan niet dat de toestand is opgeslagen. Hetzelfde geldt als het
+    toestandsbestand verdwijnt terwijl de bot draait: hij schrijft het direct opnieuw. Een nieuw
+    cTrader-tokenpaar schrijft hij in die tijd niet weg: dat wacht in het geheugen tot hij weer
+    weet dat de map van hem is. Is de map
     intussen overgenomen, dan gaat hij ook in HOLD. Na tien controles zonder antwoord gaat hij
     eveneens in HOLD. Dat is meestal iets minder dan tien seconden: elke ronde en elk verzoek uit
     de terminal telt als controle.
@@ -258,8 +261,9 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
 
   De statuspagina en de terminal blijven te bekijken, maar de getoonde rekening kan de verkeerde
   zijn. Het lab mag in het geheugen doorrekenen; niets daarvan wordt bewaard of gebruikt. Begon de
-  HOLD terwijl de bot al met een broker verbonden was, dan kan die verbinding nog koersen
-  ontvangen. Die worden niet gebruikt, en er wordt geen nieuwe verbinding gemaakt. De bot gaat in
+  HOLD terwijl de bot al met een broker verbonden was, dan sluit hij die verbinding direct, net
+  als bij een start in HOLD. Hij vraagt dan ook geen nieuwe cTrader-tokens meer, en het
+  tokenbestand schrijft hij nooit meer als een andere bot de map heeft overgenomen. De bot gaat in
   HOLD als het niet duidelijk is welke bewaarde toestand klopt, als iets anders zijn bestanden
   heeft gewijzigd, als de datamap of een bestand tien controles lang niet te lezen is, en als een
   andere bot de datamap gebruikt of heeft overgenomen.
@@ -375,7 +379,10 @@ NEONFX_CTRADER_ACCOUNT=<rekeningnummer, optioneel: anders het eerste demo-accoun
   zelf: de slotkoers van de laatste candle. Dezelfde koersen geven daardoor altijd dezelfde
   scores. Het blijft één vaste koers voor de hele historie.
 * Tokens verlopen na ongeveer 30 dagen; de bot ververst ze zelf en bewaart ze in
-  `data/ctrader-tokens.json`.
+  `data/ctrader-tokens.json`. Dat bestand hoort, net als de toestand, bij de bot die de datamap
+  gebruikt: alleen die schrijft het. Kan een bot even niet nagaan of de map nog van hem is, dan
+  wacht een nieuw paar in het geheugen tot dat weer kan. Een bot die de map kwijt is, schrijft het
+  nooit; weigert cTrader bij de volgende start het bewaarde paar, autoriseer dan opnieuw.
 * Op een server: `deploy/neonfx-set-ctrader` vraagt de waarden en zet ze in `.env` (zie
   `deploy/README.md` voor de serverinstallatie, back-ups en updates).
 
@@ -584,9 +591,14 @@ the bot then knows what it saved and when. Anything else in the file means hold.
 when only reading the file back right after the rename failed. A save that failed only because
 ownership could not be checked is made again as soon as it can (`StateFile.owed`, asked by
 `blocked()` in `bot/main.ts`), and not with the next round of saves. Its message stays until that
-save goes through: the status never says saved for a state that is on no disk. The status page and the API stay up; the
-account they show may be the wrong one. A broker connection that was already open may still
-receive prices, which are not used; no new connection is made.
+save goes through: the status never says saved for a state that is on no disk. The same holds for
+a state file that is gone while the bot runs. The status page and the API stay up; the
+account they show may be the wrong one. A broker connection that was already open stays open
+while ownership is unknown, and its prices are not used. A new cTrader token pair is only written
+while the bot provably owns the folder (`StateFile.mayWrite`): while that is unknown it waits in
+memory, and a bot that lost the folder never writes it. Going on hold closes the broker
+connection, as starting on hold does, and a connection that comes in after that is closed at once
+(`BrokerLink`).
 
 ### How this is checked
 
@@ -594,7 +606,7 @@ receive prices, which are not used; no new connection is made.
 | --- | --- |
 | Proven by tests with real processes | One bot per folder: separate Node processes started at the same moment, killed with `SIGKILL` while saving, frozen with `SIGSTOP` past the wait (`tests/ownership.test.ts`). The real built bot: a second bot, two at once, a crash and restart, a folder taken over while it trades, taken over while only the autopilot round runs, a folder that does not answer for a moment, files changed while it runs (`tests/botStart.test.ts`). |
 | Tested in one process, with a disk that can be stopped at each step | Power cuts and other writers at every write, sync and rename; another bot that takes over right after the last look and right before the rename; a folder that can't be listed, or does not answer the look for the lock before a save, before and after the rename, with and without a takeover, and then answers again (`tests/savedState.test.ts`, `tests/stateFile.test.ts`). |
-| Tested with made-up brokers | OANDA answers of every kind, also about orders: only GET requests for prices and bars leave the bot. cTrader: order messages and unknown ones are refused before they are sent; live accounts and every address but the demo one are refused (`tests/paperIsolation.test.ts`, `tests/ctrader.test.ts`, `tests/botStart.test.ts`). |
+| Tested with made-up brokers | OANDA answers of every kind, also about orders: only GET requests for prices and bars leave the bot. cTrader: order messages and unknown ones are refused before they are sent; live accounts and every address but the demo one are refused (`tests/paperIsolation.test.ts`, `tests/ctrader.test.ts`, `tests/botStart.test.ts`). The real built bot on a made-up cTrader demo account: once taken over it closes its session, asks for no new token pair and never writes the token file again; while ownership is unknown a new pair waits in memory (`tests/botStart.test.ts`). |
 | Only checked by reading the code and its build | The built bot contains no HTTP method but GET (OANDA) and POST (messages to the owner), and no cTrader message for an order (`tests/botStart.test.ts`, `tests/paperIsolation.test.ts`). Notifications only go to the addresses that are set for them. |
 | Not tested with the real systems | A real OANDA or cTrader connection, Docker, the server, running for weeks, a real power cut, a network folder, a clock that is set while the bot runs. |
 
