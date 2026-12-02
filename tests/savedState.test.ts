@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type * as Fs from 'node:fs';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -22,9 +22,18 @@ import { Rng } from '../src/core/rng';
  * sync or a rename (with its new name). There something else can do its work. Waiting for the
  * disk takes most of the time and changes nothing here; the tests of the real bot (botStart) do it.
  */
-const disk = vi.hoisted(() => ({ full: false, before: null as ((step: 'write' | 'sync' | 'rename', file: string) => void) | null }));
+const disk = vi.hoisted(() => ({
+  full: false,
+  before: null as ((step: 'write' | 'sync' | 'rename', file: string) => void) | null,
+  /** Called right before a file is read: the bot reads a file to compare it, and right before it would be replaced. */
+  read: null as ((file: string) => void) | null,
+}));
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof Fs>();
+  const readFileSync = ((f: Fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    disk.read?.(String(f));
+    return (fs.readFileSync as (...a: unknown[]) => unknown)(f, ...rest);
+  }) as typeof fs.readFileSync;
   const writeFileSync = (f: Fs.PathOrFileDescriptor, d: string | NodeJS.ArrayBufferView) => {
     disk.before?.('write', String(f));
     if (disk.full) throw new Error('ENOSPC: no space left');
@@ -34,7 +43,7 @@ vi.mock('node:fs', async (original) => {
     disk.before?.('rename', String(b));
     fs.renameSync(a, b);
   };
-  return { ...fs, writeFileSync, renameSync, fsyncSync: () => disk.before?.('sync', '') };
+  return { ...fs, readFileSync, writeFileSync, renameSync, fsyncSync: () => disk.before?.('sync', '') };
 });
 
 type State = Saved & Stored & Record<string, unknown>;
@@ -50,7 +59,7 @@ beforeEach(() => {
   clock = Date.UTC(2026, 11, 1);
 });
 afterEach(() => {
-  Object.assign(disk, { full: false, before: null });
+  Object.assign(disk, { full: false, before: null, read: null });
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -780,6 +789,101 @@ describe('a lock that another bot makes while this one claims the folder', () =>
     // It wrote over nothing.
     for (const c of before) expect(contents()).toContain(c);
     expect(text(MAIN)).toBe(main);
+  });
+});
+
+describe('another bot that takes over in the last moments of a save', () => {
+  const locks = () => names().filter((n) => n.includes('.lock-'));
+  const claim = () => new StateFile<State>(path(MAIN), stateProblem, 3_600_000, () => clock, stateSummary, { wait: 0, beat: 0 });
+  const TAKEN = /^Another bot has taken over this data folder \(neonfx-state\.lock-2 is newer than neonfx-state\.lock-1 of this bot\), so nothing is traded or saved/;
+  /** A bot that has saved once, and the state it saves next. */
+  function running() {
+    put(MAIN, whole(), T1);
+    const s = claim();
+    expect(s.load().from).toBe('file');
+    expect(s.save(whole((x) => void (x.account = traded(x.account))))).toBe(true);
+    clock += 60_000;
+    const next = whole((x) => void (x.account = traded(traded(x.account), 20)));
+    return { s, next, saved: s.savedAt, main: text(MAIN), copy: text(COPY) };
+  }
+
+  it('right after its last look at the files, before the state file is replaced: it writes nothing over it, and stops at once', () => {
+    const { s, next, saved, main, copy } = running();
+    // The last look reads the state file last. Right after that, another bot takes the folder.
+    let armed = false;
+    disk.before = (step, file) => {
+      if (step === 'write' && file.startsWith(path(`${MAIN}.`))) armed = true;
+    };
+    disk.read = (file) => {
+      if (!armed || file !== path(MAIN)) return;
+      [disk.before, disk.read] = [null, null];
+      writeFileSync(path('neonfx-state.lock-2'), '');
+    };
+    expect([s.save(next), s.held, s.savedAt]).toEqual([false, true, saved]);
+    expect(s.error).toMatch(TAKEN);
+    expect([text(MAIN), text(COPY), locks()]).toEqual([main, copy, ['neonfx-state.lock-1', 'neonfx-state.lock-2']]);
+    // What it had not saved yet is kept under a name of its own, and nothing else is written.
+    const unsaved = names().filter((n) => /^neonfx-state\.unsaved-[0-9a-f]{12}\.json$/.test(n));
+    expect(unsaved.map((n) => account(parse(n)).balance)).toEqual([account(next).balance]);
+    expect(names().filter((n) => n.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('right before the rename, the one step that no look can come right before: it stops at once, and never says that it saved', () => {
+    const { s, next, saved } = running();
+    disk.before = (step, file) => {
+      if (step !== 'rename' || file !== path(MAIN)) return;
+      disk.before = null;
+      writeFileSync(path('neonfx-state.lock-2'), '');
+    };
+    expect([s.save(next), s.held, s.savedAt]).toEqual([false, true, saved]);
+    expect(s.error).toMatch(TAKEN);
+    expect(s.save(next)).toBe(false);
+    // The rename itself went through, so that state is in the file: the next bot goes on with it.
+    expect(account(parse(MAIN)).balance).toBe(account(next).balance);
+    const after = claim();
+    expect([after.load().from, after.held, account(parse(MAIN)).balance]).toEqual(['file', false, account(next).balance]);
+  });
+
+  it('a real second bot that starts in that moment goes on with what this bot was writing: nothing is lost, and nothing is written over twice', () => {
+    const { s, next, saved } = running();
+    const other: { bot?: StateFile<State>; got?: LoadedState<State> } = {};
+    disk.before = (step, file) => {
+      if (step !== 'rename' || file !== path(MAIN)) return;
+      disk.before = null;
+      other.bot = claim();
+      other.got = other.bot.load();
+    };
+    expect([s.save(next), s.held, s.savedAt]).toEqual([false, true, saved]);
+    expect(s.error).toMatch(TAKEN);
+    // The second bot found the write of the first one, and went on with it.
+    const [second, got] = [other.bot!, other.got!];
+    expect([got.from, account(got.data as State).balance, second.held]).toEqual(['copy', account(next).balance, false]);
+    const own = text(MAIN);
+    // The first one writes nothing any more; the second one saves as usual.
+    expect(s.save(next)).toBe(false);
+    expect(text(MAIN)).toBe(own);
+    clock += 60_000;
+    const later = whole((x) => void (x.account = traded(traded(traded(x.account), 20), 30)));
+    expect(second.save(later)).toBe(true);
+    second.release();
+    const third = claim();
+    expect([third.load().from, third.held, account(parse(MAIN)).balance]).toEqual(['file', false, account(later).balance]);
+  });
+
+  it('a folder that can no longer be listed: after a while it waits, says that it is the folder, and keeps what it had not saved', () => {
+    const { s, next, main, copy } = running();
+    chmodSync(dir, 0o300); // files can still be read and written, but the folder can't be listed
+    try {
+      const looks = Array.from({ length: 10 }, () => s.changed());
+      expect(looks).toEqual([...Array(9).fill(false), true]);
+      expect([s.save(next), s.held, s.lost]).toEqual([false, true, false]);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    expect(s.error).toMatch(/^The data folder can't be read any more, so nothing is traded or saved\. What this bot had not saved yet is kept, but the files can't be listed now: EACCES/);
+    expect([text(MAIN), text(COPY)]).toEqual([main, copy]);
+    const unsaved = names().filter((n) => /^neonfx-state\.unsaved-[0-9a-f]{12}\.json$/.test(n));
+    expect(unsaved.map((n) => account(parse(n)).balance)).toEqual([account(next).balance]);
   });
 });
 

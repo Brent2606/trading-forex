@@ -198,10 +198,17 @@ export class StateFile<T extends Stored> {
   get refused(): boolean {
     return this.refusedBy;
   }
+  /** Another run has taken the files over from this one (see owner): it never uses them again. */
+  get displaced(): boolean {
+    return this.ousted !== '';
+  }
   /** Said once when this run took over from one that stopped without giving the files back. */
   private tookOver = '';
-  /** On hold because of this file, and this state of the bot itself still has to be kept. */
-  private pending: { source: string; mine: Buffer; what: string } | null = null;
+  /**
+   * On hold because of this file, and this state of the bot itself still has to be kept (`kept`
+   * false), or is kept while the files could not be listed to say what there is.
+   */
+  private pending: { source: string; mine: Buffer; what: string; kept: boolean } | null = null;
 
   constructor(
     readonly file: string,
@@ -306,7 +313,12 @@ export class StateFile<T extends Stored> {
   private foreign(withCopy = false): string {
     let failed: unknown = null;
     // First of all: this run still is the one that may use the files.
-    if (this.lock && !this.owner()) return this.lock;
+    try {
+      if (this.lock && !this.owner()) return this.lock;
+    } catch (e) {
+      this.blindTo = dirname(this.file); // the folder itself can't be listed
+      throw e;
+    }
     // The state file last: it is the one that is written over next.
     for (const source of this.sources().reverse()) {
       if (source.endsWith(`.${this.run}.tmp`)) continue; // only this run writes there
@@ -541,18 +553,33 @@ export class StateFile<T extends Stored> {
    */
   private conflict(source: string, mine: Buffer, what = 'was changed by something else while the bot was running'): void {
     // When another bot has taken over, that is why, whatever file it showed first.
-    const why = this.lock && !this.stillOwner() ? this.ousted : `${basename(source)} ${what}`;
+    const name = source === dirname(this.file) ? 'The data folder' : basename(source);
+    const why = this.lock && !this.stillOwner() ? this.ousted : `${name} ${what}`;
     this.held = true;
-    this.pending = { source, mine, what };
+    const pending = { source, mine, what, kept: false };
+    this.pending = pending;
     const holds = (f: Content<T>) => 'bytes' in f && same(f.bytes, mine);
     try {
       if (![this.file, this.copy].some((f) => holds(this.read(f)))) this.keep(this.file, UNSAVED, mine);
-      // These hold nothing but what is kept now, or an earlier moment of it.
-      for (const f of [this.file, this.copy]) rmSync(this.unnamed(f), { force: true });
+      pending.kept = true;
+    } catch (e) {
+      this.error = `${why}, so nothing is traded or saved. What this bot had not saved yet could not be kept either: ${reason(e)}`;
+      return;
+    }
+    // These hold nothing but what is kept now, or an earlier moment of it. One that stays is compared at the next start.
+    for (const f of [this.file, this.copy]) {
+      try {
+        rmSync(this.unnamed(f), { force: true });
+      } catch {
+        /* stays */
+      }
+    }
+    try {
       this.hold(this.look(), why);
       this.pending = null;
     } catch (e) {
-      this.error = `${why}, so nothing is traded or saved. What this bot had not saved yet could not be kept either: ${reason(e)}`;
+      // What it had not saved is kept, so it says only what it can't tell. The next save looks again.
+      this.error = `${why}, so nothing is traded or saved. What this bot had not saved yet is kept, but the files can't be listed now: ${reason(e)}`;
     }
   }
 
@@ -585,7 +612,7 @@ export class StateFile<T extends Stored> {
 
   /** On hold, and what this bot had not saved yet is kept nowhere so far. */
   get lost(): boolean {
-    return this.pending !== null;
+    return this.pending !== null && !this.pending.kept;
   }
 
   /** Writes the state. Returns false, with the reason in `error`, when it was not written. */
@@ -595,12 +622,15 @@ export class StateFile<T extends Stored> {
       if (this.pending) this.conflict(this.pending.source, this.pending.mine, this.pending.what);
       return false;
     }
+    /** What this attempt writes, once it is made. */
+    let attempt: Buffer | null = null;
     try {
       this.newest = Math.max(this.now(), this.newest + 1);
       // Also an attempt that fails has a number: what it wrote may be found later.
       const line: Line = [...this.line, [this.run, ++this.saves]];
       const text = seal(JSON.stringify({ ...data, savedAt: this.newest, line, sum: undefined }));
       const bytes = Buffer.from(text);
+      attempt = bytes;
       const stop = () => {
         const source = this.foreign();
         if (source) this.conflict(source, bytes);
@@ -617,6 +647,13 @@ export class StateFile<T extends Stored> {
       // Again, now that the slow part is done.
       if (stop()) return false;
       if (!this.replace(unnamed, this.file, bytes)) {
+        this.conflict(this.file, bytes);
+        return false;
+      }
+      // The rename is the one step that no look can come right before. Another bot that took over
+      // in that moment finds this write before it saves anything itself (see sources), or it is
+      // here now: then this bot stops at once, and does not say that it saved.
+      if (this.lock && !this.stillOwner()) {
         this.conflict(this.file, bytes);
         return false;
       }
@@ -637,6 +674,8 @@ export class StateFile<T extends Stored> {
       return !this.held;
     } catch (e) {
       this.error = reason(e);
+      // When another bot has taken over meanwhile, that is why: then this bot stops at once.
+      if (attempt && this.lock && !this.stillOwner()) this.conflict(this.file, attempt);
       return false;
     }
   }
@@ -750,6 +789,8 @@ export class StateFile<T extends Stored> {
    */
   private replace(from: string, to: string, bytes: Buffer): boolean {
     if (!same(this.bytesOf(to), this.known.get(to) ?? null)) return false;
+    // And this run still is the one that may use the files: the last look before the rename.
+    if (this.lock && !this.owner()) return false;
     renameSync(from, to);
     this.known.delete(from);
     this.known.set(to, bytes);
