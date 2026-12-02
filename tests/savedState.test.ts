@@ -1063,6 +1063,92 @@ describe('a folder that does not answer when the bot checks that it still owns i
     });
   });
 
+  describe('the heartbeat', () => {
+    const LOCK = 'neonfx-state.lock-1';
+    /** Everything of a lock that a heartbeat could change. */
+    const meta = (name: string) => {
+      const f = statSync(path(name));
+      return `${f.ino} ${f.size} ${f.mtimeMs} ${f.ctimeMs} ${text(name)}`;
+    };
+
+    it('while the bot owns the folder, it touches its own lock, and nothing else', () => {
+      const { s } = running();
+      const before = meta(LOCK);
+      s.beat();
+      expect([meta(LOCK) === before, locks(), s.displaced]).toEqual([false, [LOCK], false]);
+      expect([s.changed(), s.held]).toEqual([false, false]);
+    });
+
+    it('its lock removed and made again with the same number by another run: the next heartbeat, before any other look, changes nothing of the new lock', () => {
+      const { s } = running();
+      rmSync(path(LOCK));
+      const other = claim();
+      expect([other.load().from, locks()]).toEqual(['file', [LOCK]]);
+      const theirs = meta(LOCK);
+      s.beat();
+      s.beat();
+      expect([meta(LOCK), s.displaced]).toEqual([theirs, true]);
+    });
+
+    it('another run in the same lock file: no heartbeat', () => {
+      const { s } = running();
+      writeFileSync(path(LOCK), JSON.stringify({ run: 'another run' }));
+      const theirs = meta(LOCK);
+      s.beat();
+      expect([meta(LOCK), s.displaced]).toEqual([theirs, true]);
+    });
+
+    it('a copy of its own lock put back by hand, with its own run in it: it is not the file this run made, so no heartbeat', () => {
+      const { s } = running();
+      const content = text(LOCK);
+      rmSync(path(LOCK));
+      writeFileSync(path(LOCK), content);
+      const copy = meta(LOCK);
+      s.beat();
+      expect([meta(LOCK), s.displaced]).toEqual([copy, true]);
+    });
+
+    it('a second bot takes the folder over: the heartbeat of the first one touches nothing of it, and makes no lock again', () => {
+      const { s } = running();
+      const other = claim();
+      other.load();
+      expect(locks()).toEqual(['neonfx-state.lock-2']);
+      const theirs = meta('neonfx-state.lock-2');
+      s.beat();
+      expect([meta('neonfx-state.lock-2'), locks(), s.displaced]).toEqual([theirs, ['neonfx-state.lock-2'], true]);
+    });
+
+    it('the folder can not be listed for a moment: no heartbeat, and once it can, the heartbeat goes on', () => {
+      const { s } = running();
+      const mine = meta(LOCK);
+      silent();
+      s.beat();
+      expect(meta(LOCK)).toBe(mine);
+      ok();
+      s.beat();
+      expect([meta(LOCK) === mine, s.displaced]).toEqual([false, false]);
+    });
+
+    it('after it lost the folder: no heartbeat at all', () => {
+      const { s } = running();
+      writeFileSync(path('neonfx-state.lock-2'), '');
+      expect(s.changed()).toBe(true);
+      const [mine, theirs] = [meta(LOCK), meta('neonfx-state.lock-2')];
+      s.beat();
+      expect([meta(LOCK), meta('neonfx-state.lock-2')]).toEqual([mine, theirs]);
+    });
+
+    it('when it stops right after its lock was made again by another run, it gives back nothing that is not its own', () => {
+      const { s } = running();
+      rmSync(path(LOCK));
+      const other = claim();
+      other.load();
+      const theirs = meta(LOCK);
+      s.release();
+      expect([locks(), meta(LOCK)]).toEqual([[LOCK], theirs]);
+    });
+  });
+
   it('only the look for the lock gets no answer: that look counts as one without an answer, also when the files can be listed', () => {
     const { s, next, main } = running();
     disk.list = (folder) => {
