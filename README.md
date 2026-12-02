@@ -232,6 +232,11 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
     overheen. Hij gaat in HOLD met de melding dat een andere NEONFX-bot de map heeft overgenomen,
     en bewaart wat hij nog niet had opgeslagen onder een eigen naam. Stop die bot dan. Zijn slot
     laat hij staan: de map is niet meer van hem.
+  * **Kan een bot even niet nagaan of de map nog van hem is** (de datamap antwoordt niet), dan
+    telt dat nooit als ja. Hij handelt niet, voert geen handelingen uit de terminal uit en slaat
+    niets op. Een opslag die op dat moment al was weggeschreven, telt niet als opgeslagen. Antwoordt
+    de map weer en is hij nog eigenaar, dan gaat hij verder. Is de map intussen overgenomen, dan
+    gaat hij in HOLD. Duurt het tien controles (ongeveer tien seconden), dan gaat hij ook in HOLD.
   * Procesnummers en klokken spelen hierbij geen rol. Verwijder geen slotbestand terwijl een bot
     draait: die gaat dan in HOLD.
 * **Wat HOLD betekent.** De bot staat op pauze tot jij hem opnieuw start, en doet dan niets met de
@@ -559,7 +564,13 @@ HOLD is the bot's pause for its owner. It lasts until the bot is started again. 
 
 It starts when the saved states don't agree, when something else changed one of the files, when
 the folder or a file can't be read for ten looks, when another bot uses the folder (at the start)
-and when another bot has taken it over (while running). The status page and the API stay up; the
+and when another bot has taken it over (while running).
+
+When the folder does not answer the look for the lock, ownership is unknown, and unknown is never
+taken for yes (`StateFile.owns`, `doubt`). Until a look gets an answer, `blocked()` stops every
+round and request, nothing is saved, and a save whose rename already went through does not count
+as saved. An answer brings the bot back (still the owner) or puts it on hold (taken over); ten
+looks without one put it on hold as well. The status page and the API stay up; the
 account they show may be the wrong one. A broker connection that was already open may still
 receive prices, which are not used; no new connection is made.
 
@@ -567,8 +578,8 @@ receive prices, which are not used; no new connection is made.
 
 | Kind of evidence | What |
 | --- | --- |
-| Proven by tests with real processes | One bot per folder: separate Node processes started at the same moment, killed with `SIGKILL` while saving, frozen with `SIGSTOP` past the wait (`tests/ownership.test.ts`). The real built bot: a second bot, two at once, a crash and restart, a folder taken over while it trades, files changed while it runs (`tests/botStart.test.ts`). |
-| Tested in one process, with a disk that can be stopped at each step | Power cuts and other writers at every write, sync and rename; another bot that takes over right after the last look and right before the rename; a folder that can't be listed (`tests/savedState.test.ts`, `tests/stateFile.test.ts`). |
+| Proven by tests with real processes | One bot per folder: separate Node processes started at the same moment, killed with `SIGKILL` while saving, frozen with `SIGSTOP` past the wait (`tests/ownership.test.ts`). The real built bot: a second bot, two at once, a crash and restart, a folder taken over while it trades, taken over while only the autopilot round runs, a folder that does not answer for a moment, files changed while it runs (`tests/botStart.test.ts`). |
+| Tested in one process, with a disk that can be stopped at each step | Power cuts and other writers at every write, sync and rename; another bot that takes over right after the last look and right before the rename; a folder that can't be listed, or does not answer the look for the lock before a save, before and after the rename, with and without a takeover, and then answers again (`tests/savedState.test.ts`, `tests/stateFile.test.ts`). |
 | Tested with made-up brokers | OANDA answers of every kind, also about orders: only GET requests for prices and bars leave the bot. cTrader: order messages and unknown ones are refused before they are sent; live accounts and every address but the demo one are refused (`tests/paperIsolation.test.ts`, `tests/ctrader.test.ts`, `tests/botStart.test.ts`). |
 | Only checked by reading the code and its build | The built bot contains no HTTP method but GET (OANDA) and POST (messages to the owner), and no cTrader message for an order (`tests/botStart.test.ts`, `tests/paperIsolation.test.ts`). Notifications only go to the addresses that are set for them. |
 | Not tested with the real systems | A real OANDA or cTrader connection, Docker, the server, running for weeks, a real power cut, a network folder, a clock that is set while the bot runs. |
