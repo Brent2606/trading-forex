@@ -823,6 +823,13 @@ const RULES: Rule[] = [
   [/^(\S+ was changed by something else .+|\S+ does not hold what was written to it|\S+ can't be read any more|The data folder can't be read any more|Another bot has taken over this data folder \(.+?\)|The lock of this bot \(\S+\) is gone or was given back: another bot may use this data folder), so nothing is traded or saved\. What this bot had not saved yet is kept, but not everything else could be looked at and kept: (.+)$/, (why, e) =>
     `${tr(why)}, dus er wordt niet gehandeld en niets opgeslagen. Wat deze bot nog niet had opgeslagen, is bewaard, maar niet alles daarnaast kon worden bekeken en bewaard: ${e}`],
   [/^The data folder can't be read any more$/, () => 'De datamap is niet meer te lezen'],
+  [/^Trading waits: this bot can't check now that it still owns its data folder(?: \((.+)\))?$/, (e) =>
+    `Handelen wacht: deze bot kan nu niet nagaan of de datamap nog van hem is${e ? ` (${e})` : ''}`],
+  [/^This bot can check again that it owns its data folder: trading goes on$/, () => 'Deze bot kan weer nagaan dat de datamap van hem is: handelen gaat verder'],
+  [/^This bot can't check that it still owns the data folder, so nothing is saved now: (.+)$/, (e) =>
+    `Deze bot kan niet nagaan of de datamap nog van hem is, dus er wordt nu niets opgeslagen: ${e}`],
+  [/^The state is written, but this bot can't check that it still owns the data folder, so it does not count as saved: (.+)$/, (e) =>
+    `De status is weggeschreven, maar deze bot kan niet nagaan of de datamap nog van hem is, dus dit telt niet als opgeslagen: ${e}`],
   [/^It is not clear which saved account is the right one$/, () => 'Het is niet duidelijk welke bewaarde rekening de juiste is'],
   [/^(\S+\.(?:json|tmp)) was changed by something else while the bot was running$/, (f) => `${f} is door iets anders toegevoegd of gewijzigd terwijl de bot draaide`],
   [/^(\S+\.(?:json|tmp)) can't be read any more$/, (f) => `${f} is niet meer te lezen`],

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
-import { NO_BROKER, ON_HOLD, TAKEN_OVER } from '../bot/feed';
+import { IN_DOUBT, NO_BROKER, ON_HOLD, TAKEN_OVER } from '../bot/feed';
 import { PRECAUTION } from '../src/core/autopilot';
 import { detectLang, hasTranslation, setLang, tr, trLines } from '../src/core/i18n';
 import { dateTime } from '../src/core/format';
@@ -193,6 +193,13 @@ describe('Dutch translation', () => {
   it('says in plain Dutch that another bot took the folder over, or that the folder can not be read', () => {
     setLang('nl');
     expect(tr(TAKEN_OVER)).toBe('De bot staat op pauze: een andere NEONFX-bot heeft deze datamap overgenomen, dus deze doet niets meer: stop hem');
+    expect(tr(IN_DOUBT)).toBe('Handelen wacht: deze bot kan nu niet nagaan of de datamap nog van hem is');
+    expect(tr("This bot can't check that it still owns the data folder, so nothing is saved now: EIO: i/o error")).toBe(
+      'Deze bot kan niet nagaan of de datamap nog van hem is, dus er wordt nu niets opgeslagen: EIO: i/o error',
+    );
+    expect(tr("The state is written, but this bot can't check that it still owns the data folder, so it does not count as saved: EIO: i/o error")).toBe(
+      'De status is weggeschreven, maar deze bot kan niet nagaan of de datamap nog van hem is, dus dit telt niet als opgeslagen: EIO: i/o error',
+    );
     expect(tr("The data folder can't be read any more, so nothing is traded or saved. What this bot had not saved yet is kept, but not everything else could be looked at and kept: EACCES: permission denied, scandir 'data'")).toBe(
       "De datamap is niet meer te lezen, dus er wordt niet gehandeld en niets opgeslagen. Wat deze bot nog niet had opgeslagen, is bewaard, maar niet alles daarnaast kon worden bekeken en bewaard: EACCES: permission denied, scandir 'data'",
     );
