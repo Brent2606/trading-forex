@@ -226,11 +226,31 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   * **Na een crash, harde stop of stroomstoring** staat het slot stil. De volgende bot wacht dan
     20 seconden, neemt het volgende nummer, meldt dat en vergelijkt de bestanden zoals na een
     stroomstoring.
-  * **Vóór elke opslag kijkt een bot of zijn slot nog het nieuwste is.** Was hij bevroren (een
-    gepauzeerde container, een computer in slaap) en heeft een andere bot het intussen overgenomen,
-    dan schrijft hij nergens overheen. Hij gaat in HOLD en bewaart wat hij nog niet had opgeslagen.
+  * **Vóór elke handelsronde, vóór elke opslag en vlak voordat hij een bestand vervangt, kijkt een
+    bot of zijn slot nog het nieuwste is.** Was hij bevroren (een gepauzeerde container, een
+    computer in slaap) en heeft een andere bot het intussen overgenomen, dan schrijft hij nergens
+    overheen. Hij gaat in HOLD met de melding dat een andere NEONFX-bot de map heeft overgenomen,
+    en bewaart wat hij nog niet had opgeslagen onder een eigen naam. Stop die bot dan. Zijn slot
+    laat hij staan: de map is niet meer van hem.
   * Procesnummers en klokken spelen hierbij geen rol. Verwijder geen slotbestand terwijl een bot
     draait: die gaat dan in HOLD.
+* **Wat HOLD betekent.** De bot staat op pauze tot jij hem opnieuw start, en doet dan niets met de
+  rekening:
+  * geen koersen (ook de simulator niet), dus geen nieuwe trades, en geen stops, targets of
+    wachtende orders die worden uitgevoerd;
+  * geen beslissingen van de autopilot en geen handelingen uit de terminal: die worden geweigerd,
+    met de reden;
+  * niets opgeslagen en niets overschreven. Alleen zijn eigen laatste toestand bewaart hij één
+    keer onder een nieuwe naam (`neonfx-state.unsaved-….json`) als die nog nergens staat. Ook de
+    nagemaakte markt van de simulator wordt dan niet opgeslagen.
+
+  De statuspagina en de terminal blijven te bekijken, maar de getoonde rekening kan de verkeerde
+  zijn. Het lab mag in het geheugen doorrekenen; niets daarvan wordt bewaard of gebruikt. Begon de
+  HOLD terwijl de bot al met een broker verbonden was, dan kan die verbinding nog koersen
+  ontvangen. Die worden niet gebruikt, en er wordt geen nieuwe verbinding gemaakt. De bot gaat in
+  HOLD als het niet duidelijk is welke bewaarde toestand klopt, als iets anders zijn bestanden
+  heeft gewijzigd, als de datamap of een bestand tien controles lang niet te lezen is, en als een
+  andere bot de datamap gebruikt of heeft overgenomen.
 * **Vervang deze bestanden alleen als de bot gestopt is.** Schrijft er toch iets anders in, dan
   beschermt de bot **alle** bestanden waar een toestand in kan staan:
   het hoofdbestand, de kopie, de `.tmp`-bestanden van beide (ook van een andere bot of oudere
@@ -319,7 +339,10 @@ NEONFX_CTRADER_ACCOUNT=<rekeningnummer, optioneel: anders het eerste demo-accoun
 
 * De bot gebruikt dan de echte koersen, spreads en koershistorie van de broker. Hij blijft op zijn
   eigen papieren rekening handelen; er gaan geen orders naar de broker.
-* Alleen demo-accounts en de demo-server: live-rekeningen worden geweigerd.
+* Alleen demo-accounts en de demo-server: live-rekeningen worden geweigerd. De bot maakt alleen
+  verbinding met `demo.ctraderapi.com` (of, voor tests, met een adres op dezelfde computer). Elk
+  ander adres in `NEONFX_CTRADER_URL` wordt geweigerd, ook een live-server met een naam die NEONFX
+  niet kent. De bot staat dan op pauze en zegt waarom.
 * Het lab zoekt dan op de koersgeschiedenis van de broker zelf: de bot haalt op de achtergrond
   ongeveer drie jaar uurdata op (en ververst die elke dag). Tot dat klaar is, of als het mislukt,
   zoekt het lab tijdelijk op de CSV's in `data/history/`. Op die tijdelijke koersen kiest de bot
@@ -500,7 +523,10 @@ goes on from the saved state and does not open the same signal again.
 * An earlier version could copy trades to an OANDA practice account. Trades that were copied then
   may still be open there, with the stop and target they had. The bot keeps what it knows about
   them, does nothing with them, and says at each start that they have to be checked by hand.
-* The addresses of live accounts are refused in the code (`resolveBaseUrl`, `resolveCtraderUrl`).
+* Only the demo addresses are used, as lists of one: OANDA's practice API (`resolveBaseUrl`) and
+  cTrader's `demo.ctraderapi.com` (`resolveCtraderUrl`), or an address on this computer for tests.
+  Any other address is refused before it is used, also a live one under a name that is not known
+  here. The list of cTrader messages that may be sent can't be changed while the bot runs.
 
 ### Tests
 
@@ -518,6 +544,34 @@ npm run build && npm run bot:build
 
 No test reaches a broker or a server: every broker is made up. For a trial of the built bot on a
 copy of its data, see the comment in `scripts/trial-broker.mjs`.
+
+### What HOLD means
+
+HOLD is the bot's pause for its owner. It lasts until the bot is started again. On hold:
+
+* the price feed gives nothing (`PriceFeed.hold`): no broker and no simulator is used, so no trade
+  opens and no stop, target or waiting order is filled;
+* the trading round, the autopilot round and every request from the terminal first ask
+  `blocked()` (`bot/main.ts`), which also checks the lock and the files: on hold they do nothing,
+  and the terminal gets the reason;
+* nothing is saved or written over (`StateFile.save` returns false). The bot keeps its own last
+  state once under a new name when it is nowhere else; the simulated market is not saved either.
+
+It starts when the saved states don't agree, when something else changed one of the files, when
+the folder or a file can't be read for ten looks, when another bot uses the folder (at the start)
+and when another bot has taken it over (while running). The status page and the API stay up; the
+account they show may be the wrong one. A broker connection that was already open may still
+receive prices, which are not used; no new connection is made.
+
+### How this is checked
+
+| Kind of evidence | What |
+| --- | --- |
+| Proven by tests with real processes | One bot per folder: separate Node processes started at the same moment, killed with `SIGKILL` while saving, frozen with `SIGSTOP` past the wait (`tests/ownership.test.ts`). The real built bot: a second bot, two at once, a crash and restart, a folder taken over while it trades, files changed while it runs (`tests/botStart.test.ts`). |
+| Tested in one process, with a disk that can be stopped at each step | Power cuts and other writers at every write, sync and rename; another bot that takes over right after the last look and right before the rename; a folder that can't be listed (`tests/savedState.test.ts`, `tests/stateFile.test.ts`). |
+| Tested with made-up brokers | OANDA answers of every kind, also about orders: only GET requests for prices and bars leave the bot. cTrader: order messages and unknown ones are refused before they are sent; live accounts and every address but the demo one are refused (`tests/paperIsolation.test.ts`, `tests/ctrader.test.ts`, `tests/botStart.test.ts`). |
+| Only checked by reading the code and its build | The built bot contains no HTTP method but GET (OANDA) and POST (messages to the owner), and no cTrader message for an order (`tests/botStart.test.ts`, `tests/paperIsolation.test.ts`). Notifications only go to the addresses that are set for them. |
+| Not tested with the real systems | A real OANDA or cTrader connection, Docker, the server, running for weeks, a real power cut, a network folder, a clock that is set while the bot runs. |
 
 ### Known limits and open risks
 
@@ -566,11 +620,14 @@ copy of its data, see the comment in `scripts/trial-broker.mjs`.
     sleeps, a blocked process) is taken for stopped when another bot starts. That one takes over;
     the frozen one stops at its first look after it wakes up, and keeps what it had not saved.
     When that is more than the other one has, both wait for the owner.
-  * **Only one moment can't be guarded:** the last look and the rename that replaces a file are
-    two steps of the system. A frozen bot that wakes up exactly between them can write over the
-    new file once. The other one notices that at its next look and keeps its own state. Something
-    that is not a NEONFX bot and writes exactly there, in much less than a thousandth of a second,
-    can be written over without a trace.
+  * **Only one moment can't be guarded:** the last look (at the lock and at the file) and the
+    rename that replaces a file are two steps of the system. A bot that is frozen exactly between
+    them and is taken over meanwhile can't write over a newer state of the other bot: that one,
+    when it starts, finds the unfinished write and goes on with it or keeps it, before it saves
+    anything itself. The frozen bot's rename then fails, or puts that same state in place, and it
+    stops at once without saying that it saved (`tests/savedState.test.ts`, *another bot that takes
+    over in the last moments of a save*). Something that is not a NEONFX bot and writes exactly
+    there, in much less than a thousandth of a second, can be written over without a trace.
   * Without the lock (when it fails), two bots are noticed at the next look after one of them has
     saved, normally within a second. Up to then both trade, each in its own paper account. Then
     both stop, and after a restart the owner has to choose.

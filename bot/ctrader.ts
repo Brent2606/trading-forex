@@ -54,7 +54,7 @@ export const PT = {
  * and bars. No order, close, cancel or stop change can leave this file, also not by mistake
  * (see CTraderClient.sendRaw). NEONFX is a paper account; cTrader only gives it prices.
  */
-export const MAY_SEND: ReadonlySet<number> = new Set([
+export const MAY_SEND: readonly number[] = Object.freeze([
   PT.HEARTBEAT,
   PT.APP_AUTH_REQ,
   PT.ACCOUNT_AUTH_REQ,
@@ -65,6 +65,10 @@ export const MAY_SEND: ReadonlySet<number> = new Set([
   PT.SUBSCRIBE_SPOTS_REQ,
   PT.TRENDBARS_REQ,
 ]);
+/** The one address of cTrader that NEONFX connects to: the one of demo accounts. */
+const DEMO_HOST = 'demo.ctraderapi.com';
+/** An address on this computer, for tests. */
+const LOCAL_HOST = /^(localhost|127\.0\.0\.1|\[::1\])$/;
 
 /** ProtoOATrendbarPeriod values. */
 const PERIOD = { M1: 1, H1: 9 } as const;
@@ -78,17 +82,23 @@ const STALE = 2 * MIN;
 /** Hourly bars at the end of the live series that have to be sound before the bot starts. */
 const RECENT = 600;
 
-/** Demo endpoint, or a local ws:// URL for testing. The live endpoint is refused. */
+/**
+ * The demo endpoint, or one on this computer for testing. Any other address is refused, so also
+ * a live endpoint under a name that is not known here: only what is listed may be used.
+ */
 export function resolveCtraderUrl(override?: string): string {
-  const url = (override || CTRADER_DEMO).trim();
-  const u = new URL(url);
-  if (/(^|\.)live\.ctraderapi\.com$/i.test(u.hostname) || /^live\d*\./i.test(u.hostname)) {
-    throw new CTraderError('Live cTrader endpoints are not allowed. NEONFX only connects to demo accounts.', 'LIVE_REFUSED');
+  const url = (override ?? '').trim() || CTRADER_DEMO;
+  let u: URL | null = null;
+  try {
+    u = new URL(url);
+  } catch {
+    /* not an address at all */
   }
-  if (u.protocol !== 'wss:' && !(u.protocol === 'ws:' && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname))) {
-    throw new CTraderError(`Unsupported cTrader URL ${url}`, 'BAD_URL');
-  }
-  return url;
+  const demo = u?.protocol === 'wss:' && u.hostname === DEMO_HOST && !u.username && !u.password;
+  const local = (u?.protocol === 'wss:' || u?.protocol === 'ws:') && LOCAL_HOST.test(u.hostname) && !u.username && !u.password;
+  if (demo || local) return url;
+  if (u && /live/i.test(u.hostname)) throw new CTraderError('Live cTrader endpoints are not allowed. NEONFX only connects to demo accounts.', 'LIVE_REFUSED');
+  throw new CTraderError(`Unsupported cTrader URL ${url}: NEONFX only connects to ${CTRADER_DEMO}`, 'BAD_URL');
 }
 
 export class CTraderError extends Error {
@@ -199,7 +209,7 @@ export class CTraderClient {
   }
 
   private sendRaw(msg: Envelope): void {
-    if (!MAY_SEND.has(msg.payloadType)) throw new CTraderError(`NEONFX never sends cTrader message ${msg.payloadType}: it only asks for prices and bars`, 'NOT_ALLOWED');
+    if (!MAY_SEND.includes(msg.payloadType)) throw new CTraderError(`NEONFX never sends cTrader message ${msg.payloadType}: it only asks for prices and bars`, 'NOT_ALLOWED');
     if (!this.ws) throw new CTraderError('Not connected to cTrader', 'DISCONNECTED');
     this.ws.send(JSON.stringify(msg));
   }

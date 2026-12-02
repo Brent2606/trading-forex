@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
-import { NO_BROKER, ON_HOLD } from '../bot/feed';
+import { NO_BROKER, ON_HOLD, TAKEN_OVER } from '../bot/feed';
 import { PRECAUTION } from '../src/core/autopilot';
 import { detectLang, hasTranslation, setLang, tr, trLines } from '../src/core/i18n';
 import { dateTime } from '../src/core/format';
@@ -188,6 +188,19 @@ describe('Dutch translation', () => {
     for (const s of ['PAUSED · no broker is set up', 'The simulator is on (NEONFX_SIMULATOR): this paper account now trades on made-up prices', 'the file does not hold what was written to it']) {
       expect(tr(s)).not.toMatch(/\b(no|the|on|prices|paper|file|was|hold)\b/i);
     }
+  });
+
+  it('says in plain Dutch that another bot took the folder over, or that the folder can not be read', () => {
+    setLang('nl');
+    expect(tr(TAKEN_OVER)).toBe('De bot staat op pauze: een andere NEONFX-bot heeft deze datamap overgenomen, dus deze doet niets meer: stop hem');
+    expect(tr("The data folder can't be read any more, so nothing is traded or saved. What this bot had not saved yet is kept, but not everything else could be looked at and kept: EACCES: permission denied, scandir 'data'")).toBe(
+      "De datamap is niet meer te lezen, dus er wordt niet gehandeld en niets opgeslagen. Wat deze bot nog niet had opgeslagen, is bewaard, maar niet alles daarnaast kon worden bekeken en bewaard: EACCES: permission denied, scandir 'data'",
+    );
+    expect(
+      tr("The data folder can't be read any more, so nothing is traded or saved. neonfx-state.json: saved 2026-12-01T10:00:00.000Z. Kept as neonfx-state.original-0123456789ab.json. Stop the bot, move each file that should not be used to another folder, and start it again"),
+    ).toBe(
+      'De datamap is niet meer te lezen, dus er wordt niet gehandeld en niets opgeslagen. neonfx-state.json: opgeslagen 2026-12-01T10:00:00.000Z. Bewaard als neonfx-state.original-0123456789ab.json. Stop de bot, verplaats elk bestand dat niet gebruikt moet worden naar een andere map en start hem opnieuw',
+    );
   });
 
   it('translates multi-line bot messages, keeping indentation', () => {

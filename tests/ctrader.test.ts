@@ -46,6 +46,49 @@ describe('cTrader helpers', () => {
     expect(resolveCtraderUrl('ws://127.0.0.1:9999')).toBe('ws://127.0.0.1:9999');
   });
 
+  it('connects only to the demo address, or to one on this computer for tests: any other address is refused before it is used', () => {
+    for (const ok of [undefined, '', 'wss://demo.ctraderapi.com:5036', ' wss://demo.ctraderapi.com:5035 ', 'wss://DEMO.ctraderapi.com:5036', 'ws://localhost:1', 'ws://[::1]:1', 'wss://127.0.0.1:9']) {
+      expect(() => resolveCtraderUrl(ok)).not.toThrow();
+    }
+    const refused = [
+      'wss://live.ctraderapi.com:5036',
+      'wss://LIVE.ctraderapi.com:5036',
+      'wss://live-uk.ctraderapi.com:5036',
+      'wss://live1.example.com:5036',
+      'wss://demo.ctraderapi.com.example.com:5036',
+      'wss://demo.ctraderapi.com@example.com:5036',
+      'wss://xdemo.ctraderapi.com:5036',
+      'wss://ctraderapi.com:5036',
+      'wss://example.com:5036',
+      'wss://203.0.113.7:5036',
+      'ws://demo.ctraderapi.com:5036',
+      'https://demo.ctraderapi.com',
+      'demo.ctraderapi.com:5036',
+      'not an address',
+    ];
+    for (const url of refused) {
+      let e: unknown = null;
+      try {
+        resolveCtraderUrl(url);
+      } catch (x) {
+        e = x;
+      }
+      expect([url, e instanceof CTraderError && ['LIVE_REFUSED', 'BAD_URL'].includes(e.code)]).toEqual([url, true]);
+    }
+  });
+
+  it('can not be made to send more while it runs: the list of what it may send can not be changed', async () => {
+    expect(Object.isFrozen(MAY_SEND)).toBe(true);
+    expect(() => (MAY_SEND as number[]).push(2106)).toThrow();
+    const fake = new FakeCtrader();
+    const c = new CTraderClient('ws://127.0.0.1:1', fake.factory);
+    await c.connect();
+    const sent = fake.received.length;
+    await expect(c.request(2106, { ctidTraderAccountId: 1 })).rejects.toMatchObject({ code: 'NOT_ALLOWED' });
+    expect(fake.received.length).toBe(sent);
+    c.close();
+  });
+
   it('maps broker symbol names to NEONFX pairs', () => {
     expect(normalizeBrokerSymbol('EURUSD')).toBe('EURUSD');
     expect(normalizeBrokerSymbol('EURUSD.r')).toBe('EURUSD');

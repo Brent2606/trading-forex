@@ -1,12 +1,12 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { build } from 'vite';
-import { ANOTHER_BOT } from '../bot/feed';
+import { ANOTHER_BOT, TAKEN_OVER } from '../bot/feed';
 import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, TradingEngine, type AccountState } from '../src/core/account';
 import { freshAutopilotState, type AutopilotState } from '../src/core/autopilot';
 import type { BotStatus, EngineOpResult, MarketDump } from '../src/core/botTypes';
@@ -573,6 +573,46 @@ it('two bots that start at the same moment: one of them trades, the other one to
     }
   }
   expect([locks(), /Crash|Fatal/.test(said)]).toEqual([['neonfx-state.lock-1.given'], false]);
+});
+
+it('a running bot whose folder another bot takes over stops at once: it trades nothing, writes nothing over, and gives back nothing that is not its own', async () => {
+  account();
+  const before = onDisk();
+  await start({ ...SIM_ON, ...MESSAGES });
+  expect((await api('/api/control', { lab: false }))[0]).toBe(200); // this saves
+  const [main, copy] = [read('neonfx-state.json'), read('neonfx-state.good.json')];
+  expect(locks()).toEqual(['neonfx-state.lock-1']);
+  // Another bot takes the folder over: a newer lock, which it keeps touching.
+  writeFileSync(path('neonfx-state.lock-2'), '{}');
+  const alive = setInterval(() => {
+    const t = Date.now() / 1000;
+    utimesSync(path('neonfx-state.lock-2'), t, t);
+  }, 300);
+  try {
+    // Not even the first thing that is asked of it is done.
+    expect((await api<EngineOpResult>('/api/engine', { op: 'cancelOrder', id: before.account.orders[0].id }))[1]).toEqual({ ok: false, error: TAKEN_OVER });
+    let s = await status();
+    expect([s.feed, s.marketOpen, s.lastPrice, s.closedReason, s.health!.state]).toEqual([PAUSED, false, 0, TAKEN_OVER, 'fail']);
+    expect(check(s, 'save').text).toMatch(/^The state is not saved: Another bot has taken over this data folder \(neonfx-state\.lock-2 is newer than neonfx-state\.lock-1 of this bot\), so nothing is traded or saved/);
+    const still = (x: BotStatus) => [x.account.balance, x.account.trades, x.positions.map((p) => [p.id, p.sl, p.tp])];
+    const held = still(s);
+    expect((await api('/api/control', { lab: true }))[0]).toBe(200);
+    await new Promise((r) => setTimeout(r, 2500)); // rounds of prices, signals and the autopilot
+    s = await status();
+    expect([still(s), s.lab.running]).toEqual([held, false]);
+    await stop('SIGTERM');
+  } finally {
+    clearInterval(alive);
+  }
+  // Nothing was written over. Each file is also kept as it was, and what it had not saved yet under a name of its own.
+  expect([read('neonfx-state.json'), read('neonfx-state.good.json')]).toEqual([main, copy]);
+  expect(Object.keys(stateFiles()).filter((n) => !/^neonfx-state\.(json|good\.json|unsaved-\w{12}\.json|\S*original-\w{12}\.json)$/.test(n))).toEqual([]);
+  expect(Object.values(stateFiles()).filter((x) => x === main)).toHaveLength(2);
+  // Its lock stays as it is: the folder is not its own to give back.
+  expect(locks()).toEqual(['neonfx-state.lock-1', 'neonfx-state.lock-2']);
+  expect(output).toMatch(/^SENT NEONFX · Could not save state: Another bot has taken over this data folder/m);
+  expect(output).toMatch(/^SENT NEONFX bot stopped \(SIGTERM\)\. Nothing was saved: the bot was waiting for its owner\.$/m);
+  expect(/Crash|Fatal|State saved/.test(output)).toBe(false);
 });
 
 it('a bot that can\'t save when it stops says so, and never that it did', async () => {

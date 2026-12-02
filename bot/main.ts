@@ -48,7 +48,7 @@ import type { Candle, Timeframe } from '../src/core/candles';
 import type { Quote } from '../src/core/rates';
 import { handleRequest, loadOrCreateToken } from './api';
 import { CTraderMarket, type Tokens } from './ctrader';
-import { ANOTHER_BOT, BrokerLink, choosePrices, NO_BROKER, PriceFeed, researchRetry, simulatorAllowed, type BotMarket } from './feed';
+import { ANOTHER_BOT, BrokerLink, choosePrices, NO_BROKER, PriceFeed, researchRetry, simulatorAllowed, TAKEN_OVER, type BotMarket } from './feed';
 import { chooseLabData, fileDatasets } from './labData';
 import { stateProblem, stateSummary, type Saved } from './savedState';
 import { soon, StateFile } from './stateFile';
@@ -205,6 +205,7 @@ async function main(): Promise<void> {
    */
   feed.hold = stateFile.held;
   if (stateFile.refused) feed.holdReason = ANOTHER_BOT;
+  else if (stateFile.displaced) feed.holdReason = TAKEN_OVER;
   let sim = null as MarketSim | null;
   let oanda = null as Connection['oanda'];
   let ctrader = null as CTraderMarket | null;
@@ -552,6 +553,7 @@ async function main(): Promise<void> {
     stateFile.save(data);
     if (stateFile.held && !feed.hold) {
       feed.hold = true;
+      if (stateFile.displaced) feed.holdReason = TAKEN_OVER;
       link?.stop();
       log(feed.holdReason, 'err');
     }
@@ -592,7 +594,8 @@ async function main(): Promise<void> {
     if (feed.isOpen()) autopilot.onTick();
   }, 1000);
   setInterval(() => {
-    if (feed.hold) return;
+    // As before every trade: this bot still is the only one, and nothing else has changed its files.
+    if (blocked()) return;
     if (AUTO_LOCK && !apState.config.enabled) {
       apState.config.enabled = true;
       log('Autopilot was off; switched back ON (auto-trading is locked on)', 'warn');
