@@ -1023,6 +1023,87 @@ describe('a folder that does not answer when the bot checks that it still owns i
     ok();
     expect(text(MAIN)).toBe(main);
   });
+
+  describe('a write that went through right before the folder stopped answering', () => {
+    /** What the bot keeps about the files, read from the inside: they have to agree with each other and with the disk. */
+    const inside = (s: StateFile<State>) =>
+      s as unknown as { known: Map<string, Buffer>; mine: { bytes: Buffer } | null; line: readonly (readonly [string, number])[]; run: string; saves: number };
+    const bytes = (name: string) => readFileSync(path(name));
+    const ownFiles = () => names().filter((n) => /unsaved|original|unreadable|\.tmp$/.test(n));
+    /** A bot that saved once, then saved `next` right before the folder stopped answering. */
+    function unconfirmed() {
+      const r = running();
+      disk.before = (step, file) => {
+        if (step !== 'rename' || file !== path(MAIN)) return;
+        disk.before = null;
+        silent(); // from the next look on
+      };
+      const writtenAt = clock;
+      expect([r.s.save(r.next), r.s.savedAt, r.s.held, r.s.doubt !== '']).toEqual([false, r.saved, false, true]);
+      const written = bytes(MAIN);
+      return { ...r, written, writtenAt };
+    }
+
+    it('the folder answers again and this bot is still the owner: no hold, and what it knows agrees with the disk', () => {
+      const { s, next, written, writtenAt, copy } = unconfirmed();
+      const base = inside(s).line;
+      ok();
+      clock += 5_000;
+      expect([s.changed(), s.held, s.doubt]).toEqual([false, false, '']);
+      // What it wrote is confirmed: the file holds exactly those bytes, and the bot goes on with them.
+      expect([inside(s).known.get(path(MAIN))?.equals(written), inside(s).mine?.bytes.equals(written)]).toEqual([true, true]);
+      expect([s.savedAt, s.error]).toEqual([writtenAt, '']);
+      expect([text(COPY), ownFiles(), account(parse(MAIN)).balance]).toEqual([copy, [], account(next).balance]);
+      const { line } = parse(MAIN) as State & { line: [string, number][] };
+      expect([line.slice(0, -1), line.at(-1)]).toEqual([base, [inside(s).run, 2]]);
+      // The next save is a normal one, and goes on from it.
+      clock += 60_000;
+      const later = whole((x) => void (x.account = traded(traded(traded(x.account), 20), 30)));
+      expect([s.save(later), s.savedAt, s.error, s.held]).toEqual([true, clock, '', false]);
+      expect([inside(s).mine?.bytes.equals(bytes(MAIN)), inside(s).known.get(path(MAIN))?.equals(bytes(MAIN)), ownFiles()]).toEqual([true, true, []]);
+      expect((parse(MAIN) as State & { line: [string, number][] }).line.at(-1)).toEqual([inside(s).run, 3]);
+      s.release();
+      const after = claim();
+      expect([after.load().from, after.held, account(parse(MAIN)).balance]).toEqual(['file', false, account(later).balance]);
+    });
+
+    it('it answers again with other bytes in the state file: hold, and nothing is written over', () => {
+      const { s, next } = unconfirmed();
+      const theirs = JSON.stringify(whole((x) => void (x.account = traded(x.account, 77))));
+      writeFileSync(path(MAIN), theirs); // something else wrote it while the folder did not answer
+      ok();
+      expect([s.changed(), s.save(next), s.held]).toEqual([true, false, true]);
+      expect(s.error).toMatch(/^neonfx-state\.json was changed by something else while the bot was running, so nothing is traded or saved/);
+      expect([s.savedAt === 0 || s.error !== '', text(MAIN)]).toEqual([true, theirs]);
+      // Its own write is kept under a name of its own.
+      expect(names().some((n) => /^neonfx-state\.unsaved-[0-9a-f]{12}\.json$/.test(n) && account(parse(n)).balance === account(next).balance)).toBe(true);
+    });
+
+    it('a second bot takes over while it does not answer: once it answers, this bot waits, and its write is not taken for its own any more', () => {
+      const { s, next, written } = unconfirmed();
+      writeFileSync(path('neonfx-state.lock-2'), '');
+      ok();
+      expect([s.changed(), s.save(next), s.held]).toEqual([true, false, true]);
+      expect(s.error).toMatch(/^Another bot has taken over this data folder \(neonfx-state\.lock-2 is newer than neonfx-state\.lock-1 of this bot\)/);
+      expect([inside(s).mine?.bytes.equals(written), bytes(MAIN).equals(written)]).toEqual([false, true]);
+    });
+
+    it('it keeps not answering: after ten looks the bot waits for its owner, and the file stays as it was written', () => {
+      const { s, next, written, copy } = unconfirmed();
+      expect(Array.from({ length: 10 }, () => s.changed())).toEqual([...Array(9).fill(false), true]);
+      expect([s.save(next), s.held]).toEqual([false, true]);
+      expect(s.error).toMatch(/^The data folder can't be read any more, so nothing is traded or saved/);
+      ok();
+      expect([bytes(MAIN).equals(written), text(COPY)]).toEqual([true, copy]);
+    });
+
+    it('without any read error a save is confirmed at once, and nothing waits to be confirmed', () => {
+      const { s, next } = running();
+      const at = clock;
+      expect([s.save(next), s.savedAt, s.error]).toEqual([true, at, '']);
+      expect([inside(s).mine?.bytes.equals(bytes(MAIN)), inside(s).known.get(path(MAIN))?.equals(bytes(MAIN)), ownFiles()]).toEqual([true, true, []]);
+    });
+  });
 });
 
 /** All names under which something that may hold a state can appear, next to the state file itself. */
