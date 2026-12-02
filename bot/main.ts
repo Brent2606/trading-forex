@@ -588,9 +588,13 @@ async function main(): Promise<void> {
   /** Why a request is not done now. */
   const notNow = () => (feed.hold ? feed.holdReason : IN_DOUBT);
 
-  /** The simulated market goes on with the account, so on hold it is not saved either. */
+  /**
+   * The simulated market goes on with the account, so it is not saved on hold either, nor while
+   * it is not known that this bot still owns its data folder. blocked() looks again right now:
+   * also when the bot stops or crashes, a look of a moment ago is no answer.
+   */
   const saveMarket = () => {
-    if (sim && !feed.hold) saveMarketSnapshot(sim);
+    if (sim && !blocked()) saveMarketSnapshot(sim);
   };
 
   // ---- loops

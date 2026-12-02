@@ -68,6 +68,10 @@ const NO_TRADING_ROUND = `data:text/javascript,${encodeURIComponent(`${decodeURI
   const every = globalThis.setInterval;
   globalThis.setInterval = (f, ms, ...a) => (String(f).includes('feed.advanceTo(Date.now()') ? every(() => {}, 3600000) : every(f, ms, ...a));
 `)}`;
+/** As NO_NETWORK, and SIGUSR2 makes the bot crash: an error that nothing catches. */
+const CRASH_ON_USR2 = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
+  process.on('SIGUSR2', () => setTimeout(() => { throw new Error('a crash made by the test'); }));
+`)}`;
 const CTRADER = {
   NEONFX_CTRADER_CLIENT_ID: 'made-up-id',
   NEONFX_CTRADER_CLIENT_SECRET: 'made-up-secret',
@@ -669,6 +673,77 @@ it('a data folder that does not answer for a moment: nothing is done until it do
   expect(output).toMatch(/This bot can check again that it owns its data folder: trading goes on/);
   await stop('SIGTERM');
   expect([locks(), /Crash|Fatal/.test(output)]).toEqual([['neonfx-state.lock-1.given'], false]);
+});
+
+describe('the simulated market is not saved while the bot can not check that it still owns its folder', () => {
+  const MARKET = 'neonfx-market.json.gz';
+  const market = () => (existsSync(path(MARKET)) ? readFileSync(path(MARKET)).toString('hex') : null);
+  /** The folder can't be listed from now on, and the bot has noticed: it refuses what is asked. */
+  async function doubtful(id: number): Promise<void> {
+    chmodSync(path(''), 0o300);
+    expect((await api<EngineOpResult>('/api/engine', { op: 'cancelOrder', id }))[1]).toEqual({ ok: false, error: IN_DOUBT });
+  }
+  const env = { ...SIM_ON, ...MESSAGES };
+
+  it('when it stops: nothing is written while it is not known, and the market and the state are saved again once it is', async () => {
+    account();
+    const id = onDisk().account.orders[0].id;
+    // A normal stop saves the market.
+    await start(env);
+    await stop('SIGTERM');
+    const first = market();
+    expect(first).not.toBeNull();
+    // A stop while the folder does not answer: the market and the state stay as they were.
+    const state = read('neonfx-state.json');
+    await start(env);
+    try {
+      await doubtful(id);
+      await stop('SIGTERM');
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    expect([market() === first, read('neonfx-state.json') === state]).toEqual([true, true]);
+    expect(output).toMatch(/^SENT NEONFX bot stopped \(SIGTERM\)\. Equity .+ State NOT saved: This bot can't check that it still owns the data folder/m);
+    // Once the folder answers again, the bot is still the owner: it goes on, and saves both as usual.
+    output = '';
+    await start(env);
+    try {
+      await doubtful(id);
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    expect((await api<EngineOpResult>('/api/engine', { op: 'cancelOrder', id }))[1]).toEqual({ ok: true });
+    await stop('SIGTERM');
+    expect([market() === first, read('neonfx-state.json') === state, onDisk().account.orders.some((o) => o.id === id)]).toEqual([false, false, false]);
+    expect(output).toMatch(/^SENT NEONFX bot stopped \(SIGTERM\)\. Equity .+ State saved\.$/m);
+  });
+
+  it('when it crashes: the same, and a crash while it is known still saves the market', async () => {
+    account();
+    const id = onDisk().account.orders[0].id;
+    const crash = async () => {
+      const b = bot!;
+      const gone = new Promise((r) => b.once('exit', r));
+      b.kill('SIGUSR2');
+      await gone;
+      expect(output).toMatch(/\[ERR\] Crash: Error: a crash made by the test/);
+    };
+    // A crash while the bot knows it owns the folder: the market is saved.
+    await start(env, CRASH_ON_USR2);
+    await crash();
+    const first = market();
+    expect(first).not.toBeNull();
+    // A crash while the folder does not answer: it stays as it was.
+    output = '';
+    await start(env, CRASH_ON_USR2);
+    try {
+      await doubtful(id);
+      await crash();
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    expect(market()).toBe(first);
+  });
 });
 
 it('a bot that can\'t save when it stops says so, and never that it did', async () => {
