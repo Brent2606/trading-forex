@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { linkSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, linkSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import type { BotControl, BotStatus, EngineOp, EngineOpResult, LiveDump, MarketDump, NotesDump } from '../src/core/botTypes';
 
@@ -48,8 +48,11 @@ export function tokenOk(given: string | undefined, expected: string): boolean {
 /**
  * NEONFX_TOKEN if set, else the token saved in the data folder, else a new random one. The file
  * belongs to the bot that owns the folder (`may`, see StateFile.mayWrite): only that bot makes or
- * replaces it, and it is made whole at once. One that can't be read is never written over. Without
- * a token in the file the terminal can't sign in to this bot, and `problem` says why.
+ * replaces it, and it is made whole at once. It is never written over: a new token only gets the
+ * name when there is no file with it. One that can't be read is never replaced. One without a
+ * usable token is first moved aside, and replaced only when it was the very file that was looked
+ * at; it is kept. Without a token in the file the terminal can't sign in to this bot, and `problem`
+ * says why.
  */
 export function loadOrCreateToken(
   dataDir: string,
@@ -60,56 +63,120 @@ export function loadOrCreateToken(
   if (envToken && envToken.length >= 12) return { token: envToken, file, created: false, problem: '' };
   const token = randomBytes(18).toString('base64url');
   const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
-  /** The token in the file; null when there is none that can be used. Throws when it can't be read. */
-  const stored = (): string | null => {
-    let t: string;
+  const code = (e: unknown) => (e as NodeJS.ErrnoException).code;
+  /**
+   * What a file holds, read through one descriptor: its token (null when it can't be used), its
+   * text, and which file it is. Null when there is none. Throws when it can't be read.
+   */
+  const look = (name: string): { token: string | null; text: string; id: string } | null => {
+    let fd: number;
     try {
-      t = readFileSync(file, 'utf8').trim();
+      fd = openSync(name, 'r');
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      if (code(e) === 'ENOENT') return null;
       throw e;
     }
-    return t.length >= 12 ? t : null;
+    try {
+      const f = fstatSync(fd);
+      const text = readFileSync(fd, 'utf8');
+      const t = text.trim();
+      return { token: t.length >= 12 ? t : null, text, id: `${f.dev}:${f.ino}:${f.size}:${f.mtimeMs}` };
+    } finally {
+      closeSync(fd);
+    }
   };
   const without = (problem: string) => ({ token, file, created: false, problem });
   const unreadable = (e: unknown) => without(`neonfx-token.txt can't be read (${why(e)}): it is not written over, and the terminal can't sign in to this bot until it can be read`);
+  const notMine = () => without("No terminal token is saved: this bot may not write its data folder now, so the terminal can't sign in to it");
+  /** The token that is in the file now: after a race, that is the one. */
+  const onDisk = () => {
+    try {
+      const now = look(file);
+      if (now?.token) return { token: now.token, file, created: false, problem: '' };
+    } catch (e) {
+      return unreadable(e);
+    }
+    return without("neonfx-token.txt changed while this bot made a token, and holds no usable token now: the terminal can't sign in to this bot");
+  };
+  let judged: ReturnType<typeof look>;
   try {
-    const found = stored();
-    if (found) return { token: found, file, created: false, problem: '' };
+    judged = look(file);
   } catch (e) {
     return unreadable(e);
   }
-  if (may() !== 'yes') return without("No terminal token is saved: this bot may not write its data folder now, so the terminal can't sign in to it");
+  if (judged?.token) return { token: judged.token, file, created: false, problem: '' };
+  if (may() !== 'yes') return notMine();
   // Whole at once: written under a name of its own, and only then given the name of the token.
   const part = `${file}.${randomBytes(8).toString('hex')}.tmp`;
   try {
     writeFileSync(part, token + '\n', { mode: 0o600, flag: 'wx' });
-    try {
-      // Only when there is none yet: of two bots that start at the same moment, both use the one that is there.
-      linkSync(part, file);
-      return { token, file, created: true, problem: '' };
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (code !== 'EEXIST') {
+    /** Gives the new token the name, only when no file has it: false when another file was there first. */
+    const place = (): boolean => {
+      try {
+        linkSync(part, file);
+        return true;
+      } catch (e) {
+        if (code(e) === 'EEXIST') return false;
         // A folder without links: then only when there is none yet, as a file of its own.
-        if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'EXDEV') throw e;
-        writeFileSync(file, token + '\n', { mode: 0o600, flag: 'wx' });
-        return { token, file, created: true, problem: '' };
+        if (code(e) !== 'EPERM' && code(e) !== 'ENOTSUP' && code(e) !== 'EXDEV') throw e;
       }
-    }
-    // Another bot was just faster, or the file holds no usable token: give it a moment, then use it or replace it.
+      try {
+        writeFileSync(file, token + '\n', { mode: 0o600, flag: 'wx' });
+        return true;
+      } catch (e) {
+        if (code(e) === 'EEXIST') return false;
+        throw e;
+      }
+    };
+    const created = { token, file, created: true, problem: '' };
+    // Of two bots that start at the same moment, both use the one that gets the name first.
+    if (!judged && place()) return created;
+    // Another bot was just faster, or the file holds no usable token: give it a moment.
     const pause = new Int32Array(new SharedArrayBuffer(4));
     for (let k = 0; k < 20; k++) {
+      let now: ReturnType<typeof look>;
       try {
-        const t = stored();
-        if (t) return { token: t, file, created: false, problem: '' };
+        now = look(file);
       } catch (e) {
         return unreadable(e);
       }
+      if (now?.token) return { token: now.token, file, created: false, problem: '' };
+      if (!now) {
+        if (place()) return created;
+        continue;
+      }
+      judged = now;
       Atomics.wait(pause, 0, 0, 50);
     }
-    renameSync(part, file);
-    return { token, file, created: true, problem: '' };
+    if (may() !== 'yes') return notMine();
+    // Never written over: the file is moved aside first, and replaced only when it is the very file
+    // that was looked at last. Was it changed or made again in that moment, it gets its name back
+    // and is used.
+    const aside = `${file}.unusable-${randomBytes(6).toString('hex')}`;
+    try {
+      renameSync(file, aside);
+    } catch (e) {
+      if (code(e) !== 'ENOENT') throw e;
+      return place() ? created : onDisk(); // gone meanwhile
+    }
+    let moved: ReturnType<typeof look> = null;
+    try {
+      moved = look(aside);
+    } catch {
+      /* not the file that was looked at, as far as is known */
+    }
+    if (!judged || !moved || moved.id !== judged.id || moved.text !== judged.text) {
+      try {
+        linkSync(aside, file);
+        unlinkSync(aside);
+      } catch {
+        /* Another file has the name now: that one counts, and this one stays aside. */
+      }
+      return onDisk();
+    }
+    // It was the one without a usable token: it stays kept, and the new token gets the name only when no file has it.
+    if (!place()) return onDisk();
+    return { ...created, problem: `neonfx-token.txt held no usable token: it is kept as ${basename(aside)}, and a new token is made` };
   } catch (e) {
     return without(`No terminal token is saved (${why(e)}), so the terminal can't sign in to this bot`);
   } finally {

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, fsyncSync, futimesSync, linkSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -187,6 +187,8 @@ export class StateFile<T extends Stored> {
   private blindTo = '';
   /** The lock of this run (see own), '' when it has none, and whether it has given the files back. */
   private lock = '';
+  /** Which file that lock is: its device and inode, taken from the file this run made (see own). */
+  private lockId = '';
   private given = false;
   private beating: ReturnType<typeof setInterval> | null = null;
   /** The time its lock shows: one second more at each beat, so it changes without a clock (see beat). */
@@ -449,6 +451,7 @@ export class StateFile<T extends Stored> {
         try {
           writeFileSync(fd, JSON.stringify({ run: this.run, process: process.pid, host: hostname(), started: new Date().toISOString() }));
           fsyncSync(fd);
+          this.lockId = fileId(fstatSync(fd));
         } finally {
           closeSync(fd);
         }
@@ -485,10 +488,25 @@ export class StateFile<T extends Stored> {
     // A lock that is not its own any more is never touched.
     if (!this.lock || this.given || this.ousted) return;
     try {
-      this.beatAt++;
-      utimesSync(this.lock, this.beatAt, this.beatAt);
+      // Only while this run provably still owns the folder: no beat when it does not, and none
+      // when that can't be checked now (a folder that does not answer proves nothing).
+      if (!this.owner()) return;
     } catch {
-      /* Gone: the next look at the files says so (see owner). */
+      return;
+    }
+    let fd: number | null = null;
+    try {
+      // Touched through the file it was just opened as, and only when that is the very file this
+      // run made, with its run in it. A file that gets the name in between is never touched: what
+      // happens to the name after the check changes nothing about which file is touched.
+      fd = openSync(this.lock, 'r');
+      if (!this.isOwnLock(fstatSync(fd), readFileSync(fd, 'utf8'))) return;
+      this.beatAt++;
+      futimesSync(fd, this.beatAt, this.beatAt);
+    } catch {
+      /* Gone or not readable: no beat. The next look at the files says why (see owner). */
+    } finally {
+      if (fd !== null) closeSync(fd);
     }
   }
 
@@ -499,7 +517,17 @@ export class StateFile<T extends Stored> {
     this.beating = null;
     try {
       // Only its own lock, and only while that still counts.
-      if (this.lock && this.owner()) renameSync(this.lock, `${this.lock}.given`);
+      if (this.lock && this.owner()) {
+        const given = `${this.lock}.given`;
+        renameSync(this.lock, given);
+        // A file system has no rename "only if it is still this file", so it is checked right after.
+        // Was it another file after all (a lock made again by hand in that very moment), it gets its
+        // name back, without going over anything.
+        if (!this.isOwnLock(statSync(given), readFileSync(given, 'utf8'))) {
+          linkSync(given, this.lock);
+          unlinkSync(given);
+        }
+      }
     } catch {
       /* The next run then waits until it sees that nothing touches it any more. */
     }
@@ -515,8 +543,9 @@ export class StateFile<T extends Stored> {
     const newest = all.at(-1);
     const mine = basename(this.lock);
     if (newest && newest.path === this.lock) {
-      // Its name says nothing by itself: a lock that was removed by hand can be made again with the same number.
-      if (this.runOf(this.lock) === this.run) return true;
+      // Its name says nothing by itself: a lock that was removed by hand can be made again with the
+      // same number, or put back as a copy. It has to be the very file this run made, with its run in it.
+      if (this.isOwnLock(statSync(this.lock), readFileSync(this.lock, 'utf8'))) return true;
       this.ousted = `The lock of this bot (${mine}) was made again by another run: another bot uses this data folder`;
       return false;
     }
@@ -588,14 +617,13 @@ export class StateFile<T extends Stored> {
     return false;
   }
 
-  /** The run that made a lock ('' when it does not say). Throws when it can't be read. */
-  private runOf(lock: string): string {
+  /** Whether this file, with this content, is the lock this run made: the same file, with its run in it. */
+  private isOwnLock(file: Stats, content: string): boolean {
+    if (!this.lockId || fileId(file) !== this.lockId) return false;
     try {
-      const { run } = JSON.parse(readFileSync(lock, 'utf8')) as { run?: unknown };
-      return typeof run === 'string' ? run : '';
-    } catch (e) {
-      if (e instanceof SyntaxError) return '';
-      throw e;
+      return (JSON.parse(content) as { run?: unknown }).run === this.run;
+    } catch {
+      return false;
     }
   }
 
@@ -957,6 +985,9 @@ export class StateFile<T extends Stored> {
  * For saving after a trade: the event of a fill comes before the autopilot has noted that the
  * position is its own, so a save inside the event would store a position without an owner.
  */
+/** Which file this is, whatever its name: a file made again under the same name is another one. */
+const fileId = (f: Stats) => `${f.dev}:${f.ino}`;
+
 export function soon(fn: () => void): () => void {
   let waiting = false;
   return () => {
