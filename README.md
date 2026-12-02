@@ -188,7 +188,11 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   * twee botstarts vanaf dezelfde opslag elk hun eigen kant op zijn gegaan;
   * een bestand niet te lezen is;
   * een beschadigd of gewijzigd bestand nog een geldige rekening bevat en er geen goed bestand
-    met een latere rekening is. Dan begint de bot dus ook geen nieuwe rekening.
+    met een latere rekening is. Dan begint de bot dus ook geen nieuwe rekening;
+  * er geen bruikbaar bestand is, maar het hoofdbestand, de kopie of een bewaarde toestand
+    beschadigd is. Welke rekening daarin stond, is dan niet te zeggen, dus ook dan begint de bot
+    geen nieuwe rekening. Alleen een schrijfactie die werd afgebroken voordat ze ooit de naam van
+    een toestand kreeg (`….tmp`), zegt niets over een rekening.
 
   In HOLD gebruikt de bot geen koersen. Hij handelt niet, stuurt geen orders, accepteert geen
   wijzigingen uit de terminal en overschrijft geen opgeslagen toestand. Begint HOLD bij het
@@ -197,9 +201,14 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   belangrijkste cijfers van elk bruikbaar bestand, en wat er verschilt. Stop de bot, verplaats elk
   bestand dat niet gebruikt moet worden naar een andere map en start hem opnieuw. Is een bestand
   niet te lezen, dan kun je ook eerst dat probleem oplossen.
-* **Een nieuwe rekening** begint alleen als geen enkel bestand bruikbaar is en er ook in een
-  beschadigd bestand geen geldige rekening staat. Staan er nog eerder bewaarde bestanden, dan
+* **Een nieuwe rekening** begint alleen als er geen toestand is: geen bruikbaar bestand en geen
+  beschadigd hoofdbestand, kopie of bewaarde toestand. Staan er nog eerder bewaarde bestanden, dan
   meldt de bot welke.
+* **Na een crash** (een fout die niets opving) slaat de bot zijn geheugen niet op over de
+  bewaarde toestand: dat geheugen kan half gewijzigd zijn. Hij bewaart het ernaast als
+  `neonfx-state.crash-….json`, dat geen start leest, en de volgende start gaat verder met de
+  laatste opslag. Trades worden direct na het gebeuren opgeslagen; wat sindsdien alleen in het
+  geheugen stond (zoals labcijfers), staat in dat bestand.
 * **Een bestand met de hand aanpassen:** stop de bot, pas het bestand aan en haal de velden `line`
   en `sum` weg. Verplaats daarna alle andere bestanden `neonfx-state*` naar een andere map. Doe je
   dat laatste niet, dan weet de bot niet welk bestand klopt en wacht hij op jou.
@@ -218,9 +227,15 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   gemaakt als dat nummer nog niet bestaat, dus van twee bots die tegelijk starten krijgt er één de
   map. Een draaiende bot raakt zijn slot elke seconde aan, ook in HOLD.
   * **Een tweede bot** die ziet dat het nieuwste slot verandert, doet niets: geen koersen, geen
-    broker, geen trades, geen opslag en geen bestanden. Hij staat op pauze met de melding dat een
-    andere NEONFX-bot de map gebruikt. Stop een van beide en start deze pas opnieuw als de andere
-    gestopt is.
+    broker, geen trades, geen opslag en geen bestanden, ook geen regels in het logboek en geen
+    terminaltoken. Hij staat op pauze met de melding dat een andere NEONFX-bot de map gebruikt.
+    Stop een van beide en start deze pas opnieuw als de andere gestopt is.
+  * **Kan een nieuwe bot het nieuwste slot niet bekijken** (een leesfout, geen rechten), dan telt
+    dat niet als "weg": alleen een slot dat er niet is, is weg. Hij doet dan niets en zegt waarom;
+    de bot die de map heeft, gaat gewoon door.
+  * **Een slot telt alleen voor de run die het maakte.** Wordt een slot met de hand verwijderd en
+    maakt een andere bot een nieuw slot met hetzelfde nummer, dan ziet de eerste bot dat het niet
+    van hem is: hij gaat in HOLD, schrijft nergens overheen en raakt het slot van de ander niet aan.
   * **Stopt een bot netjes**, dan geeft hij de map vrij (`….lock-N.given`) en start de volgende
     meteen.
   * **Na een crash, harde stop of stroomstoring** staat het slot stil. De volgende bot wacht dan
@@ -311,7 +326,10 @@ SSH-tunnel: `ssh -N -L 8787:127.0.0.1:8787 root@<server>` en ga naar http://loca
   schakelen.
 * De **?**-knop rechtsboven toont wat waar staat.
 * De API (`/api/...`) werkt alleen met het token uit `data/neonfx-token.txt`; pagina's worden
-  alleen aan lokale hostnamen geserveerd. Zet de poort niet open naar internet.
+  alleen aan lokale hostnamen geserveerd. Zet de poort niet open naar internet. Alleen de bot die
+  de datamap gebruikt, maakt dat token (in één keer) of vervangt een onbruikbaar token; een token
+  dat niet te lezen is, overschrijft hij nooit. Voert de bot een verzoek niet uit (in HOLD, of
+  zolang hij niet kan nagaan of de map van hem is), dan antwoordt hij met HTTP 409 en de reden.
 * De losse terminal (`npm run dev`) blijft een eigen oefenrekening in de browser; via het tabblad
   **24/7-bot** kan die ook met adres en token naar een bot kijken.
 
@@ -355,7 +373,9 @@ NEONFX_CTRADER_ACCOUNT=<rekeningnummer, optioneel: anders het eerste demo-accoun
 
 * De bot gebruikt dan de echte koersen, spreads en koershistorie van de broker. Hij blijft op zijn
   eigen papieren rekening handelen; er gaan geen orders naar de broker.
-* Alleen demo-accounts en de demo-server: live-rekeningen worden geweigerd. De bot maakt alleen
+* Alleen demo-accounts en de demo-server: live-rekeningen worden geweigerd, en ook een rekening
+  waarvan cTrader niet zegt of ze demo of live is (`isLive` ontbreekt). De bot controleert ook dat
+  cTrader de rekening autoriseert die hij vroeg, en geen andere. De bot maakt alleen
   verbinding met `demo.ctraderapi.com` (of, voor tests, met een adres op dezelfde computer). Elk
   ander adres in `NEONFX_CTRADER_URL` wordt geweigerd, ook een live-server met een naam die NEONFX
   niet kent. De bot staat dan op pauze en zegt waarom.
@@ -530,7 +550,9 @@ goes on from the saved state and does not open the same signal again.
 ### Paper and demo only
 
 * All trading happens in the paper account. The cTrader connection has no message for an order
-  and only signs in to demo accounts on an endpoint that is not for live accounts. Its client
+  and only signs in to demo accounts on an endpoint that is not for live accounts: an account counts
+  as demo only when cTrader says so (`isLive: false`), and the authorisation has to be for that very
+  account. Its client
   also refuses, before anything is sent, every message that is not for signing in, the accounts,
   the symbols, prices or bars (`MAY_SEND` in `bot/ctrader.ts`), so later code can't send an order,
   a close, a cancel or a stop change by mistake either.
@@ -576,8 +598,10 @@ HOLD is the bot's pause for its owner. It lasts until the bot is started again. 
 * nothing is saved or written over (`StateFile.save` returns false). The bot keeps its own last
   state once under a new name when it is nowhere else; the simulated market is not saved either.
 
-It starts when the saved states don't agree, when something else changed one of the files, when
-the folder or a file can't be read for ten looks, when another bot uses the folder (at the start)
+It starts when the saved states don't agree, when no saved state can be used and a file that may
+hold one is damaged, when something else changed one of the files, when
+the folder or a file can't be read for ten looks, when a lock can't be looked at (at the start),
+when another bot uses the folder (at the start)
 and when another bot has taken it over (while running).
 
 When the folder does not answer the look for the lock, ownership is unknown, and unknown is never
@@ -599,6 +623,14 @@ while the bot provably owns the folder (`StateFile.mayWrite`, `OwnedWrite`): whi
 waits in memory, and a bot that lost the folder never writes it. Going on hold closes the broker
 connection, as starting on hold does, and a connection that comes in after that is closed at once
 (`BrokerLink`).
+
+A lock counts only for the run that made it: it holds that run's id, and `StateFile.owner` checks
+it at every look, so a lock that was removed by hand and made again with the same number ousts the
+first bot. Only a lock that is not there is gone: any other error when looking at it means that the
+new bot does nothing (`StateFile.own`). Only the bot that owns the folder writes the log file and the
+terminal token (`logToFile` in `bot/main.ts`, `loadOrCreateToken` in `bot/api.ts`). After an
+uncaught error the state in memory is never saved over the checked one: it is kept aside as
+`neonfx-state.crash-….json`, which no start reads, and the next start goes on from the last save.
 
 ### How this is checked
 
