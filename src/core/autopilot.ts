@@ -435,11 +435,17 @@ export class Autopilot {
     return Math.round(c.riskPct * w * 100) / 100;
   }
 
-  /** Hall-of-fame entries this mode is allowed to deploy. */
+  /**
+   * Hall-of-fame entries this mode is allowed to deploy. Never one without a real score (no
+   * score, an endless one or one that is not a number): it can't be compared with anything. The
+   * lab only puts rules with a score above zero on the board (Lab.addToHof); this holds also when
+   * a list comes from somewhere else.
+   */
   eligible(hof: readonly Evaluation[]): Evaluation[] {
     const banned = new Set(this.state.blacklist);
     const deployed = new Set(this.state.deployments.map((d) => d.id));
-    const ok = hof.filter((e) => !banned.has(e.id) && !deployed.has(e.id) && (this.config.mode === 'strict' ? e.robust : e.validated));
+    const scored = (e: Evaluation) => Number.isFinite(e.score);
+    const ok = hof.filter((e) => scored(e) && !banned.has(e.id) && !deployed.has(e.id) && (this.config.mode === 'strict' ? e.robust : e.validated));
     // Explore mode: strategies that also passed the holdout go first (the order within each group stays).
     return [...ok.filter((e) => e.robust), ...ok.filter((e) => !e.robust)];
   }

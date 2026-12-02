@@ -96,6 +96,17 @@ describe('a rule with too few validation trades for a score', () => {
     expect(seen.every((e) => e.score === -Infinity)).toBe(true);
     expect(usableBoard(lab.hof(), lab.stats)).toEqual([]);
   });
+
+  it('is never put to work in a free place, also when a list marks it as passed', () => {
+    for (const score of [-Infinity, Infinity, NaN]) {
+      const { ap } = setup({ maxDeployments: 3 });
+      const odd = scoreOf(donchian, score, { validated: true, robust: true });
+      expect([score, ap.eligible([odd])]).toEqual([score, []]);
+      ap.sync([odd, scoreOf(ema, 1.2)], Infinity, []);
+      expect([score, trading(ap)]).toEqual([score, ids(ema)]);
+      expect(ap.whyNot(odd)).not.toBe('');
+    }
+  });
 });
 
 describe('a strategy that has no score now', () => {
