@@ -11,7 +11,7 @@ import { loadOrCreateToken } from '../bot/api';
  * whose token is not in the file can't be reached from the terminal.
  */
 
-/** Called right before a file is written: there another bot can be just faster. */
+/** Called right before a file is written, or given its name: there another bot can be just faster. */
 const disk = vi.hoisted(() => ({ before: null as ((file: string) => void) | null }));
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof Fs>();
@@ -19,7 +19,12 @@ vi.mock('node:fs', async (original) => {
     disk.before?.(String(file));
     return (fs.writeFileSync as (...a: unknown[]) => unknown)(file, ...rest);
   }) as typeof fs.writeFileSync;
-  return { ...fs, writeFileSync };
+  // The token is written whole under a name of its own, and then gets its name with a link.
+  const linkSync = ((from: Fs.PathLike, to: Fs.PathLike) => {
+    disk.before?.(String(to));
+    return fs.linkSync(from, to);
+  }) as typeof fs.linkSync;
+  return { ...fs, writeFileSync, linkSync };
 });
 
 let dir = '';

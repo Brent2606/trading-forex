@@ -975,7 +975,8 @@ describe('the cTrader session of a bot that may not use its data folder', () => 
     expect(output).toMatch(/The new cTrader token pair is not saved yet: this bot can't check now that it still owns its data folder/);
     const newest = `rotated-access-${pairs()}`;
     // Once it can check again, the newest pair is written: at its next look, not at the next pair.
-    for (const end = Date.now() + 5000; read(TOKENS) === kept && Date.now() < end; ) await sleep(50);
+    // The output of the bot comes in a moment after the file is written: wait for both.
+    for (const end = Date.now() + 5000; (read(TOKENS) === kept || !output.includes('The new cTrader token pair is saved')) && Date.now() < end; ) await sleep(50);
     expect([tokens().accessToken, output.includes('The new cTrader token pair is saved')]).toEqual([newest, true]);
     expect((await status()).closedReason === TAKEN_OVER).toBe(false);
     await stop('SIGTERM');
