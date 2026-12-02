@@ -595,8 +595,8 @@ save goes through: the status never says saved for a state that is on no disk. T
 a state file that is gone while the bot runs. The status page and the API stay up; the
 account they show may be the wrong one. A broker connection that was already open stays open
 while ownership is unknown, and its prices are not used. A new cTrader token pair is only written
-while the bot provably owns the folder (`StateFile.mayWrite`): while that is unknown it waits in
-memory, and a bot that lost the folder never writes it. Going on hold closes the broker
+while the bot provably owns the folder (`StateFile.mayWrite`, `OwnedWrite`): while that is unknown it
+waits in memory, and a bot that lost the folder never writes it. Going on hold closes the broker
 connection, as starting on hold does, and a connection that comes in after that is closed at once
 (`BrokerLink`).
 

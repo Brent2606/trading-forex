@@ -1194,8 +1194,9 @@ describe('a folder that does not answer when the bot checks that it still owns i
       it('a bot that gave the files back owes nothing', () => {
         const { s } = heldBack();
         ok();
+        expect([s.changed(), s.owed]).toEqual([false, true]);
         s.release();
-        expect([s.owed, s.changed(), s.mayWrite()]).toEqual([false, false, 'no']);
+        expect([s.owed, s.mayWrite()]).toEqual([false, 'no']);
       });
 
       it('a save that fails for another reason is not owed: it waits for the next round of saves', () => {
@@ -1386,12 +1387,16 @@ describe('a folder that does not answer when the bot checks that it still owns i
       });
 
       it('on hold nothing is owed, and the message of the hold stays', () => {
+        // On hold because the folder did not answer for ten looks: once it does, a look reaches the state file again.
         const { s, next } = running();
-        writeFileSync(path(COPY), JSON.stringify(whole((x) => void (x.lab.stats.tested = 1)))); // something else changes the copy
-        expect([s.changed(), s.save(next), s.held]).toEqual([true, false, true]);
+        silent();
+        expect(Array.from({ length: 10 }, () => s.changed()).at(-1)).toBe(true);
+        expect([s.save(next), s.held]).toEqual([false, true]);
         const said = s.error;
+        ok();
         rmSync(path(MAIN));
-        expect([s.changed(), s.owed, s.error]).toEqual([true, false, said]);
+        s.changed();
+        expect([s.owed, s.error, s.held, existsSync(path(MAIN))]).toEqual([false, said, true, false]);
       });
     });
 

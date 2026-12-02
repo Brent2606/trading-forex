@@ -51,6 +51,7 @@ import { CTraderMarket, type Tokens } from './ctrader';
 import { ANOTHER_BOT, BrokerLink, choosePrices, IN_DOUBT, NO_BROKER, PriceFeed, researchRetry, simulatorAllowed, TAKEN_OVER, type BotMarket } from './feed';
 import { chooseLabData, fileDatasets } from './labData';
 import { stateProblem, stateSummary, type Saved } from './savedState';
+import { OwnedWrite } from './ownedWrite';
 import { soon, StateFile } from './stateFile';
 import type { BotControl, BotStatus, CandleRow, EngineOp, EngineOpResult, LiveDump, MarketDump, NotesDump } from '../src/core/botTypes';
 
@@ -225,37 +226,20 @@ async function main(): Promise<void> {
     return { market, oanda: { account, market }, ctrader: null };
   };
   /**
-   * The cTrader token file belongs to the bot that owns the data folder, like the state. A new
-   * pair is only written while this bot provably owns it. While that can't be checked, the pair
-   * waits in memory and is written at the next look that shows it still does (see blocked). A
-   * bot that lost the folder never writes it: the pair is then only in its memory.
+   * The cTrader token file belongs to the bot that owns the data folder, like the state: a new
+   * pair is only written while this bot provably owns it (see OwnedWrite). One that waits is
+   * written at the next look that shows it still does (see blocked).
    */
-  let unsavedTokens: Tokens | null = null;
-  let tokensSaid = '';
-  const saveTokens = () => {
-    if (!unsavedTokens) return;
-    const may = stateFile.mayWrite();
-    let said = '';
-    if (may === 'yes') {
-      try {
-        saveCtraderTokens(unsavedTokens);
-        unsavedTokens = null;
-        if (tokensSaid) log('The new cTrader token pair is saved', 'ok');
-      } catch (e) {
-        said = `The new cTrader token pair could not be saved (${e instanceof Error ? e.message : String(e)}). It is tried again`;
-      }
-    } else if (may === 'unknown') said = `The new cTrader token pair is not saved yet: this bot can't check now that it still owns its data folder (${stateFile.doubt})`;
-    else {
-      said = 'The new cTrader token pair is not saved: this bot may no longer use its data folder. If cTrader refuses the stored pair at the next start, authorise again';
-      unsavedTokens = null;
-    }
-    if (said && said !== tokensSaid) log(said, may === 'unknown' ? 'warn' : 'err');
-    tokensSaid = said;
-  };
-  const keepTokens = (t: Tokens) => {
-    unsavedTokens = t;
-    saveTokens();
-  };
+  const tokenFile = new OwnedWrite<Tokens>(
+    'The new cTrader token pair',
+    saveCtraderTokens,
+    () => stateFile.mayWrite(),
+    () => stateFile.doubt,
+    log,
+    'If cTrader refuses the stored pair at the next start, authorise again',
+  );
+  const keepTokens = (t: Tokens) => tokenFile.keep(t);
+  const saveTokens = () => tokenFile.flush();
   const connectCtrader = async (): Promise<Connection> => {
     if (!env.NEONFX_CTRADER_CLIENT_ID || !env.NEONFX_CTRADER_CLIENT_SECRET) throw new Error('Set both NEONFX_CTRADER_CLIENT_ID and NEONFX_CTRADER_CLIENT_SECRET');
     const tokens = loadCtraderTokens();
