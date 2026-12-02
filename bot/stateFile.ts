@@ -223,6 +223,12 @@ export class StateFile<T extends Stored> {
    * (see confirm). Null when there is no such write.
    */
   private unconfirmed: { bytes: Buffer; at: number; error: string } | null = null;
+  /**
+   * The message of a save that failed only because ownership could not be checked ('' = none). It
+   * goes once a look shows that this run owns the files again; a write that still waits for that
+   * look takes it along (see confirm).
+   */
+  private doubtError = '';
 
   constructor(
     readonly file: string,
@@ -482,6 +488,11 @@ export class StateFile<T extends Stored> {
     try {
       const yes = this.owner();
       this.unsure = '';
+      // It is known again, and nothing waits to be confirmed: a save that failed only for this is no failure of now.
+      if (yes && !this.unconfirmed && this.doubtError) {
+        if (this.error === this.doubtError) this.error = '';
+        this.doubtError = '';
+      }
       return yes ? 'yes' : 'no';
     } catch (e) {
       // owner() only reads the folder when this run was not ousted yet.
@@ -613,8 +624,10 @@ export class StateFile<T extends Stored> {
     const saved = this.read(this.file, bytes);
     if (saved.kind === 'state') this.mine = saved;
     this.savedAt = u.at;
-    // Only the message of that save: a later one that failed for another reason still stands.
-    if (this.error === u.error) this.error = '';
+    // Only the message of that save, or of a later one that failed only because ownership could not
+    // be checked: a message for anything else still stands.
+    if (this.error === u.error || (this.doubtError !== '' && this.error === this.doubtError)) this.error = '';
+    this.doubtError = '';
   }
 
   /** Gives what was compared at the start the name under which it is kept, once the state that holds it is saved. */
@@ -656,8 +669,9 @@ export class StateFile<T extends Stored> {
       if (this.pending) this.conflict(this.pending.source, this.pending.mine, this.pending.what);
       return false;
     }
-    /** What this attempt writes, once it is made. */
+    /** What this attempt writes, once it is made, and when it went over the state file (null = it did not). */
     let attempt: Buffer | null = null;
+    let written: number | null = null;
     try {
       this.newest = Math.max(this.now(), this.newest + 1);
       // Also an attempt that fails has a number: what it wrote may be found later.
@@ -684,6 +698,7 @@ export class StateFile<T extends Stored> {
         this.conflict(this.file, bytes);
         return false;
       }
+      written = this.now();
       // The rename is the one step that no look can come right before. Another bot that took over
       // in that moment finds this write before it saves anything itself (see sources), or it is
       // here now: then this bot stops at once, and does not say that it saved.
@@ -696,7 +711,7 @@ export class StateFile<T extends Stored> {
         // It is written, but it may be over the state of another bot: so it does not count. The next
         // look decides: owner again, taken over (then this bot waits), or ten looks without an answer.
         this.error = `The state is written, but this bot can't check that it still owns the data folder, so it does not count as saved: ${this.unsure}`;
-        this.unconfirmed = { bytes, at: this.now(), error: this.error };
+        this.unconfirmed = { bytes, at: written, error: this.error };
         return false;
       }
       this.unconfirmed = null;
@@ -713,6 +728,7 @@ export class StateFile<T extends Stored> {
       this.settle();
       this.savedAt = this.now();
       this.error = '';
+      this.doubtError = '';
       if (this.mine && this.savedAt - this.copiedAt >= this.copyEvery) this.keepCopy(this.mine);
       return !this.held;
     } catch (e) {
@@ -720,7 +736,15 @@ export class StateFile<T extends Stored> {
       // When another bot has taken over meanwhile, that is why: then this bot stops at once.
       const own = this.owns();
       if (own === 'no' && attempt) this.conflict(this.file, attempt);
-      if (own === 'unknown') this.error = `This bot can't check that it still owns the data folder, so nothing is saved now: ${this.unsure}`;
+      if (own === 'unknown') {
+        this.error = written === null
+          ? `This bot can't check that it still owns the data folder, so nothing is saved now: ${this.unsure}`
+          : `The state is written, but this bot can't check that it still owns the data folder, so it does not count as saved: ${this.unsure}`;
+        if (written === null) this.doubtError = this.error;
+      }
+      // The rename went through, and only what came after it failed, such as reading it back: the
+      // write counts once a look shows that this run owns the files and they hold exactly it.
+      if (own !== 'no' && written !== null && attempt) this.unconfirmed = { bytes: attempt, at: written, error: this.error };
       return false;
     }
   }
