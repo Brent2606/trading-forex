@@ -1138,6 +1138,38 @@ describe('a folder that does not answer when the bot checks that it still owns i
       expect([meta(LOCK), meta('neonfx-state.lock-2')]).toEqual([mine, theirs]);
     });
 
+    it('the lock is made again in the very moment between the check and the touch: the touch goes to the file this run made, never to the new one', () => {
+      const { s } = running();
+      const other = JSON.stringify({ run: 'another run' });
+      let theirs = '';
+      // Right after the heartbeat has read its own lock through the descriptor it will touch.
+      disk.read = (f) => {
+        if (!/^\d+$/.test(f) || theirs) return;
+        rmSync(path(LOCK));
+        writeFileSync(path(LOCK), other);
+        theirs = meta(LOCK);
+      };
+      s.beat();
+      disk.read = null;
+      expect([theirs !== '', meta(LOCK)]).toEqual([true, theirs]);
+    });
+
+    it('the lock is made again in the very moment before it is given back: the other one gets its name back, as it was', () => {
+      const { s } = running();
+      let theirs = '';
+      disk.before = (step, to) => {
+        if (step !== 'rename' || !to.endsWith(`${LOCK}.given`) || theirs) return;
+        rmSync(path(LOCK));
+        writeFileSync(path(LOCK), JSON.stringify({ run: 'another run' }));
+        theirs = meta(LOCK);
+      };
+      s.release();
+      disk.before = null;
+      const [ino, size, mtime] = theirs.split(' ');
+      const now = meta(LOCK).split(' ');
+      expect([theirs !== '', locks(), [now[0], now[1], now[2]], text(LOCK)]).toEqual([true, [LOCK], [ino, size, mtime], JSON.stringify({ run: 'another run' })]);
+    });
+
     it('when it stops right after its lock was made again by another run, it gives back nothing that is not its own', () => {
       const { s } = running();
       rmSync(path(LOCK));
