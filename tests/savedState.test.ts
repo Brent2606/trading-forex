@@ -1101,26 +1101,31 @@ describe('a folder that does not answer when the bot checks that it still owns i
       expect([bytes(MAIN).equals(written), text(COPY), s.savedAt]).toEqual([true, copy, saved]);
     });
 
-    it('the 30-second save comes by while it does not answer: once it answers, the write counts, and no message of that save is left', () => {
+    it('the 30-second save comes by while it does not answer: once it answers, the write counts, and that save is owed: its message stays until it is made', () => {
       const { s, written, writtenAt } = unconfirmed();
       clock += 5_000;
       const later = whole((x) => void (x.account = traded(traded(traded(x.account), 20), 30)));
       expect([s.save(later), s.held, s.savedAt]).not.toContain(true);
       expect(s.error).toMatch(/^This bot can't check that it still owns the data folder, so nothing is saved now: EIO/);
+      const said = s.error;
+      expect(s.owed).toBe(false); // not while it is not known
       ok();
       clock += 5_000;
-      expect([s.changed(), s.held, s.doubt, s.error, s.savedAt]).toEqual([false, false, '', '', writtenAt]);
-      expect(inside(s).mine?.bytes.equals(written)).toBe(true);
-      // The next save is a normal one.
-      clock += 20_000;
-      expect([s.save(later), s.error, s.savedAt]).toEqual([true, '', clock]);
+      // The earlier write counts: the file holds it. What the later save held is on no disk, so its message stays.
+      expect([s.changed(), s.held, s.doubt, s.savedAt]).toEqual([false, false, '', writtenAt]);
+      expect([s.error, s.owed, inside(s).mine?.bytes.equals(written), bytes(MAIN).equals(written)]).toEqual([said, true, true, true]);
+      // More looks change nothing: only the save itself takes the message away. The bot makes it at once (see blocked in bot/main.ts).
+      expect([s.changed(), s.changed(), s.error, s.owed, s.savedAt]).toEqual([false, false, said, true, writtenAt]);
+      clock += 1_000;
+      expect([s.save(later), s.error, s.owed, s.savedAt, account(parse(MAIN)).balance]).toEqual([true, '', false, clock, account(later).balance]);
     });
 
     it('it answers again, but the state file can not be read: the write does not count, and no message goes while nothing is confirmed', () => {
-      const { s, saved, written } = unconfirmed();
+      const { s, saved, written, writtenAt } = unconfirmed();
       clock += 5_000;
       const later = whole((x) => void (x.account = traded(traded(traded(x.account), 20), 30)));
       expect(s.save(later)).toBe(false); // the 30-second save, while it does not answer
+      const said = s.error;
       ok();
       disk.read = (file) => {
         if (file === path(MAIN)) throw Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' });
@@ -1128,20 +1133,103 @@ describe('a folder that does not answer when the bot checks that it still owns i
       clock += 5_000;
       expect([s.changed(), s.held, s.doubt, s.savedAt, inside(s).mine?.bytes.equals(written)]).toEqual([false, false, '', saved, false]);
       expect(s.error).not.toBe('');
-      // Once it can be read, the write counts after all.
+      // Once it can be read, the write counts after all. The save that came by later is still owed, and still says so.
       disk.read = null;
-      expect([s.changed(), s.error, inside(s).mine?.bytes.equals(written)]).toEqual([false, '', true]);
+      expect([s.changed(), s.error, s.owed, s.savedAt, inside(s).mine?.bytes.equals(written)]).toEqual([false, said, true, writtenAt, true]);
+      clock += 1_000;
+      expect([s.save(later), s.error, s.owed, s.savedAt]).toEqual([true, '', false, clock]);
     });
 
-    it('a save that failed only because ownership could not be checked: once it can, its message goes, and nothing counts as saved that was not', () => {
-      const { s, next, saved, main } = running();
-      silent();
-      expect([s.changed(), s.save(next)]).toEqual([false, false]);
-      expect(s.error).toMatch(/^This bot can't check that it still owns the data folder, so nothing is saved now/);
-      ok();
-      clock += 5_000;
-      expect([s.changed(), s.held, s.doubt, s.error, s.savedAt, text(MAIN)]).toEqual([false, false, '', '', saved, main]);
-      expect(inside(s).mine?.bytes.equals(bytes(MAIN))).toBe(true);
+    describe('a save that failed only because ownership could not be checked', () => {
+      const DOUBT = /^This bot can't check that it still owns the data folder, so nothing is saved now/;
+      /** A bot that saved once; its next save fails because the folder does not answer. */
+      function heldBack() {
+        const r = running();
+        silent();
+        expect([r.s.changed(), r.s.save(r.next)]).toEqual([false, false]);
+        expect(r.s.error).toMatch(DOUBT);
+        return { ...r, said: r.s.error };
+      }
+
+      it('once it can be checked, the save is owed: its message stays and nothing counts as saved, until it is made', () => {
+        const { s, next, saved, main, said } = heldBack();
+        // Not while it is not known: then nothing may be saved.
+        expect([s.owed, s.changed(), s.owed]).toEqual([false, false, false]);
+        ok();
+        clock += 5_000;
+        // Known again. What that save held is still on no disk, so the bot does not say that it is saved.
+        expect([s.changed(), s.held, s.doubt, s.error, s.owed, s.savedAt, text(MAIN)]).toEqual([false, false, '', said, true, saved, main]);
+        expect(inside(s).mine?.bytes.equals(bytes(MAIN))).toBe(true);
+        // More looks change nothing.
+        expect([s.changed(), s.changed(), s.error, s.owed, s.savedAt, text(MAIN)]).toEqual([false, false, said, true, saved, main]);
+        // Made again, it is a save as any other.
+        clock += 1_000;
+        expect([s.save(next), s.error, s.owed, s.savedAt, account(parse(MAIN)).balance]).toEqual([true, '', false, clock, account(next).balance]);
+        expect([inside(s).mine?.bytes.equals(bytes(MAIN)), ownFiles()]).toEqual([true, []]);
+      });
+
+      it('made again while the disk is full: it says that, and is not tried again at every look', () => {
+        // The disk is full and the folder stops answering in the same moment: only the second can be said.
+        const { s, next, saved, main } = running();
+        disk.full = true;
+        disk.before = (step) => {
+          if (step !== 'write') return;
+          disk.before = null;
+          silent();
+        };
+        expect(s.save(next)).toBe(false);
+        expect(s.error).toMatch(DOUBT);
+        ok();
+        expect([s.changed(), s.owed]).toEqual([false, true]);
+        // Made again at once, the real reason shows. That one is tried again as any failed save: with the next round of saves.
+        expect([s.save(next), s.owed, s.savedAt, text(MAIN)]).toEqual([false, false, saved, main]);
+        expect(s.error).toMatch(/ENOSPC/);
+        const said = s.error;
+        expect([s.changed(), s.changed(), s.owed, s.error]).toEqual([false, false, false, said]);
+        disk.full = false;
+        clock += 30_000;
+        expect([s.save(next), s.error, s.owed, s.savedAt]).toEqual([true, '', false, clock]);
+      });
+
+      it('a save that fails for another reason is not owed: it waits for the next round of saves', () => {
+        const { s, next, saved } = running();
+        disk.full = true;
+        expect([s.save(next), s.owed, s.savedAt]).toEqual([false, false, saved]);
+        expect(s.error).toMatch(/ENOSPC/);
+        expect([s.changed(), s.owed]).toEqual([false, false]);
+      });
+
+      it('a second bot takes over before it is made: this bot waits, and owes nothing any more', () => {
+        const { s, next, main, copy } = heldBack();
+        writeFileSync(path('neonfx-state.lock-2'), ''); // the other bot
+        ok();
+        expect([s.changed(), s.doubt]).toEqual([true, '']);
+        expect([s.save(next), s.held, s.owed]).toEqual([false, true, false]);
+        expect(s.error).toMatch(/^Another bot has taken over this data folder/);
+        // Its message is the one of the hold, and stays that.
+        const said = s.error;
+        expect([s.changed(), s.save(next), s.error, s.owed]).toEqual([true, false, said, false]);
+        expect([text(MAIN), text(COPY)]).toEqual([main, copy]);
+      });
+
+      it('a later save goes over the state file right before the folder stops answering again: nothing older is owed, and it counts once it is confirmed', () => {
+        const { s, next } = heldBack();
+        ok();
+        // No look in between: the next save is the first to find that the folder answers again.
+        disk.before = (step, file) => {
+          if (step !== 'rename' || file !== path(MAIN)) return;
+          disk.before = null;
+          silent(); // from the next look on
+        };
+        clock += 1_000;
+        const writtenAt = clock;
+        expect([s.save(next), s.held, s.doubt !== '']).toEqual([false, false, true]);
+        expect(s.error).toMatch(/^The state is written, but this bot can't check that it still owns the data folder/);
+        const written = bytes(MAIN);
+        ok();
+        clock += 5_000;
+        expect([s.changed(), s.held, s.error, s.owed, s.savedAt, inside(s).mine?.bytes.equals(written)]).toEqual([false, false, '', false, writtenAt, true]);
+      });
     });
 
     describe('reading the state file back right after the rename fails, while ownership is fine', () => {
@@ -1184,6 +1272,20 @@ describe('a folder that does not answer when the bot checks that it still owns i
         expect((parse(MAIN) as State & { line: [string, number][] }).line.at(-1)).toEqual([inside(s).run, 3]);
       });
 
+      it('a later save fails with the very same words while the write still waits: once the write is confirmed, that message stays until a save goes through', () => {
+        const { s, written, writtenAt } = unreadBack(2);
+        const said = s.error;
+        clock += 30_000;
+        const later = whole((x) => void (x.account = traded(traded(traded(x.account), 20), 30)));
+        // The next round of saves: the state file still can't be read, so nothing may be written over it.
+        expect([s.save(later), s.error, s.owed, s.held, bytes(MAIN).equals(written)]).toEqual([false, said, false, false, true]);
+        clock += 1_000;
+        // It can be read again: the first write counts. The later save did not go through, and the bot still says so.
+        expect([s.changed(), s.held, s.savedAt, inside(s).mine?.bytes.equals(written), s.error]).toEqual([false, false, writtenAt, true, said]);
+        clock += 29_000;
+        expect([s.save(later), s.error, s.savedAt, account(parse(MAIN)).balance]).toEqual([true, '', clock, account(later).balance]);
+      });
+
       it('it can not be read again: nothing counts as saved, its message stays, and after ten looks the bot waits', () => {
         const { s, next, saved, written } = unreadBack(Infinity);
         clock += 5_000;
@@ -1210,6 +1312,28 @@ describe('a folder that does not answer when the bot checks that it still owns i
         writeFileSync(path(MAIN), theirs);
         expect([s.changed(), s.save(next), s.held, s.savedAt, text(MAIN)]).toEqual([true, false, true, saved, theirs]);
       });
+    });
+
+    it('reading it back fails and the folder stops answering in the same moment: it says that it is written, and once that is confirmed it counts and nothing is owed', () => {
+      const { s, next, saved } = running();
+      disk.before = (step, file) => {
+        if (step !== 'rename' || file !== path(MAIN)) return;
+        disk.before = null;
+        disk.read = (read) => {
+          if (read !== path(MAIN)) return;
+          disk.read = null;
+          silent();
+          throw Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' });
+        };
+      };
+      const writtenAt = clock;
+      expect([s.save(next), s.savedAt, s.held, s.doubt !== '', s.owed]).toEqual([false, saved, false, true, false]);
+      expect(s.error).toMatch(/^The state is written, but this bot can't check that it still owns the data folder, so it does not count as saved: EIO/);
+      const written = bytes(MAIN);
+      ok();
+      clock += 5_000;
+      expect([s.changed(), s.held, s.doubt, s.error, s.owed, s.savedAt]).toEqual([false, false, '', '', false, writtenAt]);
+      expect([inside(s).mine?.bytes.equals(written), account(parse(MAIN)).balance, ownFiles()]).toEqual([true, account(next).balance, []]);
     });
 
     it('without any read error a save is confirmed at once, and nothing waits to be confirmed', () => {
