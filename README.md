@@ -238,8 +238,13 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   * **Een slot telt alleen voor de run die het maakte.** Wordt een slot met de hand verwijderd en
     maakt een andere bot een nieuw slot met hetzelfde nummer, dan ziet de eerste bot dat het niet
     van hem is: hij gaat in HOLD, schrijft nergens overheen en raakt het slot van de ander niet aan.
-  * **Stopt een bot netjes**, dan geeft hij de map vrij (`….lock-N.given`) en start de volgende
-    meteen.
+  * **Stopt een bot netjes**, dan geeft hij de map vrij en start de volgende meteen. Het slot
+    houdt zijn naam: de bot zet erin dat het is teruggegeven (`"given"`). Dat doet hij alleen in
+    het bestand dat hij zelf maakte, gecontroleerd via het geopende bestand, dus een slot van een
+    andere bot raakt hij nooit aan, hernoemt of verwijdert hij nooit. Kan hij bij het stoppen niet
+    nagaan of de map nog van hem is, dan geeft hij niets terug; de volgende bot wacht dan tot het
+    slot 20 seconden stilstaat. Een slot met `.given` in de naam (van een eerdere versie) telt
+    ook als teruggegeven.
   * **Na een crash, harde stop of stroomstoring** staat het slot stil. De volgende bot wacht dan
     20 seconden, neemt het volgende nummer, meldt dat en vergelijkt de bestanden zoals na een
     stroomstoring.
@@ -639,9 +644,13 @@ The heartbeat (`StateFile.beat`) first looks whether this run still owns the fol
 beat when it does not or when that can't be checked. It then opens the lock and touches it through
 that descriptor, only when it is the very file this run made (device and inode, kept when it was
 made) with this run's id in it. So a lock that gets the same name in between is never touched. The
-owner check compares the same identity. Giving the folder back renames the lock to `.given`: a file
-system has no rename "only if it is still this file", so the result is checked right after, and a
-file that was not its own gets its name back (`StateFile.release`). The terminal token is never
+owner check compares the same identity. Giving the folder back renames nothing: the lock keeps its name, and `given` is written into it
+through the file it was opened as, only when that is the very file this run made with its run in it
+(`StateFile.release`). No name is made, moved or removed, so another run's lock is never touched,
+whenever it gets that name. A starting bot takes a lock as given back by that mark, or by `.given`
+in its name as earlier versions did. A lock whose content can't be read is never taken for given
+back: the new bot then does nothing, as for any lock it can't look at (`StateFile.givenBack`). When it can't be checked at the stop that this run still owns the
+folder, nothing is given back, and the next bot waits until the lock stands still. The terminal token is never
 written over: a new one only gets the name with `link` (fails when a file has it), and a file
 without a usable token is first renamed aside and only replaced when it is the very file that was
 looked at (same inode, size, time and text); otherwise it gets its name back and is used. After an
