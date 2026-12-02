@@ -53,6 +53,8 @@ export const NO_BROKER = 'The bot is paused: no broker is set up. Set one up, or
 
 /** Why there are no prices while the owner has to choose a saved account, with everything that goes with it (see StateFile). */
 export const ON_HOLD = 'The bot is paused: it is not clear which saved account is the right one, so it waits for its owner';
+/** Why it is paused when another bot uses the same data folder (see StateFile.own). */
+export const ANOTHER_BOT = 'The bot is paused: another NEONFX bot uses this data folder, so this one does nothing until it is started again';
 
 /**
  * The bot's one price source. Everything asks this object, so what is behind it can come later.
@@ -69,6 +71,8 @@ export class PriceFeed implements BotMarket {
   waitingFor = '';
   /** The owner has to choose an account first: until the bot is started again, no source is used. */
   hold = false;
+  /** Why, for the owner. */
+  holdReason = ON_HOLD;
 
   use(source: BotMarket): void {
     this.connected = source;
@@ -116,7 +120,7 @@ export class PriceFeed implements BotMarket {
   }
 
   closedReason(): string | null {
-    if (this.hold) return ON_HOLD;
+    if (this.hold) return this.holdReason;
     if (!this.source) return this.waitingFor ? `The bot is paused: it waits for ${this.waitingFor}` : NO_BROKER;
     return this.source.closedReason?.() ?? null;
   }

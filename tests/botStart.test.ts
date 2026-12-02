@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { build } from 'vite';
+import { ANOTHER_BOT } from '../bot/feed';
 import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, TradingEngine, type AccountState } from '../src/core/account';
 import { freshAutopilotState, type AutopilotState } from '../src/core/autopilot';
 import type { BotStatus, EngineOpResult, MarketDump } from '../src/core/botTypes';
@@ -79,6 +80,8 @@ interface OnDisk {
 let built = '';
 let dir = '';
 let bot: ChildProcess | null = null;
+/** Other bots of a test: stopped after it, also when it fails. */
+const others: ChildProcess[] = [];
 let output = '';
 let port = 0;
 
@@ -93,6 +96,12 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await stop('SIGKILL');
+  for (const b of others.splice(0)) {
+    if (b.exitCode !== null || b.signalCode !== null) continue;
+    const gone = new Promise((r) => b.once('exit', r));
+    b.kill('SIGKILL');
+    await gone;
+  }
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -247,7 +256,9 @@ function closed(state: OnDisk, net: number): OnDisk {
   return { ...next, savedAt: (state.savedAt ?? 0) + 60_000 };
 }
 const put = (name: string, state: OnDisk) => writeFileSync(path(name), JSON.stringify({ version: 1, market: { t: 0, rates: null }, lab: { hof: [], stats: {} }, ...state }));
-const stateFiles = () => Object.fromEntries(readdirSync(path('')).filter((n) => n.startsWith('neonfx-state')).map((n) => [n, read(n)]));
+/** All that may hold a state. The locks (see locks) do not: they only say which bot uses the folder. */
+const stateFiles = () => Object.fromEntries(readdirSync(path('')).filter((n) => n.startsWith('neonfx-state') && !n.includes('.lock-')).map((n) => [n, read(n)]));
+const locks = () => readdirSync(path('')).filter((n) => n.startsWith('neonfx-state.lock-')).sort();
 
 it('a bot whose state file is older than its copy goes on with the copy, once, and keeps both', async () => {
   const older = { ...account(), savedAt: Date.UTC(2026, 10, 30, 10) };
@@ -256,11 +267,16 @@ it('a bot whose state file is older than its copy goes on with the copy, once, a
   put('neonfx-state.good.json', newer);
   const before = stateFiles();
   for (let run = 0; run < 2; run++) {
+    const started = Date.now();
     const s = await start(run ? {} : MESSAGES);
     // The trade is there once, the position is not open again, and nothing has been written over.
     expect([s.account.balance, s.account.trades, s.positions, check(s, 'save').state]).toEqual([newer.account.balance, 2, [], 'warn']);
-    expect(check(s, 'save').text).toMatch(/^The saved state of 2026-11-30T10:00:00\.000Z is older than neonfx-state\.good\.json of 2026-11-30T10:01:00\.000Z; it is kept as /);
-    expect(stateFiles()).toMatchObject(before);
+    const wasOlder = 'The saved state of 2026-11-30T10:00:00\\.000Z is older than neonfx-state\\.good\\.json of 2026-11-30T10:01:00\\.000Z; it is kept as ';
+    // After a kill it first waited until nothing touched the lock of the bot before it, and says so.
+    const killed = 'A bot that used this data folder stopped without giving it back \\(neonfx-state\\.lock-1, started \\S+ by process \\d+ on .+\\)\\. This bot uses it now, and compares the files as after a power cut\\. ';
+    expect(check(s, 'save').text).toMatch(new RegExp(`^${run ? killed : ''}${wasOlder}`));
+    if (run) expect(Date.now() - started).toBeGreaterThanOrEqual(20_000);
+    expect([stateFiles(), locks()]).toMatchObject([before, [`neonfx-state.lock-${run + 1}`]]);
     await stop('SIGKILL');
   }
   expect(output).toMatch(/^SENT NEONFX · The saved state of .+ is older than .+ Restored from neonfx-state\.good\.json/m);
@@ -313,6 +329,8 @@ it('a bot with two accounts that contradict each other waits for its owner, and 
     expect(outside()).toEqual([]);
     expect(stateFiles()).toMatchObject(before);
     expect(Object.keys(stateFiles())).toHaveLength(4);
+    // Waiting, it still had the folder: another bot could not start on it. Now it has given it back.
+    expect(locks()).toEqual([expect.stringMatching(/^neonfx-state\.lock-\d+\.given$/)]);
     expect([existsSync(path('neonfx-market.json.gz')), existsSync(path('ctrader-tokens.json')), /made-up-|Crash|Fatal|State saved/.test(output)]).toEqual([false, false, false]);
     if (env !== everything) continue;
     const sent = output.match(/^SENT .+$/gm)!;
@@ -445,46 +463,116 @@ it.each(['neonfx-state.json.tmp', 'neonfx-state.good.json', 'neonfx-state.good.j
   }
 });
 
-it('two bots on one folder at the same time: both stop, and nothing that either of them saved is lost', async () => {
+/** Every run of a bot that saved any of the state files (a state put there by hand is `text:` and its hash). */
+function savedBy(): Set<string> {
+  const found = new Set<string>();
+  for (const x of Object.values(stateFiles())) for (const [run] of (JSON.parse(x) as { line?: [string, number][] }).line ?? []) if (!run.startsWith('text:')) found.add(run);
+  return found;
+}
+const PAUSED = 'PAUSED · waiting for its owner';
+/** As the health check of saving says it. */
+const OTHER_BOT = /^The state is not saved: Another NEONFX bot uses this data folder \(neonfx-state\.lock-1, started \S+ by process \d+ on .+\), so this one does nothing: it does not trade, it does not save and it writes over nothing\. Stop one of them\. Start this one again only after the other one has stopped$/;
+
+it('a second bot on the folder of one that runs does nothing at all, and the first one goes on as if it were alone', async () => {
   account();
-  const id = onDisk().account.orders[0].id;
+  const [orders, id] = [onDisk().account.orders.length, onDisk().account.orders[0].id];
   await start(SIM_ON);
   const [first, firstPort] = [bot!, port];
+  others.push(first);
   bot = null;
+  // From here on `output` is what the second one says.
+  let firstSaid = output;
+  for (const x of [first.stdout, first.stderr]) {
+    x?.removeAllListeners('data');
+    x?.on('data', (d: Buffer) => (firstSaid += d.toString()));
+  }
+  output = '';
   try {
-    await start(SIM_ON);
-    const ports = [firstPort, port];
-    const PAUSED = 'PAUSED · waiting for its owner';
-    const feeds = async () => {
-      const found: string[] = [];
-      for (port of ports) found.push((await status()).feed);
-      return found;
-    };
-    // Each save of one of them is a change for the other one. Made-up prices can make them save, and so does this.
-    let cancelled = false;
-    for (const end = Date.now() + 30_000; Date.now() < end && !(await feeds()).every((f) => f === PAUSED); await new Promise((r) => setTimeout(r, 200))) {
-      for (port of ports) if (!cancelled) cancelled = (await api<EngineOpResult>('/api/engine', { op: 'cancelOrder', id })).some((r) => typeof r === 'object' && r.ok);
-    }
-    expect(await feeds()).toEqual([PAUSED, PAUSED]);
-    const after = stateFiles();
+    const second = await start({ ...SIM_ON, ...CTRADER, ...MESSAGES });
+    // It says why, and does nothing: not with prices, not with a broker and not by hand.
+    expect([second.feed, second.marketOpen, second.closedReason, check(second, 'save').state]).toEqual([PAUSED, false, ANOTHER_BOT, 'fail']);
+    expect(check(second, 'save').text).toMatch(OTHER_BOT);
+    expect((await api<EngineOpResult>('/api/engine', { op: 'cancelOrder', id }))[1]).toEqual({ ok: false, error: ANOTHER_BOT });
+    expect(output).toMatch(/^SENT NEONFX · Another NEONFX bot uses this data folder/m);
+    // The first one goes on as before: it trades, and can be asked to.
+    port = firstPort;
+    const s = await status();
+    expect([s.feed.startsWith('SIM · '), s.closedReason === ANOTHER_BOT]).toEqual([true, false]);
+    expect((await api<EngineOpResult>('/api/engine', { op: 'cancelOrder', id }))[1].ok).toBe(true);
     await new Promise((r) => setTimeout(r, 1500));
-    expect([stateFiles(), await feeds()]).toEqual([after, [PAUSED, PAUSED]]);
-    // The state of each of them is there, and what one of them did when it still could is in it.
-    const states = Object.values(after).map((x) => JSON.parse(x) as OnDisk & { line?: [string, number][] });
-    expect(new Set(states.flatMap((x) => (x.line ? [x.line[x.line.length - 1][0]] : []))).size).toBe(2);
-    if (cancelled) expect(states.some((x) => !x.account.orders.some((o) => o.id === id))).toBe(true);
-    await stop('SIGTERM');
-    expect(stateFiles()).toMatchObject(after);
-    expect(output).not.toMatch(/Crash|Fatal/);
+    expect([(await status()).feed.startsWith('SIM · '), onDisk().account.orders.length]).toEqual([true, orders - 1]);
+    // Nothing on disk is of the second one: no state, no file kept aside, no lock, no prices and no tokens.
+    expect([savedBy().size, Object.keys(stateFiles()).filter((n) => /unsaved|original|unreadable/.test(n)), locks()]).toEqual([1, [], ['neonfx-state.lock-1']]);
+    expect([outside(), existsSync(path('ctrader-tokens.json'))]).toEqual([[], false]);
   } finally {
-    const gone = new Promise((r) => first.once('exit', r));
-    first.kill('SIGTERM');
-    await gone;
+    await stop('SIGTERM'); // the second one: it gives back nothing that is not its own
   }
-  for (let run = 0; run < 2; run++) {
-    expect((await start(SIM_ON)).feed).toBe('PAUSED · waiting for its owner');
-    await stop('SIGTERM');
+  expect([locks(), output]).toEqual([['neonfx-state.lock-1'], expect.stringMatching(/SENT NEONFX bot stopped \(SIGTERM\)\. Nothing was saved: the bot was waiting for its owner\./)]);
+  port = firstPort;
+  expect([(await status()).feed.startsWith('SIM · '), savedBy().size]).toEqual([true, 1]);
+  const gone = new Promise((r) => first.once('exit', r));
+  first.kill('SIGTERM');
+  await gone;
+  expect([locks(), /Crash|Fatal|PAUSED|another NEONFX bot/i.test(firstSaid)]).toEqual([['neonfx-state.lock-1.given'], false]);
+  // The next start is at once, without a word, and goes on with what the first one did.
+  const next = await start(SIM_ON);
+  expect([next.feed.startsWith('SIM · '), check(next, 'save').state === 'fail', locks()]).toEqual([true, false, ['neonfx-state.lock-2']]);
+  expect(onDisk().account.orders.length).toBe(orders - 1);
+});
+
+it('two bots that start at the same moment: one of them trades, the other one touches nothing', async () => {
+  account();
+  // As in a folder where a bot has run before: it has a token to ask the bots with.
+  writeFileSync(path('neonfx-token.txt'), 'a-token-that-is-long-enough\n');
+  const free = async () => {
+    const probe = createServer();
+    await new Promise<void>((r) => probe.listen(0, '127.0.0.1', r));
+    const p = (probe.address() as AddressInfo).port;
+    await new Promise((r) => probe.close(r));
+    return p;
+  };
+  const ports = [await free(), await free()];
+  const bots = ports.map((p) =>
+    spawn(process.execPath, ['--import', NO_NETWORK, join(built, 'neonfx-bot.mjs')], {
+      cwd: dir,
+      env: { PATH: process.env.PATH, NEONFX_DATA: path(''), NEONFX_PORT: String(p), NEONFX_HOST: '127.0.0.1', NEONFX_MODE: 'auto', NEONFX_LAB_DUTY: '0.1', ...SIM_ON },
+    }),
+  );
+  others.push(...bots);
+  let said = '';
+  for (const b of bots) for (const x of [b.stdout, b.stderr]) x?.on('data', (d: Buffer) => (said += d.toString()));
+  try {
+    const seen: BotStatus[] = [];
+    for (const p of ports) {
+      port = p;
+      for (const end = Date.now() + 40_000; !seen[ports.indexOf(p)] && Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+        const s = await status().catch(() => null);
+        if (s) seen.push(s);
+      }
+    }
+    expect(seen).toHaveLength(2);
+    await new Promise((r) => setTimeout(r, 1500));
+    const feeds: string[] = [];
+    for (const p of ports) {
+      port = p;
+      feeds.push((await status()).feed);
+    }
+    // Exactly one of them waits, because of the other one; the other one trades.
+    expect(feeds.filter((f) => f === PAUSED)).toHaveLength(1);
+    expect(feeds.filter((f) => f.startsWith('SIM · '))).toHaveLength(1);
+    port = ports[feeds.indexOf(PAUSED)];
+    const waiting = await status();
+    expect([waiting.closedReason, check(waiting, 'save').text]).toEqual([ANOTHER_BOT, expect.stringMatching(OTHER_BOT)]);
+    expect([savedBy().size, locks()]).toEqual([1, ['neonfx-state.lock-1']]);
+    expect(Object.keys(stateFiles()).filter((n) => /unsaved|original|unreadable/.test(n))).toEqual([]);
+  } finally {
+    for (const b of bots) {
+      const gone = new Promise((r) => b.once('exit', r));
+      b.kill('SIGTERM');
+      await gone;
+    }
   }
+  expect([locks(), /Crash|Fatal/.test(said)]).toEqual([['neonfx-state.lock-1.given'], false]);
 });
 
 it('a bot that can\'t save when it stops says so, and never that it did', async () => {
