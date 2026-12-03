@@ -1039,6 +1039,19 @@ describe('the cTrader session of a bot that may not use its data folder', () => 
     expect([tokenFile(), pairs() - asks]).toEqual([kept, 0]);
   });
 
+  it('taken over: the session ends at once, also when it would send nothing by itself', async () => {
+    await connected(true);
+    await until(() => /cTrader research history (loaded|not loaded)/.test(output), 30_000);
+    const from = output.length;
+    writeFileSync(path('neonfx-state.lock-2'), '{}'); // another bot takes the folder over
+    // No message asks for it here (no heartbeat, no new pair): going on hold itself ends it.
+    await until(() => output.slice(from).includes('CTRADER closed'), 2500);
+    expect((await status()).closedReason).toBe(TAKEN_OVER);
+    await sleep(2000);
+    expect(asked(from)).toEqual([]);
+    await stop('SIGTERM');
+  });
+
   it('another bot takes the folder over while this one stood still: once it runs again it sends nothing, and the token file stays as the other bot left it', async () => {
     await connected();
     const first = aside();
