@@ -96,6 +96,44 @@ const LIST_FAILS_AFTER_CLAIM = `data:text/javascript,${encodeURIComponent(`${dec
   };
   syncBuiltinESMExports();
 `)}`;
+/** As NO_NETWORK, and the bot stands still for 25 s right when it makes the history folder: as a process that is stopped at that very moment. */
+const FROZEN_AT_HISTORY = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
+  import fs from 'node:fs';
+  import { syncBuiltinESMExports } from 'node:module';
+  const real = fs.mkdirSync;
+  fs.mkdirSync = function (p, ...a) {
+    if (/[\\\\/]history$/.test(String(p))) {
+      console.log('STANDS STILL while it makes the history folder');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25000);
+      console.log('RUNS AGAIN');
+    }
+    return real.call(this, p, ...a);
+  };
+  syncBuiltinESMExports();
+`)}`;
+/** As NO_NETWORK, and the bot stands still for 25 s at its first look at the data folder after it made its lock: right after its claim, before it makes anything. */
+const FROZEN_AFTER_CLAIM = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
+  import fs from 'node:fs';
+  import { syncBuiltinESMExports } from 'node:module';
+  import { join, resolve } from 'node:path';
+  const folder = resolve(process.env.NEONFX_DATA), real = fs.readdirSync;
+  const mine = (n) => /^neonfx-state\\.lock-\\d+$/.test(n) && fs.readFileSync(join(folder, n), 'utf8').includes('"process":' + process.pid);
+  let done = false;
+  fs.readdirSync = function (p, ...a) {
+    if (!done && resolve(String(p)) === folder && real.call(this, p).some((n) => mine(String(n)))) {
+      done = true;
+      console.log('STANDS STILL right after its claim');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25000);
+      console.log('RUNS AGAIN');
+    }
+    return real.call(this, p, ...a);
+  };
+  syncBuiltinESMExports();
+`)}`;
+/** As NO_NETWORK, and a broker that never answers: a bot with one set up stays at its first attempt to connect, right after its claim. */
+const BROKER_NEVER_ANSWERS = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
+  globalThis.WebSocket = class { constructor(url) { console.log('OUTSIDE ' + url); } send() {} close() {} };
+`)}`;
 /** As NO_NETWORK, and the save of every 30 seconds does not come by itself: it comes when the test sends SIGUSR2. */
 const SAVE_ON_USR2 = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
   const every = globalThis.setInterval;
@@ -1067,6 +1105,34 @@ describe('the history folder: made only by the bot that provably owns the data f
     return { '.': `${d.ino} ${d.mtimeMs} ${readdirSync(path('')).sort().join(',')}`, ...Object.fromEntries(names.map((n) => [n, of(n)])) };
   }
 
+  /** A bot of its own, not waited for. */
+  async function launch(env: Record<string, string>, outsideWorld: string) {
+    const probe = createServer();
+    await new Promise<void>((r) => probe.listen(0, '127.0.0.1', r));
+    const at = (probe.address() as AddressInfo).port;
+    await new Promise((r) => probe.close(r));
+    const proc = spawn(process.execPath, ['--import', outsideWorld, join(built, 'neonfx-bot.mjs')], {
+      cwd: dir,
+      env: { PATH: process.env.PATH, NEONFX_DATA: path(''), NEONFX_PORT: String(at), NEONFX_HOST: '127.0.0.1', NEONFX_MODE: 'auto', NEONFX_LAB_DUTY: '0.1', ...env },
+    });
+    others.push(proc);
+    let said = '';
+    for (const x of [proc.stdout, proc.stderr]) x?.on('data', (d: Buffer) => (said += d.toString()));
+    const status = async () => (await (await fetch(`http://127.0.0.1:${at}/status`)).json()) as BotStatus;
+    return { proc, port: at, said: () => said, status };
+  }
+  async function until(done: () => boolean | Promise<boolean>, ms: number): Promise<void> {
+    const ok = async () => {
+      try {
+        return await done();
+      } catch {
+        return false; // not up yet
+      }
+    };
+    for (const end = Date.now() + ms; !(await ok()) && Date.now() < end; ) await sleep(100);
+    expect(await ok()).toBe(true);
+  }
+
   it('a start on a data folder that is not there yet: the bot makes it, claims it, and then makes the history folder', async () => {
     expect(existsSync(path(''))).toBe(false);
     const s = await start({});
@@ -1103,6 +1169,47 @@ describe('the history folder: made only by the bot that provably owns the data f
       expect([s.closedReason === ANOTHER_BOT || s.closedReason === TAKEN_OVER, s.closedReason === IN_DOUBT]).toEqual([false, false]);
     });
   }
+
+  it('a second bot takes the folder over while the first one stands still at the very moment it makes the history folder: the second makes it at its own claim; the first, once it runs again, makes and changes nothing and stops', async () => {
+    account();
+    expect(existsSync(path(HISTORY))).toBe(false);
+    const first = await launch(MESSAGES, FROZEN_AT_HISTORY);
+    await until(() => first.said().includes('STANDS STILL while it makes the history folder'), 15_000);
+    // Its lock stands still now: after 20 s the second bot takes the folder over. Its broker never
+    // answers, so after its claim it stays at its first attempt to connect.
+    const second = await launch({ ...CTRADER, ...MESSAGES }, BROKER_NEVER_ANSWERS);
+    await until(() => second.said().includes('NEONFX bot starting') && locks().includes('neonfx-state.lock-2'), 24_000);
+    expect(first.said()).not.toContain('RUNS AGAIN');
+    // The bot that owns the folder now made the history folder at its claim, before anything else.
+    expect([statSync(path(HISTORY)).isDirectory(), locks()]).toEqual([true, ['neonfx-state.lock-2']]);
+    const names = readdirSync(path('')).sort();
+    const before = filesIn([...names, HISTORY], ['neonfx-state.lock-2']);
+    // The first one runs again: its making of the folder changes nothing, it sees that it is no owner, and stops.
+    await until(() => first.said().includes('RUNS AGAIN'), 10_000);
+    await until(async () => (await first.status()).closedReason === TAKEN_OVER, 15_000);
+    await sleep(1500);
+    expect(filesIn([...names, HISTORY], ['neonfx-state.lock-2'])).toEqual(before);
+    expect(first.said()).toMatch(/\[ERR\] Another bot has taken over this data folder \(neonfx-state\.lock-2 is newer than neonfx-state\.lock-1 of this bot\)/);
+    expect([locks(), read('neonfx.log')]).toEqual([['neonfx-state.lock-2'], expect.not.stringMatching(/Another bot has taken over this data folder/)]);
+  }, 120_000);
+
+  it('the first bot stands still right after its claim, before its last look; a second bot takes the folder over, and its history folder is then removed by hand: the first one, once it runs again, makes nothing and stops', async () => {
+    account();
+    const first = await launch(MESSAGES, FROZEN_AFTER_CLAIM);
+    await until(() => first.said().includes('STANDS STILL right after its claim'), 15_000);
+    const second = await launch({ ...CTRADER, ...MESSAGES }, BROKER_NEVER_ANSWERS);
+    await until(() => second.said().includes('NEONFX bot starting') && locks().includes('neonfx-state.lock-2'), 24_000);
+    expect([first.said().includes('RUNS AGAIN'), statSync(path(HISTORY)).isDirectory()]).toEqual([false, true]);
+    rmSync(path(HISTORY), { recursive: true }); // gone again: the first one may not make it
+    const names = readdirSync(path('')).sort();
+    const before = filesIn([...names, HISTORY], ['neonfx-state.lock-2']);
+    await until(() => first.said().includes('RUNS AGAIN'), 10_000);
+    await until(async () => (await first.status()).closedReason === TAKEN_OVER, 15_000);
+    await sleep(1500);
+    expect([existsSync(path(HISTORY)), filesIn([...names, HISTORY], ['neonfx-state.lock-2'])]).toEqual([false, before]);
+    expect(first.said()).toMatch(/\[ERR\] Another bot has taken over this data folder \(neonfx-state\.lock-2 is newer than neonfx-state\.lock-1 of this bot\)/);
+    expect([locks(), read('neonfx.log')]).toEqual([['neonfx-state.lock-2'], expect.not.stringMatching(/Another bot has taken over this data folder/)]);
+  }, 120_000);
 
   it('a history folder that can not be used (a file in its place): the bot that owns the folder says so, leaves it as it is, and goes on as before', async () => {
     const before = account();

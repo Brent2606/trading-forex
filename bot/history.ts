@@ -5,7 +5,8 @@ import { existsSync, mkdirSync } from 'node:fs';
  * only while this bot provably owns the data folder right then (`may` says 'yes', see
  * StateFile.mayWrite). A bot that may not use the folder ('no'), or can't check that now
  * ('unknown'), makes nothing in it. A folder that is there is left as it is, and `may` is then not
- * even asked. Only that one folder is made, never the data folder itself.
+ * even asked. Only that one folder is made, never the data folder itself. The bot does this only in
+ * its claim, right after its lock (see StateFile.own and Ownership.folders).
  *
  * Returns why it is not there ('' = it is); it never throws. Without it the lab has no price files
  * of its own, and that is all: nothing else depends on it.

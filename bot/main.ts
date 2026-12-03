@@ -49,7 +49,6 @@ import type { Candle, Timeframe } from '../src/core/candles';
 import type { Quote } from '../src/core/rates';
 import { handleRequest, loadOrCreateToken } from './api';
 import { CTraderMarket, type Tokens } from './ctrader';
-import { makeHistory } from './history';
 import { ANOTHER_BOT, BrokerLink, CANT_CLAIM, choosePrices, IN_DOUBT, NO_BROKER, ON_HOLD, PriceFeed, researchRetry, simulatorAllowed, TAKEN_OVER, type BotMarket } from './feed';
 import { chooseLabData, fileDatasets } from './labData';
 import { stateProblem, stateSummary, type Saved } from './savedState';
@@ -73,7 +72,7 @@ const flag = (v: string | undefined, def: boolean) => (v === undefined ? def : /
 // Before the bot owns its data folder, nothing in it is made or changed. Only the folder itself is
 // made, and only when it is not there yet: without it no bot can claim it (see StateFile.own), and
 // one that is there stays as it is. When that fails, the claim says why. The history folder in it
-// comes once this bot provably owns the data folder (see realDatasets).
+// is made in the claim itself, by the bot that owns the data folder (see StateFile.own).
 try {
   mkdirSync(DATA, { recursive: true });
 } catch {
@@ -128,11 +127,8 @@ async function chooseSeed(saved: Partial<Saved>): Promise<MarketSeed> {
 
 /** Files in the history folder that are not used, with the reason. */
 const skippedFiles = new Map<string, string>();
-/**
- * Whether this bot may make something in its data folder now (see StateFile.mayWrite): only 'yes'
- * is a yes. Until the bot owns the folder, at the start, it is 'no' (see main).
- */
-let mayMake = (): 'yes' | 'no' | 'unknown' => 'no';
+/** Why the claim did not make the history folder ('' = it did, or it was there; see StateFile.unmade). */
+let historyUnmade = '';
 /** Why the lab has no price files of its own ('' = it has the folder), said once each time it changes. */
 let historyProblem = '';
 function realDatasets(tf: Timeframe, mid: MarketSim['mid']): { datasets: Dataset[]; names: string[] } {
@@ -143,14 +139,13 @@ function realDatasets(tf: Timeframe, mid: MarketSim['mid']): { datasets: Dataset
     if (before.get(name) !== why) log(`Skipping ${name}: ${why}`, 'warn');
   };
   const files: { name: string; csv: CsvImport }[] = [];
-  // The folder is made here, the first time right after the claim, and only by the owner (see makeHistory).
-  let problem = makeHistory(HISTORY, mayMake);
+  // Only read here: the folder is made in the claim, by the bot that owns the data folder (see StateFile.own).
+  let problem = '';
   let found: string[] = [];
   try {
     found = readdirSync(HISTORY);
-    problem = '';
   } catch (e) {
-    problem ||= `the history folder can't be read (${e instanceof Error ? e.message : String(e)})`;
+    problem = historyUnmade || `the history folder can't be read (${e instanceof Error ? e.message : String(e)})`;
   }
   if (problem !== historyProblem) {
     historyProblem = problem;
@@ -222,11 +217,11 @@ function saveCtraderTokens(t: Tokens): void {
 async function main(): Promise<void> {
   // What has to be kept is kept first; if even that fails the bot does not start.
   // One bot per data folder. One that stops without giving it back is waited for this long (see StateFile.own).
-  const stateFile = new StateFile<Saved>(STATE_FILE, stateProblem, undefined, undefined, stateSummary, { wait: 20_000, beat: 1000 });
+  const stateFile = new StateFile<Saved>(STATE_FILE, stateProblem, undefined, undefined, stateSummary, { wait: 20_000, beat: 1000, folders: ['history'] });
   const loaded = stateFile.load();
   // Asked again at each line: 'unknown' and 'no' are no yes, for adding a line as for renaming the log.
   logToFile = () => stateFile.mayWrite() === 'yes';
-  mayMake = () => stateFile.mayWrite();
+  historyUnmade = stateFile.unmade;
   const saved = loaded.data;
   log(`NEONFX bot starting · data ${DATA}`);
   if (env.NEONFX_LANG === 'nl') setLang('nl');
@@ -247,8 +242,9 @@ async function main(): Promise<void> {
    * the bot runs (see blocked).
    */
   feed.hold = stateFile.held;
-  if (stateFile.refused) feed.holdReason = /^Another NEONFX bot uses this data folder/.test(stateFile.error) ? ANOTHER_BOT : CANT_CLAIM;
-  else if (stateFile.displaced) feed.holdReason = TAKEN_OVER;
+  // Taken over during its claim (see StateFile.own) is taken over, also when it never ran.
+  if (stateFile.displaced) feed.holdReason = TAKEN_OVER;
+  else if (stateFile.refused) feed.holdReason = /^Another NEONFX bot uses this data folder/.test(stateFile.error) ? ANOTHER_BOT : CANT_CLAIM;
   let sim = null as MarketSim | null;
   let oanda = null as Connection['oanda'];
   let ctrader = null as CTraderMarket | null;
