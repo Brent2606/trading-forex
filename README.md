@@ -241,6 +241,10 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
     eigenaar is; dat wordt bij elke regel opnieuw nagegaan. Voor die tijd bij de start, en zolang
     hij het eigendom niet kan nagaan, schrijft de bot alleen naar zijn eigen uitvoer (in Docker:
     `docker logs`). Ook een fout die de start stopt, staat daar en niet in het logboek.
+  * **De map `data/history/`** maakt alleen de bot die de datamap aantoonbaar gebruikt, na zijn
+    claim. Een andere of geweigerde bot maakt of verandert daar niets. Vóór de claim maakt de bot
+    alleen de datamap zelf, en alleen als die nog niet bestaat. Is `history` er niet of niet te
+    lezen, dan zegt de bot dat; het lab werkt dan zonder eigen koersbestanden.
   * **Een slot telt alleen voor de run die het maakte.** Wordt een slot met de hand verwijderd en
     maakt een andere bot een nieuw slot met hetzelfde nummer, dan ziet de eerste bot dat het niet
     van hem is: hij gaat in HOLD, schrijft nergens overheen en raakt het slot van de ander niet aan.
@@ -664,7 +668,10 @@ new bot does nothing (`StateFile.own`); so does a folder that can't be listed wh
 bot that owns the folder writes the terminal token (`loadOrCreateToken` in `bot/api.ts`) and the log
 file: `logToFile` in `bot/main.ts` is false until ownership is known, and then asks
 `StateFile.mayWrite()` at every line, so 'unknown' and 'no' never add to or rename the log. An error
-that stops the start (`Fatal`) is said on the bot's own output only.
+that stops the start (`Fatal`) is said on the bot's own output only. Before the claim the bot makes
+only the data folder itself, and only when it is not there yet; the `history` folder in it is made
+by `makeHistory` in `bot/history.ts`, only while `StateFile.mayWrite()` says 'yes', never by a bot
+that may not use the folder or can't check that now.
 
 The heartbeat (`StateFile.beat`) first looks whether this run still owns the folder, and skips the
 beat when it does not or when that can't be checked. It then opens the lock and touches it through
