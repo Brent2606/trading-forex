@@ -1052,6 +1052,72 @@ describe('a data folder of which it is not known that the bot owns it: nothing i
   }
 });
 
+describe('the history folder: made only by the bot that provably owns the data folder', () => {
+  const HISTORY = 'history';
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  /** What a write could change of each name given (inode, size, time, content), and of the data folder itself; the times of the names in `moving` are left out. */
+  function filesIn(names: string[], moving: string[] = []): Record<string, string> {
+    const of = (n: string) => {
+      if (!existsSync(path(n))) return 'none';
+      const f = statSync(path(n));
+      const time = moving.includes(n) ? '' : ` ${f.mtimeMs}`;
+      return f.isDirectory() ? `folder ${f.ino}${time} ${readdirSync(path(n)).sort().join(',')}` : `${f.ino} ${f.size}${time} ${createHash('sha256').update(readFileSync(path(n))).digest('hex')}`;
+    };
+    const d = statSync(path(''));
+    return { '.': `${d.ino} ${d.mtimeMs} ${readdirSync(path('')).sort().join(',')}`, ...Object.fromEntries(names.map((n) => [n, of(n)])) };
+  }
+
+  it('a start on a data folder that is not there yet: the bot makes it, claims it, and then makes the history folder', async () => {
+    expect(existsSync(path(''))).toBe(false);
+    const s = await start({});
+    expect([s.closedReason === CANT_CLAIM, locks(), statSync(path(HISTORY)).isDirectory()]).toEqual([false, ['neonfx-state.lock-1'], true]);
+    await stop('SIGTERM');
+  });
+
+  for (const there of [false, true]) {
+    it(`a second bot that is refused, ${there ? 'with a history folder that is there' : 'without a history folder'}: it makes no history folder and changes nothing of the first one: lock, state, copy, token, log`, async () => {
+      account();
+      // The first one owns the folder, and writes nothing by itself here: no prices, no autopilot, and it saves only when asked.
+      await start({ ...MESSAGES, NEONFX_AUTO_LOCK: 'off', NEONFX_AUTO: 'off' }, SAVE_ON_USR2);
+      const [first, firstPort] = [bot!, port];
+      others.push(first);
+      bot = null;
+      for (const x of [first.stdout, first.stderr]) x?.removeAllListeners('data');
+      expect(statSync(path(HISTORY)).isDirectory()).toBe(true); // made by the first one
+      if (there) writeFileSync(path(`${HISTORY}/EURUSD_H1.csv`), 'time,open,high,low,close\n');
+      else rmSync(path(HISTORY), { recursive: true });
+      const names = readdirSync(path('')).sort();
+      expect(names).toEqual(expect.arrayContaining(['neonfx-state.lock-1', 'neonfx-state.json', 'neonfx-state.good.json', 'neonfx-token.txt', 'neonfx.log']));
+      const all = [...new Set([...names, HISTORY])];
+      // The lock is touched by the first one every second: its time changes, nothing else of it.
+      const before = filesIn(all, ['neonfx-state.lock-1']);
+      output = '';
+      const second = await start({ ...MESSAGES });
+      expect([second.feed, second.closedReason]).toEqual([PAUSED, ANOTHER_BOT]);
+      await sleep(1500);
+      await stop('SIGTERM');
+      expect(filesIn(all, ['neonfx-state.lock-1'])).toEqual(before);
+      expect([existsSync(path(HISTORY)), locks(), read('neonfx.log')]).toEqual([there, ['neonfx-state.lock-1'], expect.not.stringMatching(/Another NEONFX bot uses this data folder/)]);
+      // The first one is still the owner.
+      const s = (await (await fetch(`http://127.0.0.1:${firstPort}/status`)).json()) as BotStatus;
+      expect([s.closedReason === ANOTHER_BOT || s.closedReason === TAKEN_OVER, s.closedReason === IN_DOUBT]).toEqual([false, false]);
+    });
+  }
+
+  it('a history folder that can not be used (a file in its place): the bot that owns the folder says so, leaves it as it is, and goes on as before', async () => {
+    const before = account();
+    writeFileSync(path(HISTORY), 'not a folder\n');
+    const kept = filesIn([HISTORY]);
+    const s = await start(MESSAGES);
+    // It goes on as the owner, by the normal rules: here without prices, so it trades nothing.
+    expect([s.closedReason === CANT_CLAIM || s.closedReason === ANOTHER_BOT, locks()]).toEqual([false, ['neonfx-state.lock-1']]);
+    expect(output).toMatch(/\[WARN\] The lab has no price files of its own: .*history/);
+    await stop('SIGTERM');
+    expect(filesIn([HISTORY])[HISTORY]).toBe(kept[HISTORY]);
+    expect([trades(onDisk()), /Fatal|Crash/.test(output)]).toEqual([trades(before), false]);
+  });
+});
+
 it('while it can not check that it owns its folder, the status says so, and a request from the terminal is refused as such', async () => {
   account();
   await start({ ...SIM_ON, ...MESSAGES });
