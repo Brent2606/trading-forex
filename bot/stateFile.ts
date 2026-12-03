@@ -423,7 +423,13 @@ export class StateFile<T extends Stored> {
   private own({ wait, beat }: Ownership): string {
     for (let attempt = 0; attempt < 5; attempt++) {
       this.tookOver = '';
-      const newest = this.locks().at(-1);
+      let newest: ReturnType<StateFile<T>['locks']>[number] | undefined;
+      try {
+        newest = this.locks().at(-1);
+      } catch (e) {
+        // A folder that can't be listed hides any lock in it: that is no answer, and no claim follows.
+        return `This bot can't check whether another bot uses this data folder (${reason(e)}), so it does nothing: it does not trade, it does not save and it writes over nothing. Start it again once the folder can be read`;
+      }
       if (newest && !newest.given) {
         // Only a lock that is not there is gone: one that can't be looked at may be of a bot that runs.
         try {

@@ -943,6 +943,36 @@ describe('a folder that does not answer when the bot checks that it still owns i
     return { s, next, saved: s.savedAt, main: text(MAIN), copy: text(COPY) };
   }
 
+  for (const code of ['EACCES', 'EIO'] as const) {
+    it(`already when it starts (${code}): the bot refuses, says why, takes no lock, and writes, moves or removes nothing`, () => {
+      put(MAIN, whole(), T1);
+      put(COPY, whole(), T1);
+      writeFileSync(path('neonfx.log'), 'a line of the bot that uses this folder\n');
+      writeFileSync(path('neonfx-token.txt'), 'a token\n');
+      /** Everything a write could change, of every file. */
+      const files = () => names().map((n) => [n, statSync(path(n)).ino, statSync(path(n)).size, statSync(path(n)).mtimeMs, text(n)]);
+      const before = files();
+      const seen: string[] = [];
+      disk.names = (op, f) => void (op !== 'open' && seen.push(`${op} ${f}`));
+      disk.before = (step, f) => void seen.push(`${step} ${f}`);
+      disk.list = (folder) => {
+        if (folder !== dir) return;
+        const e = new Error(`${code}: the folder can't be listed, scandir`) as NodeJS.ErrnoException;
+        e.code = code;
+        throw e;
+      };
+      const s = claim();
+      const got = s.load();
+      ok();
+      expect(got.problem).toMatch(new RegExp(`^This bot can't check whether another bot uses this data folder \\(${code}: .*\\), so it does nothing: it does not trade, it does not save and it writes over nothing`));
+      expect([s.refused, s.held, s.mayWrite(), s.save(whole((x) => void (x.account = traded(x.account)))), s.changed()]).toEqual([true, true, 'no', false, false]);
+      s.beat();
+      s.release();
+      Object.assign(disk, { names: null, before: null });
+      expect([seen, locks(), files()]).toEqual([[], [], before]);
+    });
+  }
+
   it('before a save: nothing is written, nothing counts as saved, and nothing may be done until it is known again', () => {
     const { s, next, saved, main, copy } = running();
     silent();
