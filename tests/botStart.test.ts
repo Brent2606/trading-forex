@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { build } from 'vite';
+import { MAY_SEND, PT } from '../bot/ctrader';
 import { ANOTHER_BOT, CANT_CLAIM, IN_DOUBT, TAKEN_OVER } from '../bot/feed';
 import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, TradingEngine, type AccountState } from '../src/core/account';
 import { freshAutopilotState, type AutopilotState } from '../src/core/autopilot';
@@ -87,10 +88,20 @@ const SAVE_ON_USR2 = `data:text/javascript,${encodeURIComponent(`${decodeURIComp
  * answers as a demo account with made-up prices, and gives a new token pair each time one is
  * asked for (written to the log as CTRADER refresh n), until a file no-more-pairs is next to the
  * data folder. Here the bot asks for one every second, instead of a few days before the old one
- * expires, and the pause between requests for history is left out.
+ * expires, and the pause between requests for history is left out. Each connection and each
+ * message it gets is written to the log as well (CTRADER open, CTRADER sent <type>).
+ *
+ * Files next to the data folder change what it does:
+ * - quiet (before the start): the session sends nothing by itself, no new pair and no heartbeat;
+ * - hold-old-bars: requests for bars of more than 300 days ago (only the lab's long history) get no answer;
+ * - take-on-refresh, hide-on-refresh: at the next request for a new pair, before it answers, another
+ *   bot takes the data folder over (a newer lock), or the folder can't be listed any more.
+ * And on SIGUSR2 it does what a file ask says: drop (it ends each connection itself), or renew
+ * (the renewal that the bot planned last runs, also when the bot cancelled it).
  */
 const MADE_UP_CTRADER = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
-  import { existsSync } from 'node:fs';
+  import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+  import { join } from 'node:path';
   const H = 3600000, MIN = 60000, S = 100000;
   const BASE = { EURUSD: 1.08, GBPUSD: 1.27, USDJPY: 151, USDCHF: 0.88, AUDUSD: 0.66, USDCAD: 1.36, NZDUSD: 0.6, EURGBP: 0.85, EURJPY: 163, GBPJPY: 192, AUDJPY: 99, EURCHF: 0.95, EURAUD: 1.64, GBPCHF: 1.12, CADJPY: 111, AUDNZD: 1.09 };
   const NAMES = Object.keys(BASE);
@@ -102,19 +113,36 @@ const MADE_UP_CTRADER = `data:text/javascript,${encodeURIComponent(`${decodeURIC
     return { low, deltaOpen: Math.round(o * S) - low, deltaHigh: high - low, deltaClose: Math.round(c * S) - low, utcTimestampInMinutes: t / MIN, volume: 100 };
   };
   const later = globalThis.setTimeout;
-  globalThis.setTimeout = (f, ms, ...a) => later(f, String(f).includes('refreshTokens') ? 1000 : /CTraderClient\.history/.test(new Error().stack ?? '') ? 0 : ms, ...a);
+  globalThis.setTimeout = (f, ms, ...a) => {
+    // Only the pause between two requests for history (it resolves a promise): not what is planned while one is under way.
+    if (!String(f).includes('refreshTokens')) return later(f, String(f).includes('[native code]') && /CTraderClient\.history/.test(new Error().stack ?? '') ? 0 : ms, ...a);
+    globalThis.plannedRenewal = f;
+    return later(f, existsSync('quiet') ? ms : 1000, ...a);
+  };
+  const every = globalThis.setInterval;
+  globalThis.setInterval = (f, ms, ...a) => every(f, ms === 10000 && existsSync('quiet') && String(f).includes('HEARTBEAT') ? 3600000 : ms, ...a);
+  const open = new Set();
+  process.on('SIGUSR2', () => {
+    const ask = existsSync('ask') ? readFileSync('ask', 'utf8') : '';
+    rmSync('ask', { force: true });
+    if (ask === 'drop') for (const ws of open) ws.drop();
+    if (ask === 'renew') console.log('CTRADER the planned renewal runs'), globalThis.plannedRenewal?.();
+  });
   let pairs = 0;
   globalThis.WebSocket = class {
-    constructor() { queueMicrotask(() => this.onopen?.()); }
+    constructor() { console.log('CTRADER open'); open.add(this); queueMicrotask(() => this.onopen?.()); }
     send(raw) {
       if (this.closed) return;
       const q = JSON.parse(raw), p = q.payload ?? {};
+      console.log('CTRADER sent ' + q.payloadType);
       const reply = (payloadType, payload) => queueMicrotask(() => this.closed || this.onmessage?.({ data: JSON.stringify({ clientMsgId: q.clientMsgId, payloadType, payload }) }));
       switch (q.payloadType) {
         case 51: return;
         case 2100: return reply(2101, {});
         case 2173:
-          if (existsSync('no-more-pairs')) return reply(2142, { errorCode: 'UNKNOWN', description: 'no new pair in this test' });
+          if (existsSync('take-on-refresh')) rmSync('take-on-refresh'), writeFileSync(join(process.env.NEONFX_DATA, 'neonfx-state.lock-2'), '{}'), console.log('CTRADER another bot takes the folder');
+          else if (existsSync('hide-on-refresh')) rmSync('hide-on-refresh'), chmodSync(process.env.NEONFX_DATA, 0o300), console.log('CTRADER the folder can not be listed');
+          else if (existsSync('no-more-pairs')) return reply(2142, { errorCode: 'UNKNOWN', description: 'no new pair in this test' });
           pairs++;
           console.log('CTRADER refresh ' + pairs);
           return reply(2174, { accessToken: 'rotated-access-' + pairs, refreshToken: 'rotated-refresh-' + pairs, expiresIn: 2592000 });
@@ -129,6 +157,7 @@ const MADE_UP_CTRADER = `data:text/javascript,${encodeURIComponent(`${decodeURIC
           }), 2000);
           return reply(2128, { ctidTraderAccountId: 777 });
         case 2137: {
+          if (existsSync('hold-old-bars') && p.toTimestamp < Date.now() - 300 * 24 * H) return console.log('CTRADER holds a request for bars');
           const step = p.period === 9 ? H : MIN, k = p.symbolId - 100, bars = [];
           for (let t = Math.ceil(p.fromTimestamp / step) * step; t < p.toTimestamp; t += step) bars.push(bar(k, t, step));
           return reply(2138, { ctidTraderAccountId: 777, period: p.period, symbolId: p.symbolId, trendbar: bars });
@@ -139,11 +168,26 @@ const MADE_UP_CTRADER = `data:text/javascript,${encodeURIComponent(`${decodeURIC
     close() {
       if (this.closed) return;
       this.closed = true;
+      open.delete(this);
       clearInterval(this.spots);
       console.log('CTRADER closed');
       queueMicrotask(() => this.onclose?.());
     }
+    /** As when the broker ends the connection. */
+    drop() {
+      if (this.closed) return;
+      this.closed = true;
+      open.delete(this);
+      clearInterval(this.spots);
+      console.log('CTRADER dropped');
+      queueMicrotask(() => this.onclose?.());
+    }
   };
+`)}`;
+/** As MADE_UP_CTRADER, but the trading round of the bot (once a second) never comes: as in NO_TRADING_ROUND. */
+const MADE_UP_CTRADER_NO_TRADING_ROUND = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(MADE_UP_CTRADER.slice('data:text/javascript,'.length))}
+  const each = globalThis.setInterval;
+  globalThis.setInterval = (f, ms, ...a) => (String(f).includes('feed.advanceTo(Date.now()') ? each(() => {}, 3600000) : each(f, ms, ...a));
 `)}`;
 /** As NO_NETWORK, and the round that sends the daily report comes every 300 ms, but only while a file report-now is next to the data folder. */
 const REPORT_ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
@@ -916,30 +960,311 @@ describe('the cTrader session of a bot that may not use its data folder', () => 
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   /** How many token pairs the made-up broker has given so far. */
   const pairs = () => [...output.matchAll(/^CTRADER refresh (\d+)$/gm)].length;
-  /** A bot on a made-up cTrader demo account, with a stored token pair that is not about to expire. */
-  async function connected(): Promise<void> {
+  /** What went to the made-up broker in `said` after `from`: a new connection, or a message of a type. */
+  const asked = (from = 0, said = output) => [...said.slice(from).matchAll(/^CTRADER (open|sent \d+)$/gm)].map((m) => m[1]);
+  /** The token file as it is: what is in it, which file it is, and when it was written last. */
+  const tokenFile = () => {
+    const f = statSync(path(TOKENS));
+    return { bytes: read(TOKENS), ino: f.ino, mtime: f.mtimeMs };
+  };
+  async function until(done: () => boolean | Promise<boolean>, ms = 9000): Promise<void> {
+    for (const end = Date.now() + ms; !(await done()) && Date.now() < end; ) await sleep(50);
+    expect(await done()).toBe(true);
+  }
+  async function takenOver(at = port): Promise<BotStatus> {
+    const look = async () => (await (await fetch(`http://127.0.0.1:${at}/status`)).json()) as BotStatus;
+    let s = await look();
+    for (const end = Date.now() + 9000; s.closedReason !== TAKEN_OVER && Date.now() < end; s = await look()) await sleep(50);
+    expect(s.closedReason).toBe(TAKEN_OVER);
+    return s;
+  }
+  /** A file next to the data folder, for the made-up broker (see MADE_UP_CTRADER). */
+  const flag = (name: string) => writeFileSync(join(dir, name), '');
+  const ask = (what: 'drop' | 'renew') => {
+    writeFileSync(join(dir, 'ask'), what);
+    bot!.kill('SIGUSR2');
+  };
+  /**
+   * A bot on a made-up cTrader demo account, with a stored token pair that is not about to expire.
+   * Unless it is `quiet`, it renews its pair every second here, and keeps each one.
+   */
+  async function connected(quiet = false, outsideWorld = MADE_UP_CTRADER): Promise<void> {
     account();
     writeFileSync(path(TOKENS), JSON.stringify({ accessToken: 'stored-access', refreshToken: 'stored-refresh', expiresAt: Date.now() + 30 * 86_400_000, seedRefresh: CTRADER.NEONFX_CTRADER_REFRESH_TOKEN }));
-    const s = await start({ ...CTRADER, ...MESSAGES }, MADE_UP_CTRADER);
+    if (quiet) flag('quiet');
+    const s = await start({ ...CTRADER, ...MESSAGES }, outsideWorld);
     expect(s.feed).toMatch(/^cTrader demo · MadeUp 5550001/);
+    if (quiet) return;
     // While it owns its folder, each new pair is kept: the next start needs it.
     for (const end = Date.now() + 10_000; !/^rotated-access-\d+$/.test(tokens().accessToken) && Date.now() < end; ) await sleep(100);
     expect(tokens().accessToken).toMatch(/^rotated-access-\d+$/);
   }
+  /** The bot that runs now goes on aside: `output`, `status` and `stop` are for the next one, and what it says from now on is in `said`. */
+  function aside(): { proc: ChildProcess; port: number; said: () => string } {
+    const proc = bot!;
+    const at = port;
+    bot = null;
+    others.push(proc);
+    let said = '';
+    for (const x of [proc.stdout, proc.stderr]) {
+      x?.removeAllListeners('data');
+      x?.on('data', (d: Buffer) => (said += d.toString()));
+    }
+    output = '';
+    return { proc, port: at, said: () => said };
+  }
 
-  it('taken over: the session ends at once, no new token pair is asked for, and the token file is never written again', async () => {
+  it('a normal demo session: the prices of a demo account, nothing but the messages that may be sent, and each new pair is kept', async () => {
+    await connected();
+    const s = await status();
+    expect(s.broker).toMatchObject({ connected: true, mirror: false, label: 'cTrader demo · MadeUp 5550001 · prices only', error: '' });
+    expect(check(s, 'broker').state).toBe('ok');
+    const sent = asked().filter((x) => x !== 'open').map((x) => Number(x.slice('sent '.length)));
+    expect([asked().filter((x) => x === 'open').length, sent.slice(0, 5)]).toEqual([1, [PT.APP_AUTH_REQ, PT.ACCOUNT_LIST_REQ, PT.ACCOUNT_AUTH_REQ, PT.SYMBOLS_LIST_REQ, PT.SYMBOL_BY_ID_REQ]]);
+    expect(sent.filter((t) => !MAY_SEND.includes(t))).toEqual([]);
+    expect([sent.includes(PT.SUBSCRIBE_SPOTS_REQ), sent.includes(PT.REFRESH_TOKEN_REQ), tokens().refreshToken]).toEqual([true, true, expect.stringMatching(/^rotated-refresh-\d+$/)]);
+    await stop('SIGTERM');
+  });
+
+  it('taken over: the session ends at once, no new token pair is asked for, and the token file stays byte for byte the same file', async () => {
     await connected();
     writeFileSync(path('neonfx-state.lock-2'), '{}'); // another bot takes the folder over
-    let s = await status();
-    for (const end = Date.now() + 9000; s.closedReason !== TAKEN_OVER && Date.now() < end; s = await status()) await sleep(50);
-    expect(s.closedReason).toBe(TAKEN_OVER);
-    const kept = read(TOKENS);
-    const asked = pairs();
+    await takenOver();
+    const kept = tokenFile();
+    const asks = pairs();
     await sleep(4000); // four times the time between two pairs
-    expect([pairs() - asked, read(TOKENS), output.includes('CTRADER closed')]).toEqual([0, kept, true]);
+    expect([pairs() - asks, tokenFile(), output.includes('CTRADER closed')]).toEqual([0, kept, true]);
     expect(existsSync(path(`${TOKENS}.tmp`))).toBe(false);
     await stop('SIGTERM');
-    expect([read(TOKENS), pairs() - asked]).toEqual([kept, 0]);
+    expect([tokenFile(), pairs() - asks]).toEqual([kept, 0]);
+  });
+
+  it('another bot takes the folder over while this one stood still: once it runs again it sends nothing, and the token file stays as the other bot left it', async () => {
+    await connected();
+    const first = aside();
+    first.proc.kill('SIGSTOP');
+    try {
+      // The second bot waits until the lock of the first one has stood still for 20 s, and then takes over.
+      const second = await start({ ...CTRADER, ...MESSAGES }, MADE_UP_CTRADER);
+      expect([second.feed, locks()]).toEqual([expect.stringMatching(/^cTrader demo · MadeUp 5550001/), ['neonfx-state.lock-2']]);
+      // It keeps its own pairs, and then ends without giving the folder back: its lock stays the newest.
+      await until(() => pairs() >= 2 && output.includes('cTrader access token refreshed'));
+      await sleep(300);
+      await stop('SIGKILL');
+      const left = tokenFile();
+      const from = first.said().length;
+      first.proc.kill('SIGCONT');
+      await takenOver(first.port);
+      await sleep(3000); // three times the time between two pairs
+      expect([asked(from, first.said()), first.said().slice(from).includes('CTRADER closed'), tokenFile()]).toEqual([[], true, left]);
+      expect(first.said().slice(from)).not.toMatch(/^CTRADER refresh/m);
+      expect(existsSync(path(`${TOKENS}.tmp`))).toBe(false);
+    } finally {
+      first.proc.kill('SIGCONT');
+    }
+  });
+
+  it('its folder can not be checked for a moment: the session is closed at its first look, also when it would send nothing by itself, and nothing leaves the bot', async () => {
+    await connected(true);
+    await until(() => /cTrader research history (loaded|not loaded)/.test(output), 30_000);
+    const from = output.length;
+    chmodSync(path(''), 0o300); // the folder can't be listed
+    try {
+      // No message asks for it here (no heartbeat, no new pair): the round of the bot itself closes it.
+      await until(() => output.slice(from).includes('CTRADER closed'), 2500);
+      const s = await status();
+      expect([s.closedReason, s.broker?.connected]).toEqual([IN_DOUBT, false]);
+      expect(s.broker?.error).toMatch(/^cTrader session closed: Trading waits: this bot can't check now that it still owns its data folder \(.*EACCES/);
+      await sleep(2000);
+      expect(asked(from)).toEqual([]);
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    await stop('SIGTERM');
+  });
+
+  it('its folder can not be checked for a moment: no new token pair is asked for, and the token file stays exactly as it was', async () => {
+    await connected();
+    chmodSync(path(''), 0o300); // the folder can't be listed; its files can still be written
+    try {
+      const kept = tokenFile();
+      await until(() => output.includes('CTRADER closed'));
+      await sleep(300); // what was said before it is in by now
+      const [from, asks] = [output.length, pairs()];
+      await sleep(3000); // three times the time between two pairs
+      expect([pairs() - asks, asked(from), tokenFile()]).toEqual([0, [], kept]);
+      expect(output).toMatch(/cTrader session closed: Trading waits: this bot can't check now that it still owns its data folder/);
+      expect((await status()).closedReason).toBe(IN_DOUBT);
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    await stop('SIGTERM');
+  });
+
+  it('taken over: it never connects again, also not when the broker drops the connection at that very moment, before a round of the bot notices', async () => {
+    // The trading round, which looks at the lock every second, does not run here: the autopilot round notices it, within 5 s.
+    // And the session sends nothing by itself, so nothing else asks first.
+    await connected(true, MADE_UP_CTRADER_NO_TRADING_ROUND);
+    await until(() => /cTrader research history (loaded|not loaded)/.test(output), 30_000);
+    writeFileSync(path('neonfx-state.lock-2'), '{}'); // another bot takes the folder over
+    ask('drop'); // and the broker ends the connection: a lost connection is made again after 2 s
+    await until(() => output.includes('CTRADER dropped'));
+    const from = output.indexOf('CTRADER dropped');
+    await takenOver();
+    await sleep(4000); // past the next attempts to connect again
+    expect(asked(from)).toEqual([]);
+    expect((await status()).broker?.connected).toBe(false);
+    await stop('SIGTERM');
+  });
+
+  it('a renewal that was planned and comes anyway after the bot went on hold asks nothing', async () => {
+    await connected();
+    writeFileSync(path('neonfx-state.lock-2'), '{}');
+    await takenOver();
+    await sleep(300);
+    const [kept, from] = [tokenFile(), output.length];
+    ask('renew');
+    await until(() => output.slice(from).includes('CTRADER the planned renewal runs'));
+    await sleep(2500);
+    expect([asked(from), tokenFile()]).toEqual([[], kept]);
+    expect(output.slice(from)).not.toMatch(/token refresh|token pair/);
+    await stop('SIGTERM');
+  });
+
+  it('a load of history that is under way when the folder can not be checked starts nothing: no connection, no new pair, no write', async () => {
+    flag('hold-old-bars'); // the load of the lab's long history stays under way
+    await connected();
+    await until(() => output.includes('CTRADER holds a request for bars'), 20_000);
+    chmodSync(path(''), 0o300);
+    try {
+      const kept = tokenFile();
+      // At once, and not only when the bot goes on hold after ten looks.
+      await until(() => output.includes('CTRADER closed'), 2500);
+      await until(() => /cTrader research history not loaded \(Not connected to cTrader|cTrader research history not loaded \(closed by bot/.test(output));
+      await sleep(300);
+      const [from, asks] = [output.length, pairs()];
+      await sleep(3000);
+      expect([asked(from), pairs() - asks, tokenFile()]).toEqual([[], 0, kept]);
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    await stop('SIGTERM');
+  });
+
+  it('a bot that is refused opens no session and can not change the token file', async () => {
+    await connected();
+    flag('no-more-pairs'); // the first bot keeps its pair from here on
+    await sleep(1500);
+    const kept = tokenFile();
+    aside();
+    const second = await start({ ...CTRADER, ...MESSAGES }, MADE_UP_CTRADER);
+    expect(second.closedReason).toBe(ANOTHER_BOT);
+    await sleep(3000);
+    expect([asked(), output.match(/^CTRADER .*$/gm), tokenFile()]).toEqual([[], null, kept]);
+    await stop('SIGTERM');
+    expect(tokenFile()).toEqual(kept);
+  });
+
+  it('the folder answers again: the old session is not taken up again; a new one is made only after a look shows that the bot owns it', async () => {
+    await connected();
+    chmodSync(path(''), 0o300);
+    let from = 0;
+    try {
+      await until(() => output.includes('CTRADER closed'));
+      // Until a round of the bot has seen it as well.
+      await until(async () => (await status()).closedReason === IN_DOUBT);
+      await sleep(300);
+      from = output.length;
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    await until(() => output.slice(from).includes('cTrader reconnected'));
+    const after = output.slice(from);
+    // First the look, then a new connection, on which everything is asked again.
+    const look = after.indexOf('This bot can check again that it owns its data folder');
+    expect([look >= 0, look < after.indexOf('CTRADER open')]).toEqual([true, true]);
+    expect(asked(from).slice(0, 4)).toEqual(['open', `sent ${PT.APP_AUTH_REQ}`, `sent ${PT.ACCOUNT_LIST_REQ}`, `sent ${PT.ACCOUNT_AUTH_REQ}`]);
+    // It renews and keeps its pairs again.
+    const asks = pairs();
+    await until(() => pairs() > asks && tokens().accessToken === `rotated-access-${pairs()}`);
+    const s = await status();
+    expect([s.closedReason === IN_DOUBT, s.broker?.connected, s.broker?.error]).toEqual([false, true, '']);
+    await stop('SIGTERM');
+  });
+
+  it('the folder answers again, but another bot took it over meanwhile: no new session at all, and the token file stays as it was', async () => {
+    await connected();
+    chmodSync(path(''), 0o300);
+    let from = 0;
+    let kept = tokenFile();
+    try {
+      await until(() => output.includes('CTRADER closed'));
+      await sleep(300);
+      [from, kept] = [output.length, tokenFile()];
+      writeFileSync(path('neonfx-state.lock-2'), '{}'); // made while the folder could not be listed
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    await takenOver();
+    await sleep(3000);
+    expect([asked(from), tokenFile()]).toEqual([[], kept]);
+    await stop('SIGTERM');
+  });
+
+  it('a normal start again, with the folder its own, works again: a new session, new pairs, and each one kept', async () => {
+    await connected();
+    writeFileSync(path('neonfx-state.lock-2'), '{}');
+    await takenOver();
+    await stop('SIGTERM');
+    // The other bot stops as well, and gives the folder back.
+    writeFileSync(path('neonfx-state.lock-2'), JSON.stringify({ given: new Date().toISOString() }));
+    output = '';
+    const s = await start({ ...CTRADER, ...MESSAGES }, MADE_UP_CTRADER);
+    expect([s.feed, s.closedReason === TAKEN_OVER, locks()]).toEqual([expect.stringMatching(/^cTrader demo · MadeUp 5550001/), false, ['neonfx-state.lock-3']]);
+    await until(() => pairs() >= 1 && tokens().accessToken === `rotated-access-${pairs()}`);
+    await stop('SIGTERM');
+  });
+
+  it('a renewal and the loss of the folder at the same moment: the new pair is not written, and nothing more is sent', async () => {
+    await connected();
+    flag('no-more-pairs'); // no new pair for now: what is on disk stays
+    await sleep(1500);
+    const kept = tokenFile();
+    flag('take-on-refresh'); // at the next request for a pair, another bot takes the folder over before the answer comes
+    await until(() => output.includes('CTRADER another bot takes the folder'));
+    const from = output.indexOf('CTRADER another bot takes the folder');
+    await takenOver();
+    await sleep(2000);
+    expect(output).toMatch(/\[ERR\] The new cTrader token pair is not saved: this bot may no longer use its data folder\. If cTrader refuses the stored pair at the next start, authorise again/);
+    // Not even the authorisation that follows a new pair.
+    expect([asked(from), tokenFile()]).toEqual([[], kept]);
+    await stop('SIGTERM');
+    expect(tokenFile()).toEqual(kept);
+  });
+
+  it('a renewal and a folder that can not be checked at the same moment: the pair waits in memory, nothing is sent, and once the folder answers the pair is written before a new session is made', async () => {
+    await connected();
+    flag('no-more-pairs');
+    await sleep(1500);
+    const kept = tokenFile();
+    flag('hide-on-refresh'); // at the next request for a pair, the folder can't be listed before the answer comes
+    let from = 0;
+    try {
+      await until(() => output.includes('CTRADER the folder can not be listed'));
+      from = output.indexOf('CTRADER the folder can not be listed');
+      await until(() => output.includes('CTRADER closed'));
+      await sleep(2000);
+      expect(output).toMatch(/\[WARN\] The new cTrader token pair is not saved yet: this bot can't check now that it still owns its data folder/);
+      expect([asked(from), tokenFile()]).toEqual([[], kept]);
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    await until(() => output.slice(from).includes('cTrader reconnected'));
+    const newest = `rotated-access-${pairs()}`;
+    const after = output.slice(from);
+    expect([tokens().accessToken, after.indexOf('The new cTrader token pair is saved') >= 0, after.indexOf('The new cTrader token pair is saved') < after.indexOf('CTRADER open')]).toEqual([newest, true, true]);
+    expect(tokenFile().ino === kept.ino && tokenFile().bytes === kept.bytes).toBe(false);
+    await stop('SIGTERM');
   });
 
   it('taken over on OANDA: the session ends too, and no request leaves the bot after it', async () => {
@@ -957,34 +1282,7 @@ describe('the cTrader session of a bot that may not use its data folder', () => 
     expect(requests() - asked).toBe(0);
     await stop('SIGTERM');
   });
-
-  it('while it can not check that it owns its folder, a new token pair is kept in memory, and written once it can', async () => {
-    await connected();
-    const kept = read(TOKENS);
-    chmodSync(path(''), 0o300); // the folder can't be listed; its files can still be written
-    let during = 0;
-    try {
-      const asked = pairs();
-      await sleep(2500);
-      during = pairs() - asked;
-      expect([during > 0, read(TOKENS)]).toEqual([true, kept]);
-      // From here on the broker gives no new pair: what is written next can only come from memory.
-      writeFileSync(join(dir, 'no-more-pairs'), '');
-      await sleep(1200);
-    } finally {
-      chmodSync(path(''), 0o700);
-    }
-    expect(output).toMatch(/The new cTrader token pair is not saved yet: this bot can't check now that it still owns its data folder/);
-    const newest = `rotated-access-${pairs()}`;
-    // Once it can check again, the newest pair is written: at its next look, not at the next pair.
-    // The output of the bot comes in a moment after the file is written: wait for both.
-    for (const end = Date.now() + 5000; (read(TOKENS) === kept || !output.includes('The new cTrader token pair is saved')) && Date.now() < end; ) await sleep(50);
-    expect([tokens().accessToken, output.includes('The new cTrader token pair is saved')]).toEqual([newest, true]);
-    expect((await status()).closedReason === TAKEN_OVER).toBe(false);
-    await stop('SIGTERM');
-  });
 });
-
 describe('the simulated market is not saved while the bot can not check that it still owns its folder', () => {
   const MARKET = 'neonfx-market.json.gz';
   /** The snapshot as it is on disk: its content, and which file holds it. Each save makes a new file, also with the same content. */

@@ -49,7 +49,7 @@ import type { Candle, Timeframe } from '../src/core/candles';
 import type { Quote } from '../src/core/rates';
 import { handleRequest, loadOrCreateToken } from './api';
 import { CTraderMarket, type Tokens } from './ctrader';
-import { ANOTHER_BOT, BrokerLink, CANT_CLAIM, choosePrices, IN_DOUBT, NO_BROKER, PriceFeed, researchRetry, simulatorAllowed, TAKEN_OVER, type BotMarket } from './feed';
+import { ANOTHER_BOT, BrokerLink, CANT_CLAIM, choosePrices, IN_DOUBT, NO_BROKER, ON_HOLD, PriceFeed, researchRetry, simulatorAllowed, TAKEN_OVER, type BotMarket } from './feed';
 import { chooseLabData, fileDatasets } from './labData';
 import { stateProblem, stateSummary, type Saved } from './savedState';
 import { OwnedWrite } from './ownedWrite';
@@ -249,6 +249,21 @@ async function main(): Promise<void> {
   );
   const keepTokens = (t: Tokens) => tokenFile.keep(t);
   const saveTokens = () => tokenFile.flush();
+  /**
+   * Why cTrader may not be used now ('' = it may). Like its token file, a cTrader session belongs to
+   * the bot that owns the data folder: a session can renew the tokens, and so make those of the bot
+   * that uses the folder now useless. So only 'yes' is a yes, and this is asked again right before
+   * each message to cTrader: also by a refresh, a reconnect or a load of history that was planned
+   * before (see CTraderMarket.pause). It is also asked before a session is made again (see blocked).
+   */
+  const brokerMay = (): string => {
+    if (feed.hold) return feed.holdReason;
+    if (stateFile.held) return stateFile.displaced ? TAKEN_OVER : ON_HOLD;
+    const may = stateFile.mayWrite();
+    if (may === 'yes') return '';
+    if (may === 'no') return stateFile.displaced ? TAKEN_OVER : 'this bot may no longer use its data folder';
+    return `${IN_DOUBT} (${stateFile.doubt})`;
+  };
   const connectCtrader = async (): Promise<Connection> => {
     if (!env.NEONFX_CTRADER_CLIENT_ID || !env.NEONFX_CTRADER_CLIENT_SECRET) throw new Error('Set both NEONFX_CTRADER_CLIENT_ID and NEONFX_CTRADER_CLIENT_SECRET');
     const tokens = loadCtraderTokens();
@@ -261,6 +276,7 @@ async function main(): Promise<void> {
       account: env.NEONFX_CTRADER_ACCOUNT,
       url: env.NEONFX_CTRADER_URL,
       saveTokens: keepTokens,
+      may: brokerMay,
       log: (m) => log(m, 'warn'),
     });
     log(`cTrader connected (${market.accountLabel}): real prices and ${market.candles.EURUSD.H1.length} hourly bars per pair`, 'ok');
@@ -626,6 +642,11 @@ async function main(): Promise<void> {
       doubted = stateFile.doubt;
       log(doubted ? `${IN_DOUBT} (${doubted})` : 'This bot can check again that it owns its data folder: trading goes on', doubted ? 'warn' : 'ok');
     }
+    // The cTrader session as well: it is closed as soon as it is not known, and it is never opened
+    // again as it was. A new one is only made after one more look, now, shows that this bot owns
+    // its data folder (see brokerMay), and each of its messages asks that again.
+    if (doubted) ctrader?.pause(`${IN_DOUBT} (${doubted})`);
+    else if (ctrader?.suspended && brokerMay() === '') ctrader.resume();
     return doubted !== '';
   }
   /** Why a request is not done now. */

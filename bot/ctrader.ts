@@ -158,6 +158,11 @@ export class CTraderClient {
     private readonly wsFactory: WsFactory = defaultWs,
     private readonly timeoutMs = 15_000,
     private readonly historyGapMs = 250,
+    /**
+     * Why nothing may be sent now ('' = it may). Asked before the connection is opened and right
+     * before each message, also a heartbeat: what is refused never leaves this computer.
+     */
+    private readonly gate: () => string = () => '',
   ) {}
 
   get connected(): boolean {
@@ -165,16 +170,27 @@ export class CTraderClient {
   }
 
   connect(): Promise<void> {
+    const no = this.gate();
+    if (no) return Promise.reject(new CTraderError(`No connection is made with cTrader now: ${no}`, 'NOT_NOW'));
     return new Promise((resolve, reject) => {
       let opened = false;
       const ws = this.wsFactory(this.url);
       ws.onopen = () => {
         opened = true;
         this.ws = ws;
-        this.heartbeat = setInterval(() => this.sendRaw({ payloadType: PT.HEARTBEAT, payload: {} }), 10_000);
+        this.heartbeat = setInterval(() => {
+          try {
+            this.sendRaw({ payloadType: PT.HEARTBEAT, payload: {} });
+          } catch {
+            /* closed, or not allowed now: then the connection is closed (see the gate) */
+          }
+        }, 10_000);
         resolve();
       };
-      ws.onmessage = (ev) => this.handle(ev.data);
+      // What comes in on a connection that is closed is of no use any more: nothing of it is handled.
+      ws.onmessage = (ev) => {
+        if (this.ws === ws) this.handle(ev.data);
+      };
       ws.onerror = () => {
         if (!opened) reject(new CTraderError(`Could not connect to ${this.url}`, 'CONNECT'));
       };
@@ -210,6 +226,8 @@ export class CTraderClient {
 
   private sendRaw(msg: Envelope): void {
     if (!MAY_SEND.includes(msg.payloadType)) throw new CTraderError(`NEONFX never sends cTrader message ${msg.payloadType}: it only asks for prices and bars`, 'NOT_ALLOWED');
+    const no = this.gate();
+    if (no) throw new CTraderError(`Nothing is sent to cTrader now: ${no}`, 'NOT_NOW');
     if (!this.ws) throw new CTraderError('Not connected to cTrader', 'DISCONNECTED');
     this.ws.send(JSON.stringify(msg));
   }
@@ -301,6 +319,13 @@ export interface CTraderConfig {
   m1Bars?: number;
   /** Pause between history requests (cTrader allows 5 per second). */
   historyGapMs?: number;
+  /**
+   * Why cTrader may not be used now ('' = it may): for the bot, while it does not provably own its
+   * data folder. Asked before a connection is opened and right before each message, also by a
+   * refresh, a reconnect or a load of history that was planned before. When it says no, the
+   * session is closed at once (see pause).
+   */
+  may?: () => string;
 }
 
 interface SymbolInfo {
@@ -344,6 +369,13 @@ export class CTraderMarket implements BotMarket {
   /** When the bars in use were last fetched: they are complete up to then, also without a price yet. */
   private loadedAt = 0;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Why the session is closed until resume ('' = it is not, see pause). */
+  private closedFor = '';
+  /**
+   * One more at each pause. A connection belongs to the one it was begun in: one that was begun
+   * before a pause can never be used, also not after resume, and also not when it was still being made.
+   */
+  private epoch = 0;
   private readonly log: (m: string) => void;
 
   private constructor(private readonly cfg: CTraderConfig) {
@@ -379,8 +411,22 @@ export class CTraderMarket implements BotMarket {
     return this.client;
   }
 
+  /**
+   * Why nothing may be sent on a connection of `epoch` now ('' = it may): stopped, closed by a pause,
+   * begun before the last pause, or `may` says no. In that last case the session is closed at once.
+   */
+  private why(epoch: number): string {
+    if (this.stopped) return 'the cTrader session is stopped';
+    if (this.closedFor) return this.closedFor;
+    if (epoch !== this.epoch) return 'this connection was begun before the cTrader session was closed';
+    const no = this.cfg.may?.() ?? '';
+    if (no) this.pause(no);
+    return no;
+  }
+
   private async connectAndAuth(first: boolean): Promise<void> {
-    const client = new CTraderClient(resolveCtraderUrl(this.cfg.url), this.cfg.wsFactory, 15_000, this.cfg.historyGapMs ?? 250);
+    const epoch = this.epoch;
+    const client = new CTraderClient(resolveCtraderUrl(this.cfg.url), this.cfg.wsFactory, 15_000, this.cfg.historyGapMs ?? 250, () => this.why(epoch));
     client.onEvent = (t, p) => this.onEvent(t, p);
     client.onClose = (r) => this.onDisconnect(r);
     await client.connect();
@@ -454,9 +500,15 @@ export class CTraderMarket implements BotMarket {
   /** Refresh the access token a few days before it expires, without dropping the connection. */
   private scheduleRefresh(): void {
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = null;
+    // A session that is stopped or closed renews nothing: a new one plans its own (see connectAndAuth).
+    if (this.halted) return;
     const exp = this.cfg.tokens.expiresAt || Date.now() + 27 * DAY;
     const due = Math.min(Math.max(exp - 3 * DAY - Date.now(), 60_000), 2 ** 31 - 1);
     this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = null;
+      // Also when it comes anyway: nothing is asked for in a session that was stopped or closed meanwhile.
+      if (this.halted) return;
       this.refreshTokens()
         .then(() => this.client?.request(PT.ACCOUNT_AUTH_REQ, { ctidTraderAccountId: this.accountId, accessToken: this.cfg.tokens.accessToken }).catch(() => {}))
         .catch((e) => this.log(`cTrader token refresh failed: ${e instanceof Error ? e.message : String(e)}`))
@@ -519,6 +571,7 @@ export class CTraderMarket implements BotMarket {
     const next: Record<string, Candle[]> = {};
     for (const info of this.symbols.values()) {
       if (this.stopped) return 0;
+      if (this.closedFor) throw new CTraderError(`the cTrader session is closed: ${this.closedFor}`, 'CLOSED');
       this.conn();
       const c = await this.bars(info, PERIOD.H1, h1Bars, 35 * DAY, Math.ceil(h1Bars / 500) + 8);
       if (c.length < 3000) throw new CTraderError(`cTrader returned only ${c.length} hourly bars of research history for ${info.symbol}`, 'SHORT_HISTORY');
@@ -647,7 +700,7 @@ export class CTraderMarket implements BotMarket {
 
   /** Bars are still missing: connect again, which fetches them before any price comes in. */
   private repairFailed(e: unknown): void {
-    if (this.stopped || this.connecting || !this.client) return;
+    if (this.halted || this.connecting || !this.client) return;
     this.log(`cTrader: the missed bars could not be fetched (${e instanceof Error ? e.message : String(e)})`);
     this.drop();
     this.onDisconnect('missed bars not fetched');
@@ -662,7 +715,8 @@ export class CTraderMarket implements BotMarket {
     this.client = null;
     if (!this.missedFrom) this.missedFrom = this.completeTo();
     // One attempt at a time: one that is under way fails by itself and then comes back here.
-    if (this.stopped || this.connecting || this.retry) return;
+    // A session that is stopped or closed never connects again by itself (see pause).
+    if (this.halted || this.connecting || this.retry) return;
     if (!this.error) this.error = `cTrader ${reason}`;
     const delay = this.reconnectDelay;
     this.reconnectDelay = Math.min(this.reconnectDelay * 2, 5 * MIN);
@@ -676,7 +730,7 @@ export class CTraderMarket implements BotMarket {
 
   /** Connects again and fetches the missed bars before any new price is asked for. */
   private async reconnect(): Promise<void> {
-    if (this.stopped || this.client || this.connecting) return;
+    if (this.halted || this.client || this.connecting) return;
     this.connecting = true;
     let failed = '';
     try {
@@ -693,7 +747,8 @@ export class CTraderMarket implements BotMarket {
     }
     this.connecting = false;
     if (this.stopped) this.stop();
-    else if (failed) {
+    // Closed meanwhile (see pause): its reason stays, and it is not tried again by itself.
+    else if (failed && !this.closedFor) {
       this.error = failed;
       this.onDisconnect('reconnect failed');
     }
@@ -739,10 +794,56 @@ export class CTraderMarket implements BotMarket {
     onStep?.();
   }
 
+  /** Stopped or closed: nothing is sent, renewed or connected (see pause). */
+  private get halted(): boolean {
+    return this.stopped || this.closedFor !== '';
+  }
+
+  /** Closed by pause, until resume. */
+  get suspended(): boolean {
+    return this.closedFor !== '' && !this.stopped;
+  }
+
+  /**
+   * Closes the session at once, until resume: the connection, a reconnect that is planned or under
+   * way, the renewal of the tokens that is planned, and what was asked and not answered yet (a load
+   * of history too). From now on nothing is sent and nothing is connected, also not by what was
+   * planned before: each of those asks first (see why). The prices it had stay, but count as old:
+   * the bars missed meanwhile are fetched by the next session before any new price is used.
+   */
+  pause(why: string): void {
+    if (this.halted) return;
+    this.closedFor = why;
+    this.epoch++;
+    this.error = `cTrader session closed: ${why}`;
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = null;
+    if (this.retry) clearTimeout(this.retry);
+    this.retry = null;
+    if (!this.missedFrom) this.missedFrom = this.completeTo();
+    this.drop();
+    this.log(`cTrader session closed: ${why}. Nothing is sent to cTrader until a new session is made, once this bot can show again that it owns its data folder`);
+  }
+
+  /**
+   * After pause, once the bot has shown again that it owns its data folder: a new session, made as
+   * after a lost connection (see reconnect). Nothing of the old one is used again; each message of
+   * the new one asks `may` again.
+   */
+  resume(): void {
+    if (!this.suspended) return;
+    this.closedFor = '';
+    this.error = '';
+    this.reconnectDelay = 2_000;
+    this.onDisconnect('session was closed while this bot could not show that it owns its data folder');
+  }
+
   stop(): void {
     this.stopped = true;
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = null;
     if (this.retry) clearTimeout(this.retry);
+    this.retry = null;
     this.drop();
   }
 }
