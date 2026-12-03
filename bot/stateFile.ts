@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { parseState, type AccountState } from '../src/core/account';
 import { isRecord } from '../src/core/record';
 import { accountSummary, continues } from './accountOrder';
+import { makeHistory } from './history';
 
 /**
  * Where the state that the bot starts with came from: its file, a copy of it, or nowhere. It is
@@ -55,6 +56,12 @@ type Content<T> = Usable<T> | Damaged | { kind: 'missing'; source: string } | { 
 export interface Ownership {
   wait: number;
   beat: number;
+  /**
+   * Folders in the data folder that a run makes in its claim, right after its lock and only when
+   * they are not there yet (see own). Nothing else makes them, so no run that may have lost the folder
+   * can make them later on.
+   */
+  folders?: readonly string[];
 }
 
 /** The highest number of a lock: one more would not be read back as a lock. */
@@ -197,6 +204,11 @@ export class StateFile<T extends Stored> {
   private ousted = '';
   /** Another run uses the files: this one never did, and never looks at them again. */
   private refusedBy = false;
+  /** Why a folder of the claim is not there ('' = each is, see Ownership.folders). */
+  private unmadeWhy = '';
+  get unmade(): string {
+    return this.unmadeWhy;
+  }
   get refused(): boolean {
     return this.refusedBy;
   }
@@ -420,7 +432,7 @@ export class StateFile<T extends Stored> {
    * number, and clocks can be set. A run that was only frozen, and wakes up after its lock was
    * taken over, sees a newer number before it writes anything (see owner).
    */
-  private own({ wait, beat }: Ownership): string {
+  private own({ wait, beat, folders = [] }: Ownership): string {
     for (let attempt = 0; attempt < 5; attempt++) {
       this.tookOver = '';
       let newest: ReturnType<StateFile<T>['locks']>[number] | undefined;
@@ -469,6 +481,20 @@ export class StateFile<T extends Stored> {
       }
       this.lock = name;
       this.beatAt = Math.floor(Date.now() / 1000);
+      // The folders it needs, made here, in the claim, and nowhere else. A lock that was just made can't
+      // be taken over before it has stood still for `wait`, so no other run can own the folder now (but
+      // for a run that stands still for that long at this very spot, or a lock removed by hand). One
+      // more look comes right before each folder is made (see makeHistory), and one right after: a
+      // run that lost the folder at that very moment does nothing more, and removes nothing that it
+      // made, as the run that owns the folder now may use that name already. A run that takes the
+      // folder over makes them in its own claim, so a run that made one too late finds it there.
+      for (const folder of folders) {
+        const why = makeHistory(join(dirname(this.file), folder), () => this.owns());
+        if (why) this.unmadeWhy ||= why;
+      }
+      // A newer lock is a lost claim. A folder that can't be looked at now is no answer either way: the
+      // next look at it (just below) goes on as for every claim.
+      if (folders.length && this.owns() === 'no') return this.ousted;
       // What is left of earlier runs. Without effect on what is decided: only the newest counts.
       for (const old of this.locks()) {
         try {

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type * as Fs from 'node:fs';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -31,8 +31,8 @@ const disk = vi.hoisted(() => ({
   list: null as ((folder: string) => void) | null,
   /** Called right before a file is looked at (stat); it can throw, as a disk that does not answer. */
   stat: null as ((file: string) => void) | null,
-  /** Called right before a file is opened, linked, unlinked or removed; apart from `before`, so it changes no count of steps. */
-  names: null as ((op: 'open' | 'link' | 'unlink' | 'rm', file: string) => void) | null,
+  /** Called right before a file is opened, linked, unlinked or removed, or a folder is made; apart from `before`, so it changes no count of steps. */
+  names: null as ((op: 'open' | 'link' | 'unlink' | 'rm' | 'mkdir', file: string) => void) | null,
 }));
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof Fs>();
@@ -73,7 +73,11 @@ vi.mock('node:fs', async (original) => {
     disk.names?.('rm', String(f));
     return (fs.rmSync as (...a: unknown[]) => unknown)(f, ...rest);
   }) as typeof fs.rmSync;
-  return { ...fs, readFileSync, readdirSync, writeFileSync, renameSync, statSync, openSync, linkSync, unlinkSync, rmSync, fsyncSync: () => disk.before?.('sync', '') };
+  const mkdirSync = ((f: Fs.PathLike, ...rest: unknown[]) => {
+    disk.names?.('mkdir', String(f));
+    return (fs.mkdirSync as (...a: unknown[]) => unknown)(f, ...rest);
+  }) as typeof fs.mkdirSync;
+  return { ...fs, readFileSync, readdirSync, writeFileSync, renameSync, statSync, openSync, linkSync, unlinkSync, rmSync, mkdirSync, fsyncSync: () => disk.before?.('sync', '') };
 });
 
 type State = Saved & Stored & Record<string, unknown>;
@@ -2229,4 +2233,139 @@ it('saves, restarts, forks, backups, damage and deletions in any order: no file 
     }
   }
   expect(Math.min(seen.file / 150, seen.copy / 25, seen.new / 10, seen.unclear / 40, seen.held / 25, puts / 60)).toBeGreaterThan(1);
+});
+
+describe('the history folder is made only in the claim itself, by the run that owns the data folder right then', () => {
+  const HISTORY = 'history';
+  const locks = () => names().filter((n) => n.includes('.lock-'));
+  const claim = (wait = 0) => new StateFile<State>(path(MAIN), stateProblem, 3_600_000, () => clock, stateSummary, { wait, beat: 0, folders: [HISTORY] });
+  /** What a change could show of a name: which file it is, its time, its size, and what is in it. */
+  const of = (n: string) => {
+    if (!existsSync(path(n))) return 'none';
+    const f = statSync(path(n));
+    return f.isDirectory() ? `folder ${f.ino} ${f.mtimeMs} ${readdirSync(path(n)).sort().join(',')}` : `${f.ino} ${f.size} ${f.mtimeMs} ${text(n)}`;
+  };
+  /** Every name made, moved or removed, and every write, from now on. */
+  function watching(): string[] {
+    const seen: string[] = [];
+    disk.names = (op, f) => void (op !== 'open' && seen.push(`${op} ${f.slice(dir.length + 1)}`));
+    disk.before = (step, f) => void (step !== 'sync' && seen.push(`${step} ${f.slice(dir.length + 1)}`));
+    return seen;
+  }
+  /** Another run takes the folder over: a newer lock, with that run in it. */
+  const takeOver = () => writeFileSync(path('neonfx-state.lock-2'), JSON.stringify({ run: 'another-run', process: 1, host: 'elsewhere', started: 'now' }));
+
+  it('a run that claims a folder without one makes it right after its lock, and makes no other folder', () => {
+    put(MAIN, whole(), T1);
+    const seen = watching();
+    const s = claim();
+    expect(s.load().from).toBe('file');
+    Object.assign(disk, { names: null, before: null });
+    expect([s.refused, s.held, s.mayWrite(), s.unmade, statSync(path(HISTORY)).isDirectory(), readdirSync(path(HISTORY))]).toEqual([false, false, 'yes', '', true, []]);
+    // First its lock (written through the file it made), then the folder; no other folder at all.
+    expect([seen.filter((x) => x.startsWith('mkdir')), seen.indexOf('write ') < seen.indexOf('mkdir history')]).toEqual([['mkdir history'], true]);
+  });
+
+  it('a history folder that is there is left exactly as it is', () => {
+    put(MAIN, whole(), T1);
+    mkdirSync(path(HISTORY));
+    writeFileSync(path(`${HISTORY}/EURUSD_H1.csv`), 'time,open,high,low,close\n');
+    const before = [of(HISTORY), of(`${HISTORY}/EURUSD_H1.csv`)];
+    const seen = watching();
+    const s = claim();
+    s.load();
+    Object.assign(disk, { names: null, before: null });
+    expect([s.mayWrite(), seen.filter((x) => x.startsWith('mkdir') || x.includes(HISTORY)), of(HISTORY), of(`${HISTORY}/EURUSD_H1.csv`)]).toEqual(['yes', [], ...before]);
+  });
+
+  it('a run that may not use the folder (another run uses it): no lock and no history folder; the folder stays as it was', () => {
+    put(MAIN, whole(), T1);
+    writeFileSync(path('neonfx-state.lock-1'), JSON.stringify({ run: 'another-run', process: 1, host: 'elsewhere', started: 'now' }));
+    // The other run is alive: its lock changes while this one waits.
+    let t = 1_000_000;
+    disk.stat = (f) => void (f.endsWith('neonfx-state.lock-1') && utimesSync(f, (t += 1), t));
+    const before = [names().join(','), of(MAIN), statSync(dir).mtimeMs];
+    const seen = watching();
+    const s = claim(2000);
+    const got = s.load();
+    Object.assign(disk, { names: null, before: null, stat: null });
+    expect(got.problem).toMatch(/^Another NEONFX bot uses this data folder/);
+    expect([s.refused, s.mayWrite(), seen, existsSync(path(HISTORY)), [names().join(','), of(MAIN), statSync(dir).mtimeMs]]).toEqual([true, 'no', [], false, before]);
+  });
+
+  it('a run that can not check that it may use the folder (it can not be listed): no lock and no history folder', () => {
+    put(MAIN, whole(), T1);
+    const before = [names().join(','), statSync(dir).mtimeMs];
+    const seen = watching();
+    disk.list = (f) => {
+      if (f !== dir) return;
+      const e = new Error('EACCES: the folder can not be listed, scandir') as NodeJS.ErrnoException;
+      e.code = 'EACCES';
+      throw e;
+    };
+    const s = claim();
+    const got = s.load();
+    Object.assign(disk, { names: null, before: null, list: null });
+    expect(got.problem).toMatch(/^This bot can't check whether another bot uses this data folder \(EACCES/);
+    expect([s.refused, s.mayWrite(), seen, existsSync(path(HISTORY)), [names().join(','), statSync(dir).mtimeMs]]).toEqual([true, 'no', [], false, before]);
+  });
+
+  it('the folder is taken over between the claim and the making of the history folder: nothing is made, and the run does nothing more', () => {
+    put(MAIN, whole(), T1);
+    // Right after this run made its lock, at the look before the history folder is made.
+    disk.list = (f) => void (f === dir && existsSync(path('neonfx-state.lock-1')) && !existsSync(path('neonfx-state.lock-2')) && takeOver());
+    const seen = watching();
+    const s = claim();
+    const got = s.load();
+    Object.assign(disk, { names: null, before: null, list: null });
+    const other = of('neonfx-state.lock-2');
+    expect(got.problem).toMatch(/^Another bot has taken over this data folder \(neonfx-state\.lock-2 is newer than neonfx-state\.lock-1 of this bot\)/);
+    // Only its own lock was written (in the claim), and the lock of the other run by the test itself: nothing else.
+    expect([s.refused, s.displaced, s.held, s.mayWrite(), existsSync(path(HISTORY)), seen.filter((x) => !['write ', 'write neonfx-state.lock-2'].includes(x))]).toEqual([true, true, true, 'no', false, []]);
+    // Nothing more: no save, no beat, no lock given back or removed; the lock of the other run stays as it is.
+    expect(s.save(whole((x) => void (x.account = traded(x.account))))).toBe(false);
+    s.beat();
+    s.release();
+    expect([locks(), of('neonfx-state.lock-2')]).toEqual([['neonfx-state.lock-1', 'neonfx-state.lock-2'], other]);
+  });
+
+  it('the folder is taken over at the very moment the history folder is made: it is made empty, as the run that owns the folder makes it too; this run sees it at once, removes nothing and does nothing more', () => {
+    put(MAIN, whole(), T1);
+    disk.names = (op, f) => void (op === 'mkdir' && f === path(HISTORY) && takeOver());
+    const s = claim();
+    const got = s.load();
+    disk.names = null;
+    const other = of('neonfx-state.lock-2');
+    const made = of(HISTORY);
+    expect(got.problem).toMatch(/^Another bot has taken over this data folder/);
+    expect([s.refused, s.displaced, s.mayWrite(), readdirSync(path(HISTORY))]).toEqual([true, true, 'no', []]);
+    const seen = watching();
+    expect(s.save(whole((x) => void (x.account = traded(x.account))))).toBe(false);
+    s.beat();
+    s.release();
+    Object.assign(disk, { names: null, before: null });
+    expect([seen, of(HISTORY), of('neonfx-state.lock-2'), locks()]).toEqual([[], made, other, ['neonfx-state.lock-1', 'neonfx-state.lock-2']]);
+  });
+
+  it('the history folder can not be made (a disk error): the run keeps the rights of an owner and no more, and says why', () => {
+    put(MAIN, whole(), T1);
+    disk.names = (op, f) => {
+      if (op !== 'mkdir' || f !== path(HISTORY)) return;
+      const e = new Error('EIO: i/o error, mkdir') as NodeJS.ErrnoException;
+      e.code = 'EIO';
+      throw e;
+    };
+    const s = claim();
+    const got = s.load();
+    disk.names = null;
+    expect([got.from, s.refused, s.held, s.mayWrite(), existsSync(path(HISTORY))]).toEqual(['file', false, false, 'yes', false]);
+    expect(s.unmade).toMatch(/^the history folder could not be made \(EIO: /);
+    // Another run that starts now is still refused: the failure gives nobody more.
+    const second = new StateFile<State>(path(MAIN), stateProblem, 3_600_000, () => clock, stateSummary, { wait: 300, beat: 0, folders: [HISTORY] });
+    let t = 2_000_000;
+    disk.stat = (f) => void (f.endsWith('neonfx-state.lock-1') && utimesSync(f, (t += 1), t));
+    const refused = second.load();
+    disk.stat = null;
+    expect([refused.problem.startsWith('Another NEONFX bot uses this data folder'), second.mayWrite(), existsSync(path(HISTORY))]).toEqual([true, 'no', false]);
+  });
 });
