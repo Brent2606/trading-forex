@@ -49,6 +49,7 @@ import type { Candle, Timeframe } from '../src/core/candles';
 import type { Quote } from '../src/core/rates';
 import { handleRequest, loadOrCreateToken } from './api';
 import { CTraderMarket, type Tokens } from './ctrader';
+import { makeHistory } from './history';
 import { ANOTHER_BOT, BrokerLink, CANT_CLAIM, choosePrices, IN_DOUBT, NO_BROKER, ON_HOLD, PriceFeed, researchRetry, simulatorAllowed, TAKEN_OVER, type BotMarket } from './feed';
 import { chooseLabData, fileDatasets } from './labData';
 import { stateProblem, stateSummary, type Saved } from './savedState';
@@ -69,7 +70,15 @@ const HOST = env.NEONFX_HOST ?? '127.0.0.1';
 const DUTY = Math.min(1, Math.max(0.1, Number(env.NEONFX_LAB_DUTY ?? 1) || 1));
 const flag = (v: string | undefined, def: boolean) => (v === undefined ? def : /^(1|on|true|yes)$/i.test(v));
 
-mkdirSync(HISTORY, { recursive: true });
+// Before the bot owns its data folder, nothing in it is made or changed. Only the folder itself is
+// made, and only when it is not there yet: without it no bot can claim it (see StateFile.own), and
+// one that is there stays as it is. When that fails, the claim says why. The history folder in it
+// comes once this bot provably owns the data folder (see realDatasets).
+try {
+  mkdirSync(DATA, { recursive: true });
+} catch {
+  /* the claim says why the data folder can't be used */
+}
 
 // ---------------------------------------------------------------- logging
 const recent: string[] = [];
@@ -119,6 +128,13 @@ async function chooseSeed(saved: Partial<Saved>): Promise<MarketSeed> {
 
 /** Files in the history folder that are not used, with the reason. */
 const skippedFiles = new Map<string, string>();
+/**
+ * Whether this bot may make something in its data folder now (see StateFile.mayWrite): only 'yes'
+ * is a yes. Until the bot owns the folder, at the start, it is 'no' (see main).
+ */
+let mayMake = (): 'yes' | 'no' | 'unknown' => 'no';
+/** Why the lab has no price files of its own ('' = it has the folder), said once each time it changes. */
+let historyProblem = '';
 function realDatasets(tf: Timeframe, mid: MarketSim['mid']): { datasets: Dataset[]; names: string[] } {
   const before = new Map(skippedFiles);
   skippedFiles.clear();
@@ -127,7 +143,20 @@ function realDatasets(tf: Timeframe, mid: MarketSim['mid']): { datasets: Dataset
     if (before.get(name) !== why) log(`Skipping ${name}: ${why}`, 'warn');
   };
   const files: { name: string; csv: CsvImport }[] = [];
-  for (const f of readdirSync(HISTORY)) {
+  // The folder is made here, the first time right after the claim, and only by the owner (see makeHistory).
+  let problem = makeHistory(HISTORY, mayMake);
+  let found: string[] = [];
+  try {
+    found = readdirSync(HISTORY);
+    problem = '';
+  } catch (e) {
+    problem ||= `the history folder can't be read (${e instanceof Error ? e.message : String(e)})`;
+  }
+  if (problem !== historyProblem) {
+    historyProblem = problem;
+    if (problem) log(`The lab has no price files of its own: ${problem}`, 'warn');
+  }
+  for (const f of found) {
     if (!/\.(csv|txt)$/i.test(f)) continue;
     try {
       files.push({ name: f, csv: parseCsv(readFileSync(join(HISTORY, f), 'utf8'), f) });
@@ -197,6 +226,7 @@ async function main(): Promise<void> {
   const loaded = stateFile.load();
   // Asked again at each line: 'unknown' and 'no' are no yes, for adding a line as for renaming the log.
   logToFile = () => stateFile.mayWrite() === 'yes';
+  mayMake = () => stateFile.mayWrite();
   const saved = loaded.data;
   log(`NEONFX bot starting · data ${DATA}`);
   if (env.NEONFX_LANG === 'nl') setLang('nl');
