@@ -80,8 +80,10 @@ const CRASH_ON_USR2 = `data:text/javascript,${encodeURIComponent(`${decodeURICom
   process.on('SIGUSR2', () => setTimeout(() => { throw new Error('a crash made by the test'); }));
 `)}`;
 /**
- * As NO_NETWORK, and the data folder can't be listed any more (EIO) once a lock of this very process
- * is in it: the start fails right after the bot made its lock, while it still checks the folder.
+ * As NO_NETWORK, and the data folder can't be listed any more (EIO) from the second look on after a
+ * lock of this very process is in it: the start fails right after the bot made its lock, while it
+ * still checks the folder. The first look, right after the claim, still gets an answer: a claim whose
+ * look right after can't be answered is refused instead (see the history folder tests).
  */
 const LIST_FAILS_AFTER_CLAIM = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
   import fs from 'node:fs';
@@ -89,10 +91,33 @@ const LIST_FAILS_AFTER_CLAIM = `data:text/javascript,${encodeURIComponent(`${dec
   import { join, resolve } from 'node:path';
   const folder = resolve(process.env.NEONFX_DATA), real = fs.readdirSync;
   const mine = (n) => /^neonfx-state\\.lock-\\d+$/.test(n) && fs.readFileSync(join(folder, n), 'utf8').includes('"process":' + process.pid);
+  let looks = 0;
   fs.readdirSync = function (p, ...a) {
     const found = real.call(this, p, ...a);
-    if (resolve(String(p)) === folder && found.some((n) => mine(String(n)))) throw Object.assign(new Error('EIO: i/o error, scandir ' + folder), { code: 'EIO' });
+    if (resolve(String(p)) === folder && found.some((n) => mine(String(n))) && ++looks > 1) throw Object.assign(new Error('EIO: i/o error, scandir ' + folder), { code: 'EIO' });
     return found;
+  };
+  syncBuiltinESMExports();
+`)}`;
+/**
+ * As NO_NETWORK, and once this bot made the history folder, the data folder can't be listed while a
+ * file hide is next to it; the error is the one written in that file (EACCES or EIO).
+ */
+const HIDDEN_AFTER_HISTORY = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
+  import fs from 'node:fs';
+  import { syncBuiltinESMExports } from 'node:module';
+  import { resolve } from 'node:path';
+  const folder = resolve(process.env.NEONFX_DATA), realMkdir = fs.mkdirSync, realList = fs.readdirSync;
+  let made = false;
+  fs.mkdirSync = function (p, ...a) {
+    const r = realMkdir.call(this, p, ...a);
+    if (/[\\\\/]history$/.test(String(p))) made = true;
+    return r;
+  };
+  fs.readdirSync = function (p, ...a) {
+    const code = fs.existsSync('hide') ? fs.readFileSync('hide', 'utf8').trim() : '';
+    if (made && code && resolve(String(p)) === folder) throw Object.assign(new Error(code + ': the folder can not be listed, scandir ' + folder), { code });
+    return realList.call(this, p, ...a);
   };
   syncBuiltinESMExports();
 `)}`;
@@ -1209,6 +1234,57 @@ describe('the history folder: made only by the bot that provably owns the data f
     expect([existsSync(path(HISTORY)), filesIn([...names, HISTORY], ['neonfx-state.lock-2'])]).toEqual([false, before]);
     expect(first.said()).toMatch(/\[ERR\] Another bot has taken over this data folder \(neonfx-state\.lock-2 is newer than neonfx-state\.lock-1 of this bot\)/);
     expect([locks(), read('neonfx.log')]).toEqual([['neonfx-state.lock-2'], expect.not.stringMatching(/Another bot has taken over this data folder/)]);
+  }, 120_000);
+
+  /** A bot that ran on the account and stopped (a log, a token, the state, its copy and a lock given back), and then no history folder. */
+  async function ranBeforeWithoutHistory(): Promise<void> {
+    account();
+    await start(MESSAGES);
+    await stop('SIGTERM');
+    rmSync(path(HISTORY), { recursive: true });
+    expect(lockStates()).toEqual(['neonfx-state.lock-1 given back']);
+  }
+
+  for (const code of ['EACCES', 'EIO'] as const) {
+    it(`the folder can not be looked at right after the bot made the history folder (${code}): ownership is not proven, so it stops: no old lock removed, no beat, no broker, no file changed`, async () => {
+      await ranBeforeWithoutHistory();
+      const names = readdirSync(path('')).sort();
+      const before = filesIn(names);
+      writeFileSync(join(dir, 'hide'), code);
+      output = '';
+      // With a broker set up: it is never asked for.
+      const s = await start({ ...CTRADER, ...MESSAGES }, HIDDEN_AFTER_HISTORY);
+      expect([s.feed, s.closedReason]).toEqual([PAUSED, CANT_CLAIM]);
+      expect(output).toMatch(new RegExp(`\\[ERR\\] This bot made its lock, but can't check right after that it still owns this data folder \\(${code}: `));
+      // Its own lock is there and stands still; the lock of the earlier run is not removed.
+      const mine = filesIn(['neonfx-state.lock-2'])['neonfx-state.lock-2'];
+      await sleep(2500);
+      await stop('SIGTERM');
+      rmSync(join(dir, 'hide'));
+      expect([filesIn(['neonfx-state.lock-2'])['neonfx-state.lock-2'], readdirSync(path(HISTORY))]).toEqual([mine, []]);
+      const after = filesIn(names);
+      // Nothing else changed: the given-back lock, the state, its copy, the token, the log. Only the
+      // folder itself has the two new names.
+      expect(Object.fromEntries(Object.entries(after).filter(([n]) => n !== '.'))).toEqual(Object.fromEntries(Object.entries(before).filter(([n]) => n !== '.')));
+      expect([readdirSync(path('')).filter((n) => !names.includes(n)).sort(), /OUTSIDE|Fatal|Crash/.test(output)]).toEqual([[HISTORY, 'neonfx-state.lock-2'], false]);
+    });
+  }
+
+  it('the folder can be looked at again, but a second bot took it over meanwhile: the bot that could not prove its claim stays stopped and changes nothing of the second', async () => {
+    await ranBeforeWithoutHistory();
+    writeFileSync(join(dir, 'hide'), 'EIO');
+    const first = await launch(MESSAGES, HIDDEN_AFTER_HISTORY);
+    await until(async () => (await first.status()).closedReason === CANT_CLAIM, 30_000);
+    // Its lock stands still: after 20 s a second bot takes the folder over.
+    const second = await launch(MESSAGES, NO_NETWORK);
+    await until(async () => (await second.status()).closedReason !== CANT_CLAIM && locks().includes('neonfx-state.lock-3'), 40_000);
+    const kept = filesIn(['neonfx-state.lock-3', HISTORY], ['neonfx-state.lock-3']);
+    const saidBefore = first.said().length;
+    rmSync(join(dir, 'hide')); // the folder answers the first one again
+    await sleep(3000);
+    expect([(await first.status()).closedReason, filesIn(['neonfx-state.lock-3', HISTORY], ['neonfx-state.lock-3']), locks()]).toEqual([CANT_CLAIM, kept, ['neonfx-state.lock-3']]);
+    expect(first.said().slice(saidBefore)).not.toMatch(/trading goes on|NEONFX bot starting|Price source: (?!PAUSED)/);
+    expect(read('neonfx.log')).not.toMatch(/can't check right after that it still owns this data folder/);
   }, 120_000);
 
   it('a history folder that can not be used (a file in its place): the bot that owns the folder says so, leaves it as it is, and goes on as before', async () => {

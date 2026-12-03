@@ -2347,6 +2347,47 @@ describe('the history folder is made only in the claim itself, by the run that o
     expect([seen, of(HISTORY), of('neonfx-state.lock-2'), locks()]).toEqual([[], made, other, ['neonfx-state.lock-1', 'neonfx-state.lock-2']]);
   });
 
+  for (const [code, once] of [['EACCES', false], ['EIO', false], ['EIO', true]] as const) {
+    it(`the folder can not be looked at right after the history folder is made (${code}${once ? ', for that one look only' : ''}): ownership is not proven, so the claim stops: no old lock removed, no beat, nothing given back, nothing written`, async () => {
+      put(MAIN, whole(), T1);
+      // A lock of an earlier run, given back: a claim that goes on removes it.
+      writeFileSync(path('neonfx-state.lock-1'), JSON.stringify({ run: 'earlier-run', process: 1, host: 'here', started: 'then', given: 'then' }));
+      const earlier = of('neonfx-state.lock-1');
+      const seen: string[] = [];
+      let made = false;
+      disk.names = (op, f) => {
+        if (op === 'mkdir' && f === path(HISTORY)) made = true;
+        if (op !== 'open') seen.push(`${op} ${f.slice(dir.length + 1)}`);
+      };
+      disk.before = (step, f) => void (step !== 'sync' && seen.push(`${step} ${f.slice(dir.length + 1)}`));
+      let failed = 0;
+      disk.list = (f) => {
+        if (f !== dir || !made || (once && failed > 0)) return;
+        failed++;
+        const e = new Error(`${code}: the folder can not be listed, scandir`) as NodeJS.ErrnoException;
+        e.code = code;
+        throw e;
+      };
+      // A beat of 20 ms: one would have come several times in the wait below.
+      const s = new StateFile<State>(path(MAIN), stateProblem, 3_600_000, () => clock, stateSummary, { wait: 0, beat: 20, folders: [HISTORY] });
+      const got = s.load();
+      // From here on the folder answers again: a beat or a give-back that still came would now touch the lock.
+      disk.list = null;
+      expect(got.problem).toMatch(new RegExp(`^This bot made its lock, but can't check right after that it still owns this data folder \\(${code}: [^)]*\\), so it does nothing: it does not trade, it does not save and it writes over nothing`));
+      expect([s.refused, s.held, s.displaced, s.mayWrite(), readdirSync(path(HISTORY))]).toEqual([true, true, false, 'no', []]);
+      // Only its own lock (written through the file it made) and the history folder: no old lock removed, nothing else written.
+      expect([seen, locks(), of('neonfx-state.lock-1')]).toEqual([['write ', 'mkdir history'], ['neonfx-state.lock-1', 'neonfx-state.lock-2'], earlier]);
+      const mine = of('neonfx-state.lock-2');
+      await new Promise((r) => setTimeout(r, 150));
+      // Even once the folder can be looked at again: no beat, nothing given back, no save.
+      expect(s.save(whole((x) => void (x.account = traded(x.account))))).toBe(false);
+      s.beat();
+      s.release();
+      Object.assign(disk, { names: null, before: null });
+      expect([of('neonfx-state.lock-2'), of('neonfx-state.lock-1'), seen.slice(2)]).toEqual([mine, earlier, []]);
+    });
+  }
+
   it('the history folder can not be made (a disk error): the run keeps the rights of an owner and no more, and says why', () => {
     put(MAIN, whole(), T1);
     disk.names = (op, f) => {
