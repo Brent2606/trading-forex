@@ -234,7 +234,13 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
     Stop een van beide en start deze pas opnieuw als de andere gestopt is.
   * **Kan een nieuwe bot het nieuwste slot niet bekijken** (een leesfout, geen rechten), dan telt
     dat niet als "weg": alleen een slot dat er niet is, is weg. Hij doet dan niets en zegt waarom;
-    de bot die de map heeft, gaat gewoon door.
+    de bot die de map heeft, gaat gewoon door. Hetzelfde geldt als de map zelf bij de start niet te
+    lezen is: de bot neemt geen slot, schrijft niets (ook geen logregel) en staat op pauze tot hij
+    opnieuw gestart wordt.
+  * **Het logboek** (`neonfx.log`) schrijft en roteert alleen de bot die op dat moment aantoonbaar
+    eigenaar is; dat wordt bij elke regel opnieuw nagegaan. Voor die tijd bij de start, en zolang
+    hij het eigendom niet kan nagaan, schrijft de bot alleen naar zijn eigen uitvoer (in Docker:
+    `docker logs`). Ook een fout die de start stopt, staat daar en niet in het logboek.
   * **Een slot telt alleen voor de run die het maakte.** Wordt een slot met de hand verwijderd en
     maakt een andere bot een nieuw slot met hetzelfde nummer, dan ziet de eerste bot dat het niet
     van hem is: hij gaat in HOLD, schrijft nergens overheen en raakt het slot van de ander niet aan.
@@ -654,8 +660,11 @@ connection, as starting on hold does, and a connection that comes in after that 
 A lock counts only for the run that made it: it holds that run's id, and `StateFile.owner` checks
 it at every look, so a lock that was removed by hand and made again with the same number ousts the
 first bot. Only a lock that is not there is gone: any other error when looking at it means that the
-new bot does nothing (`StateFile.own`). Only the bot that owns the folder writes the log file and the
-terminal token (`logToFile` in `bot/main.ts`, `loadOrCreateToken` in `bot/api.ts`).
+new bot does nothing (`StateFile.own`); so does a folder that can't be listed when it starts. Only the
+bot that owns the folder writes the terminal token (`loadOrCreateToken` in `bot/api.ts`) and the log
+file: `logToFile` in `bot/main.ts` is false until ownership is known, and then asks
+`StateFile.mayWrite()` at every line, so 'unknown' and 'no' never add to or rename the log. An error
+that stops the start (`Fatal`) is said on the bot's own output only.
 
 The heartbeat (`StateFile.beat`) first looks whether this run still owns the folder, and skips the
 beat when it does not or when that can't be checked. It then opens the lock and touches it through
