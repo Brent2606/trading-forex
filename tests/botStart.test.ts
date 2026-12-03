@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -77,6 +78,23 @@ const FAST_HOUR = `data:text/javascript,${encodeURIComponent(`${decodeURICompone
 /** As NO_NETWORK, and SIGUSR2 makes the bot crash: an error that nothing catches. */
 const CRASH_ON_USR2 = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
   process.on('SIGUSR2', () => setTimeout(() => { throw new Error('a crash made by the test'); }));
+`)}`;
+/**
+ * As NO_NETWORK, and the data folder can't be listed any more (EIO) once a lock of this very process
+ * is in it: the start fails right after the bot made its lock, while it still checks the folder.
+ */
+const LIST_FAILS_AFTER_CLAIM = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
+  import fs from 'node:fs';
+  import { syncBuiltinESMExports } from 'node:module';
+  import { join, resolve } from 'node:path';
+  const folder = resolve(process.env.NEONFX_DATA), real = fs.readdirSync;
+  const mine = (n) => /^neonfx-state\\.lock-\\d+$/.test(n) && fs.readFileSync(join(folder, n), 'utf8').includes('"process":' + process.pid);
+  fs.readdirSync = function (p, ...a) {
+    const found = real.call(this, p, ...a);
+    if (resolve(String(p)) === folder && found.some((n) => mine(String(n)))) throw Object.assign(new Error('EIO: i/o error, scandir ' + folder), { code: 'EIO' });
+    return found;
+  };
+  syncBuiltinESMExports();
 `)}`;
 /** As NO_NETWORK, and the save of every 30 seconds does not come by itself: it comes when the test sends SIGUSR2. */
 const SAVE_ON_USR2 = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
@@ -889,6 +907,149 @@ it('a lock that can not be looked at is not taken for gone: the bot does nothing
   expect(output).toMatch(/No terminal token is saved: this bot may not write its data folder now/);
   await stop('SIGTERM');
   expect([locks(), read('neonfx-state.json'), existsSync(path('neonfx.log'))]).toEqual([['neonfx-state.lock-1'], state, false]);
+});
+
+describe('a data folder of which it is not known that the bot owns it: nothing in it changes, also not the log', () => {
+  const LOG = 'neonfx.log';
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  /**
+   * Every file in the data folder, with all that a write could change (inode, size, time, content),
+   * and the folder itself (a name made or removed changes it). While the folder can't be listed,
+   * by the names given; a file that can't be read is marked as such.
+   */
+  function filesIn(names = readdirSync(path('')).sort(), folder = true): Record<string, string> {
+    const of = (n: string) => {
+      const f = statSync(path(n));
+      if (f.isDirectory()) return `folder ${f.ino} ${f.mtimeMs}`;
+      let sum = 'unreadable';
+      try {
+        sum = createHash('sha256').update(readFileSync(path(n))).digest('hex');
+      } catch {
+        /* it can't be read now: what else is known of it is compared */
+      }
+      return `${f.ino} ${f.size} ${f.mtimeMs} ${sum}`;
+    };
+    const d = statSync(path(''));
+    return { ...(folder ? { '.': `${d.ino} ${d.mtimeMs}` } : {}), ...Object.fromEntries(names.map((n) => [n, of(n)])) };
+  }
+  /** A bot that ran on the account and stopped: a log, a terminal token, the state, its copy and a lock given back. */
+  async function ranBefore(): Promise<void> {
+    account();
+    await start(MESSAGES);
+    await stop('SIGTERM');
+    expect([existsSync(path(LOG)), existsSync(path('neonfx-token.txt')), lockStates()]).toEqual([true, true, ['neonfx-state.lock-1 given back']]);
+  }
+  async function until(done: () => Promise<boolean> | boolean, ms = 9000): Promise<void> {
+    for (const end = Date.now() + ms; !(await done()) && Date.now() < end; ) await sleep(100);
+    expect(await done()).toBe(true);
+  }
+
+  it('it can not be listed when the bot starts: the bot does nothing, says why on its own output only, and changes no file; once it can, a start goes on as before', async () => {
+    await ranBefore();
+    const before = filesIn();
+    output = '';
+    chmodSync(path(''), 0o300); // its files can still be read and written by name
+    try {
+      const s = await start(MESSAGES);
+      expect([s.feed, s.closedReason]).toEqual([PAUSED, CANT_CLAIM]);
+      expect(output).toMatch(/\[ERR\] This bot can't check whether another bot uses this data folder \(EACCES: [^)]*\), so it does nothing: it does not trade, it does not save and it writes over nothing/);
+      await sleep(1500); // its rounds, and its saves would come now
+      await stop('SIGTERM');
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    expect([filesIn(), /Fatal|Crash/.test(output)]).toEqual([before, false]);
+    // Once it can be listed, the next start claims the folder and writes its log, as always.
+    output = '';
+    const s = await start(MESSAGES);
+    expect([s.closedReason === CANT_CLAIM, locks()]).toEqual([false, ['neonfx-state.lock-2']]);
+    expect(read(LOG).match(/NEONFX bot starting/g)).toHaveLength(2);
+    await stop('SIGTERM');
+  });
+
+  it('a start that fails while the bot checks the folder: the fatal error is said on its own output only, and no file but its own new lock changes', async () => {
+    await ranBefore();
+    const before = filesIn(undefined, false);
+    output = '';
+    await expect(start(MESSAGES, LIST_FAILS_AFTER_CLAIM)).rejects.toThrow(/The bot did not start/);
+    expect([bot?.exitCode ?? null, output]).toEqual([1, expect.stringMatching(/\[ERR\] Fatal: .*EIO: i\/o error, scandir/)]);
+    const after = filesIn(undefined, false);
+    // The lock it made stays: it can't be given back, so the next bot waits until it stands still.
+    expect(Object.keys(after).filter((n) => !(n in before))).toEqual(['neonfx-state.lock-2']);
+    delete after['neonfx-state.lock-2'];
+    expect(after).toEqual(before);
+    expect(read(LOG)).not.toMatch(/Fatal|EIO/);
+  });
+
+  it('while it can not check that it owns its folder, it writes nothing to the log and does not rotate it; once it can, it does again', async () => {
+    account();
+    await start({ ...SIM_ON, ...MESSAGES });
+    chmodSync(path(''), 0o300);
+    try {
+      await until(async () => (await status()).closedReason === IN_DOUBT);
+      // A log that is due to be rotated: more than 5 MB.
+      appendFileSync(path(LOG), `${'x'.repeat(5.5 * 1024 * 1024)}\n`);
+      const log = filesIn([LOG]);
+      const said = output.length;
+      // Something it says now, and a round of each kind.
+      expect((await api('/api/control', { lab: false }))[0]).toBe(409);
+      await sleep(1500);
+      expect(output.slice(said)).toMatch(/Request from the terminal refused/);
+      expect([filesIn([LOG]), existsSync(path(`${LOG}.1`))]).toEqual([log, false]);
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    // Once it can check again, it is the owner: it rotates the log and writes it again.
+    await until(() => existsSync(path(`${LOG}.1`)) && /This bot can check again that it owns its data folder/.test(read(LOG)));
+    expect(read(LOG)).not.toMatch(/Request from the terminal refused/);
+    await stop('SIGTERM');
+  });
+
+  for (const [what, block, unblock] of [
+    ['the folder can not be listed', () => chmodSync(path(''), 0o300), () => chmodSync(path(''), 0o700)],
+    ['the lock of the first one can not be read', () => chmodSync(path('neonfx-state.lock-1'), 0o000), () => chmodSync(path('neonfx-state.lock-1'), 0o644)],
+  ] as const) {
+    it(`a second bot while ${what}: it is refused and changes nothing, and the first one stays the owner with its files as they were`, async () => {
+      account();
+      await start({ ...SIM_ON, ...MESSAGES });
+      const [first, firstPort] = [bot!, port];
+      others.push(first);
+      bot = null;
+      let firstSaid = output;
+      for (const x of [first.stdout, first.stderr]) {
+        x?.removeAllListeners('data');
+        x?.on('data', (d: Buffer) => (firstSaid += d.toString()));
+      }
+      const firstStatus = async () => (await (await fetch(`http://127.0.0.1:${firstPort}/status`)).json()) as BotStatus;
+      const names = readdirSync(path('')).sort();
+      const token = read('neonfx-token.txt');
+      block();
+      try {
+        // The first one can't check it now either: it waits, and writes nothing.
+        await until(async () => (await firstStatus()).closedReason === IN_DOUBT);
+        const before = filesIn(names);
+        output = '';
+        const second = await start({ ...SIM_ON, ...MESSAGES });
+        expect([second.feed, second.closedReason]).toEqual([PAUSED, CANT_CLAIM]);
+        expect(output).toMatch(/\[ERR\] This bot can't check whether another bot uses this data folder/);
+        await sleep(1500);
+        await stop('SIGTERM');
+        expect(filesIn(names)).toEqual(before);
+      } finally {
+        unblock();
+      }
+      // The first one goes on as the owner: its lock, its token and its log hold nothing of the second.
+      await until(async () => (await firstStatus()).closedReason !== IN_DOUBT);
+      const s = await firstStatus();
+      expect([s.feed.startsWith('SIM · '), s.closedReason === TAKEN_OVER, locks(), read('neonfx-token.txt')]).toEqual([true, false, ['neonfx-state.lock-1'], token]);
+      expect(read(LOG)).not.toMatch(/can't check whether another bot uses this data folder|Fatal/);
+      expect(firstSaid).not.toMatch(/another NEONFX bot|TAKEN_OVER|Fatal/i);
+      const gone = new Promise((r) => first.once('exit', r));
+      first.kill('SIGTERM');
+      await gone;
+      expect(lockStates()).toEqual(['neonfx-state.lock-1 given back']);
+    });
+  }
 });
 
 it('while it can not check that it owns its folder, the status says so, and a request from the terminal is refused as such', async () => {

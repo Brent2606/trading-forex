@@ -74,11 +74,13 @@ mkdirSync(HISTORY, { recursive: true });
 // ---------------------------------------------------------------- logging
 const recent: string[] = [];
 /**
- * Whether this bot may write the log file in its data folder. Only the bot that owns the folder
- * does: one that was refused, was taken over or has given the folder back writes to its own
- * output only, so it never adds to or renames the log of the bot that uses the folder.
+ * Whether this bot may write the log file in its data folder. Only the bot that provably owns the
+ * folder right then does (see main): one that was refused, was taken over, has given the folder back
+ * or can't check now that it owns it writes to its own output only, so it never adds to or renames
+ * the log of the bot that uses the folder. Until that is known, at the start, it does not either:
+ * also an error that stops the start before then is said on its own output only.
  */
-let logToFile = (): boolean => true;
+let logToFile = (): boolean => false;
 function log(msg: string, kind: ApLogKind | 'ok' = 'info'): void {
   const line = `${new Date().toISOString()} [${kind.toUpperCase()}] ${msg}`;
   console.log(line);
@@ -193,7 +195,8 @@ async function main(): Promise<void> {
   // One bot per data folder. One that stops without giving it back is waited for this long (see StateFile.own).
   const stateFile = new StateFile<Saved>(STATE_FILE, stateProblem, undefined, undefined, stateSummary, { wait: 20_000, beat: 1000 });
   const loaded = stateFile.load();
-  logToFile = () => !stateFile.refused && !stateFile.displaced && !stateFile.released;
+  // Asked again at each line: 'unknown' and 'no' are no yes, for adding a line as for renaming the log.
+  logToFile = () => stateFile.mayWrite() === 'yes';
   const saved = loaded.data;
   log(`NEONFX bot starting · data ${DATA}`);
   if (env.NEONFX_LANG === 'nl') setLang('nl');
