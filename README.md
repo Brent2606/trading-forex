@@ -211,7 +211,10 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   geheugen stond (zoals labcijfers), staat in dat bestand. Vanaf de crash wordt niets uit het
   geheugen meer opgeslagen, langs geen enkele weg: ook de gesimuleerde markt niet, en ook geen
   opslag die nog moest gebeuren of nog bevestigd moest worden. Een nieuw tokenpaar van cTrader
-  wordt alleen weggeschreven als vaststaat dat deze bot de map bezit.
+  wordt alleen weggeschreven als vaststaat dat deze bot de map bezit. Dat geldt voor elke fout, ook als
+  er geen echte fout maar `null`, een tekst of een getal wordt gegooid: de bot zet eerst vast dat
+  hij gecrasht is, en elke stap daarna (logregel, kopie apart, map teruggeven, bericht) loopt los
+  van de andere. Mislukt er een, dan gaan de rest en het stoppen met exitcode 1 gewoon door.
 * **Een bestand met de hand aanpassen:** stop de bot, pas het bestand aan en haal de velden `line`
   en `sum` weg. Verplaats daarna alle andere bestanden `neonfx-state*` naar een andere map. Doe je
   dat laatste niet, dan weet de bot niet welk bestand klopt en wacht hij op jou.
@@ -708,7 +711,10 @@ uncaught error the state in memory is never saved over the checked one: it is ke
 `neonfx-state.crash-….json`, which no start reads, and the next start goes on from the last save.
 From the crash on nothing of what is in memory is saved by any route: not the simulated market, and
 no save that was still to be made or confirmed. A new cTrader token pair is only written while the
-bot provably owns the folder.
+bot provably owns the folder. This holds for whatever is thrown, also `null`, a string or a number:
+the crash is marked first, before anything is read from what was thrown, and each step after it
+(the log line, the copy aside, giving the folder back, the message) runs on its own, so one that fails
+stops neither the others nor the exit with code 1.
 
 ### How this is checked
 
