@@ -208,7 +208,10 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   bewaarde toestand: dat geheugen kan half gewijzigd zijn. Hij bewaart het ernaast als
   `neonfx-state.crash-….json`, dat geen start leest, en de volgende start gaat verder met de
   laatste opslag. Trades worden direct na het gebeuren opgeslagen; wat sindsdien alleen in het
-  geheugen stond (zoals labcijfers), staat in dat bestand.
+  geheugen stond (zoals labcijfers), staat in dat bestand. Vanaf de crash wordt niets uit het
+  geheugen meer opgeslagen, langs geen enkele weg: ook de gesimuleerde markt niet, en ook geen
+  opslag die nog moest gebeuren of nog bevestigd moest worden. Een nieuw tokenpaar van cTrader
+  wordt alleen weggeschreven als vaststaat dat deze bot de map bezit.
 * **Een bestand met de hand aanpassen:** stop de bot, pas het bestand aan en haal de velden `line`
   en `sum` weg. Verplaats daarna alle andere bestanden `neonfx-state*` naar een andere map. Doe je
   dat laatste niet, dan weet de bot niet welk bestand klopt en wacht hij op jou.
@@ -703,6 +706,9 @@ without a usable token is first renamed aside and only replaced when it is the v
 looked at (same inode, size, time and text); otherwise it gets its name back and is used. After an
 uncaught error the state in memory is never saved over the checked one: it is kept aside as
 `neonfx-state.crash-….json`, which no start reads, and the next start goes on from the last save.
+From the crash on nothing of what is in memory is saved by any route: not the simulated market, and
+no save that was still to be made or confirmed. A new cTrader token pair is only written while the
+bot provably owns the folder.
 
 ### How this is checked
 
