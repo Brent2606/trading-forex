@@ -220,7 +220,10 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   vervangen door `[redacted]`, net als wat op een geheim lijkt (`token=…`, `Authorization: Bearer
   …`, een veld `password`). Van een gegooid object krijgt het bericht aan de eigenaar, dat via
   Telegram, Discord, Slack, ntfy of een webhook gaat, nooit de inhoud: alleen dát het een object was.
-  Lukt het maskeren niet, dan zegt de bot niets over de fout.
+  Lukt het maskeren niet, dan zegt de bot niets over de fout. Een naam telt in een tekst precies
+  zoals in een veld (ook `auth=`, `session:`, `"webhook":`, `pin=`, `key:`, `otp=`, `jwt=` en `sig:`,
+  met elke schrijfwijze). Ook een fout die de start zelf stopt, wordt zo beschreven: ook als die komt
+  terwijl de start nog op een broker wacht. De bot stopt dan met exitcode 1 en slaat niets op.
 * **Een bestand met de hand aanpassen:** stop de bot, pas het bestand aan en haal de velden `line`
   en `sum` weg. Verplaats daarna alle andere bestanden `neonfx-state*` naar een andere map. Doe je
   dat laatste niet, dan weet de bot niet welk bestand klopt en wacht hij op jou.
@@ -725,7 +728,10 @@ characters, anything else to 1,000) and holds no secret: the bot's own tokens, w
 terminal token are replaced by `[redacted]` wherever they appear, and so is what looks like a secret
 (`token=…`, `Authorization: Bearer …`, a field named `password`). The message to the owner, which goes
 through an outside service, never holds the content of a thrown object, only that one was thrown.
-When masking fails, nothing of the error is said.
+When masking fails, nothing of the error is said. A name counts the same in a text as in a field (also `auth=`, `session:`,
+`"webhook":`, `pin=`, `key:`, `otp=`, `jwt=` and `sig:`, however written). An error that stops the
+start is described the same way, also one that comes while the start still waits for a broker; the bot
+then stops with exit code 1 and saves nothing.
 
 ### How this is checked
 
