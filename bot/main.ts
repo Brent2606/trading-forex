@@ -612,6 +612,13 @@ async function main(): Promise<void> {
   }, 60_000);
 
   // ---- persistence
+  /**
+   * Set at once when an error that nothing caught arrives (see the crash handler below). What is in
+   * memory may then be half changed, so from that moment nothing of it is saved any more, by any
+   * route: no state, no market, no save that was still to be made, no look that confirms an earlier
+   * one, and no broker session made again. The last save on disk stays the one the next start uses.
+   */
+  let crashed = false;
   let saveError = stateFile.error;
   let copyError = '';
   /** The whole state of the bot, as it is saved. */
@@ -627,6 +634,7 @@ async function main(): Promise<void> {
     report,
   });
   function persist(): void {
+    if (crashed) return;
     stateFile.save(snapshot());
     if (stateFile.held && !feed.hold) {
       feed.hold = true;
@@ -657,6 +665,8 @@ async function main(): Promise<void> {
    */
   let doubted = '';
   function blocked(): boolean {
+    // After a crash nothing is done any more: also no look, which could make up a save or confirm one.
+    if (crashed) return true;
     if (!feed.hold && stateFile.changed()) persist();
     // A save that could not be made while it was not known that this bot owns its data folder is
     // made as soon as that is known again, and not with the next round of saves: until it is on
@@ -684,7 +694,8 @@ async function main(): Promise<void> {
   /**
    * The simulated market goes on with the account, so it is not saved on hold either, nor while
    * it is not known that this bot still owns its data folder. blocked() looks again right now:
-   * also when the bot stops or crashes, a look of a moment ago is no answer.
+   * also when the bot stops, a look of a moment ago is no answer. After a crash it is not saved at
+   * all: it may be half way through a step.
    */
   const saveMarket = () => {
     if (sim && !blocked()) saveMarketSnapshot(sim);
@@ -1092,7 +1103,8 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
   };
   let stopping = false;
   const shutdown = async (sig: string) => {
-    if (stopping) return;
+    // After a crash the crash handler stops the bot, and says why (see below).
+    if (stopping || crashed) return;
     stopping = true;
     log(feed.hold ? `${sig}: stopping, without saving anything` : `${sig}: saving state and stopping`);
     persist();
@@ -1112,10 +1124,19 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
   };
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  /**
+   * An error that nothing caught. Nothing of what is in memory is saved any more (see crashed): not
+   * the state, not the simulated market, and no save that was still to be made. What is in memory is
+   * kept aside (keepCrashState). A new token pair of the broker is written only while this bot
+   * provably owns its folder (see OwnedWrite): the old pair may no longer work. Then it gives the
+   * folder back and stops.
+   */
   process.on('uncaughtException', (e) => {
     log(`Crash: ${e.stack ?? e.message}`, 'err');
+    // A second error while it stops: it is said, and the bot stops as the first one said.
+    if (crashed) return;
+    crashed = true;
     keepCrashState();
-    saveMarket();
     saveTokens();
     feed.hold = true;
     stateFile.release();

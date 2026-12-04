@@ -80,6 +80,50 @@ const CRASH_ON_USR2 = `data:text/javascript,${encodeURIComponent(`${decodeURICom
   process.on('SIGUSR2', () => setTimeout(() => { throw new Error('a crash made by the test'); }));
 `)}`;
 /**
+ * As NO_NETWORK, and the bot does nothing by itself that looks at its folder or saves: none of its
+ * rounds comes (prices, autopilot, daily report, the round of saves, the market every hour). What
+ * the test asks for comes instead, as a file next to the data folder: save (the round of saves,
+ * once; then SAVED ON ASK) or crash (an error that nothing catches).
+ */
+const ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
+  import { existsSync, rmSync } from 'node:fs';
+  const every = globalThis.setInterval;
+  let save = null;
+  globalThis.setInterval = (f, ms, ...a) => {
+    const text = String(f);
+    if (ms === 30000 && text.includes('stateFile.save(')) return (save = f), every(() => {}, 3600000);
+    return text.includes('blocked()') ? every(() => {}, 3600000) : every(f, ms, ...a);
+  };
+  every(() => {
+    if (existsSync('save')) rmSync('save'), save?.(), console.log('SAVED ON ASK');
+    if (existsSync('crash')) rmSync('crash'), console.log('CRASH ON ASK'), (() => { throw new Error('a crash made by the test'); })();
+  }, 50);
+`)}`;
+/**
+ * As NO_NETWORK, and a crash in the middle of a step of the simulated market: once a file crash is
+ * next to the data folder, the next calculation inside a step throws an error that nothing catches.
+ * The clock is a Wednesday noon from TEST_CLOCK_FROM on (the same for each start of a test), so the
+ * market is open and moves. The round of saves does not come by itself.
+ */
+const CRASH_IN_STEP = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
+  import { existsSync, rmSync } from 'node:fs';
+  const real = Date.now, from = Number(process.env.TEST_CLOCK_FROM);
+  Date.now = () => ${Date.UTC(2026, 10, 25, 12)} + real() - from;
+  const every = globalThis.setInterval;
+  globalThis.setInterval = (f, ms, ...a) => (ms === 30000 && String(f).includes('stateFile.save(') ? every(() => {}, 3600000) : every(f, ms, ...a));
+  let armed = false;
+  const log = Math.log;
+  Math.log = (x) => {
+    if (armed && /advanceTo/.test(new Error().stack ?? '')) {
+      armed = false;
+      console.log('CRASH in the middle of a step of the simulated market');
+      throw new Error('a crash made by the test');
+    }
+    return log(x);
+  };
+  every(() => existsSync('crash') && (rmSync('crash'), (armed = true)), 50);
+`)}`;
+/**
  * As NO_NETWORK, and the data folder can't be listed any more (EIO) from the second look on after a
  * lock of this very process is in it: the start fails right after the bot made its lock, while it
  * still checks the folder. The first look, right after the claim, still gets an answer: a claim whose
@@ -177,8 +221,9 @@ const SAVE_ON_USR2 = `data:text/javascript,${encodeURIComponent(`${decodeURIComp
  * - hold-old-bars: requests for bars of more than 300 days ago (only the lab's long history) get no answer;
  * - take-on-refresh, hide-on-refresh: at the next request for a new pair, before it answers, another
  *   bot takes the data folder over (a newer lock), or the folder can't be listed any more.
- * And on SIGUSR2 it does what a file ask says: drop (it ends each connection itself), or renew
- * (the renewal that the bot planned last runs, also when the bot cancelled it).
+ * And on SIGUSR2 it does what a file ask says: drop (it ends each connection itself), renew
+ * (the renewal that the bot planned last runs, also when the bot cancelled it), or crash (an error
+ * that nothing catches).
  */
 const MADE_UP_CTRADER = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
   import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -208,6 +253,7 @@ const MADE_UP_CTRADER = `data:text/javascript,${encodeURIComponent(`${decodeURIC
     rmSync('ask', { force: true });
     if (ask === 'drop') for (const ws of open) ws.drop();
     if (ask === 'renew') console.log('CTRADER the planned renewal runs'), globalThis.plannedRenewal?.();
+    if (ask === 'crash') later(() => { throw new Error('a crash made by the test'); });
   });
   let pairs = 0;
   globalThis.WebSocket = class {
@@ -1351,8 +1397,16 @@ it('a crash does not put what is in memory in the place of the saved state: it i
   const gone = new Promise((r) => b.once('exit', r));
   b.kill('SIGUSR2');
   await gone;
+  // It stops as a crash, says so, and its owner is told.
+  expect(b.exitCode).toBe(1);
   expect(output).toMatch(/\[ERR\] Crash: Error: a crash made by the test/);
+  expect(output).toMatch(/^SENT NEONFX bot CRASHED: a crash made by the test\. It will restart if run under Docker or a service manager\.$/m);
   expect(file()).toBe(before);
+  // Nor is the simulated market saved: it was never saved before, and it is not now.
+  expect(existsSync(path('neonfx-market.json.gz'))).toBe(false);
+  // It gives the folder back, so the next start does not wait.
+  const locks = readdirSync(path('')).filter((n) => /^neonfx-state\.lock-\d+$/.test(n));
+  expect([locks.length, (JSON.parse(read(locks[0])) as { given?: string }).given]).toEqual([1, expect.any(String)]);
   const aside = readdirSync(path('')).filter((n) => /^neonfx-state\.crash-[0-9a-f]{12}\.json$/.test(n));
   expect([aside.length, typeof (JSON.parse(read(aside[0])) as OnDisk).account.balance]).toEqual([1, 'number']);
   expect(output).toMatch(/What was in memory is kept as neonfx-state\.crash-[0-9a-f]{12}\.json and is not used: the next start goes on from the last save/);
@@ -1362,6 +1416,142 @@ it('a crash does not put what is in memory in the place of the saved state: it i
   expect([s.feed.startsWith('SIM · '), check(s, 'save').state === 'fail', output.includes('No saved state')]).toEqual([true, false, false]);
   await stop('SIGTERM');
   expect(readdirSync(path('')).filter((n) => n.startsWith('neonfx-state.crash-'))).toEqual(aside);
+});
+
+describe('a crash saves nothing of what is in memory', () => {
+  const env = { ...SIM_ON, ...MESSAGES };
+  const MARKET = 'neonfx-market.json.gz';
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  async function until(done: () => boolean, ms = 9000): Promise<void> {
+    for (const end = Date.now() + ms; !done() && Date.now() < end; ) await sleep(50);
+    expect(done()).toBe(true);
+  }
+  /** A file as it is: which file it is, when it was written last, and what is in it. */
+  const file = (name: string) => {
+    const f = statSync(path(name));
+    return `${f.ino} ${f.mtimeMs} ${readFileSync(path(name)).toString('base64')}`;
+  };
+  /**
+   * Every file in the data folder as it is now. Of a lock only what is in it: a running bot touches
+   * its time (see StateFile.beat), and what is in it says whether it was given back.
+   */
+  const files = () =>
+    Object.fromEntries(
+      readdirSync(path(''))
+        .sort()
+        .map((n) => [n, statSync(path(n)).isDirectory() ? 'a folder' : /^neonfx-state\.lock-\d+$/.test(n) ? read(n) : file(n)]),
+    );
+  /** A file next to the data folder, for the bot's shim (see ON_ASK and CRASH_IN_STEP). */
+  const ask = (name: 'save' | 'crash') => writeFileSync(join(dir, name), '');
+  /** Makes the bot crash (see ON_ASK and CRASH_IN_STEP) and waits until it has stopped. Its exit code. */
+  async function crash(): Promise<number | null> {
+    const b = bot!;
+    const gone = new Promise<number | null>((r) => b.once('exit', (code) => r(code)));
+    ask('crash');
+    const code = await gone;
+    // Its message to the owner may still be behind others in the queue: that is checked where it is the only one.
+    expect(output).toMatch(/\[ERR\] Crash: Error: a crash made by the test/);
+    return code;
+  }
+
+  it('while a save is still to be made: the crash does not make it, and the last good save stays the one the next start uses', async () => {
+    account();
+    await start(env, ON_ASK);
+    expect((await api('/api/control', { lab: false }))[0]).toBe(200); // this saves
+    const good = file('neonfx-state.json');
+    // A save that fails only because the bot can't check that it owns its folder: it is still to be
+    // made, as soon as a look shows that the bot does.
+    chmodSync(path(''), 0o300);
+    try {
+      ask('save');
+      await until(() => output.includes('SAVED ON ASK'));
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    expect(output).toMatch(/\[ERR\] Could not save state: This bot can't check that it still owns the data folder, so nothing is saved now/);
+    expect(file('neonfx-state.json')).toBe(good);
+    // The folder answers again, and the crash comes before any look of the bot itself.
+    const before = files();
+    const b = bot!;
+    const gone = new Promise<number | null>((r) => b.once('exit', (code) => r(code)));
+    ask('crash');
+    await until(() => output.includes('[ERR] Crash: Error: a crash made by the test'));
+    // A signal while it stops after the crash (its messages to the owner are still under way): no normal stop starts, which would save.
+    b.kill('SIGTERM');
+    expect(await gone).toBe(1);
+    expect(output).not.toMatch(/SIGTERM: (stopping|saving)/);
+    const after = files();
+    expect(after['neonfx-state.json']).toBe(good);
+    // Added is only what was in memory, aside, under a name that no start reads. Nothing else
+    // changed but the log (the owner of the folder says what happened) and the lock (given back).
+    expect(Object.keys(after).filter((n) => !(n in before))).toEqual([expect.stringMatching(/^neonfx-state\.crash-[0-9a-f]{12}\.json$/)]);
+    for (const n of Object.keys(before)) if (!/^neonfx\.log$|^neonfx-state\.lock-\d+$/.test(n)) expect([n, after[n]]).toEqual([n, before[n]]);
+    expect([existsSync(path(MARKET)), output.includes('The state is saved again')]).toEqual([false, false]);
+    // The next start goes on from that save.
+    output = '';
+    const s = await start(env);
+    expect([check(s, 'save').state === 'fail', output.includes('No saved state'), output.includes('Restored from')]).toEqual([false, false, false]);
+    await stop('SIGTERM');
+  });
+
+  it('while it can not check that it owns its folder: no file in the folder changes, and nothing is added', async () => {
+    account();
+    await start(env, ON_ASK);
+    expect((await api('/api/control', { lab: false }))[0]).toBe(200);
+    const before = files();
+    chmodSync(path(''), 0o300);
+    let code: number | null = null;
+    try {
+      code = await crash();
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    expect([code, files()]).toEqual([1, before]);
+    expect(output).not.toMatch(/What was in memory is kept as/);
+  });
+
+  it('after another bot took its folder over: no file of the new owner changes, and nothing is added', async () => {
+    account();
+    await start(env, ON_ASK);
+    expect((await api('/api/control', { lab: false }))[0]).toBe(200);
+    // Another bot takes the folder over (a newer lock) and saves its own state. This one has not looked since.
+    writeFileSync(path('neonfx-state.lock-2'), '{}');
+    writeFileSync(path('neonfx-state.json'), JSON.stringify({ ...(JSON.parse(read('neonfx-state.json')) as object), savedAt: Date.now() }));
+    const before = files();
+    expect(await crash()).toBe(1);
+    expect(files()).toEqual(before);
+    expect(output).not.toMatch(/What was in memory is kept as|unsaved/);
+  });
+
+  it('in the middle of a step of the simulated market: neither the market nor the state is saved', async () => {
+    const clock = { ...env, TEST_CLOCK_FROM: String(Date.now()) };
+    // A stop saves both, as usual.
+    await start(clock, CRASH_IN_STEP);
+    await stop('SIGTERM');
+    expect(existsSync(path(MARKET))).toBe(true);
+    output = '';
+    await start(clock, CRASH_IN_STEP);
+    await sleep(1500); // the market goes on in memory, step by step
+    const before = files();
+    expect(await crash()).toBe(1);
+    expect(output).toContain('CRASH in the middle of a step of the simulated market');
+    const after = files();
+    expect([after[MARKET], after['neonfx-state.json']]).toEqual([before[MARKET], before['neonfx-state.json']]);
+    expect(Object.keys(after).filter((n) => !(n in before))).toEqual([expect.stringMatching(/^neonfx-state\.crash-[0-9a-f]{12}\.json$/)]);
+  });
+
+  it('without a crash, saving goes on as before: the round of saves writes the state, and a stop saves the state and the market', async () => {
+    account();
+    await start(env, ON_ASK);
+    const first = file('neonfx-state.json');
+    ask('save');
+    await until(() => output.includes('SAVED ON ASK'));
+    const second = file('neonfx-state.json');
+    expect([second === first, existsSync(path(MARKET))]).toEqual([false, false]);
+    await stop('SIGTERM');
+    expect([file('neonfx-state.json') === second, existsSync(path(MARKET))]).toEqual([false, true]);
+    expect(output).toMatch(/^SENT NEONFX bot stopped \(SIGTERM\)\. Equity .+ State saved\.$/m);
+  });
 });
 
 describe('the cTrader session of a bot that may not use its data folder', () => {
@@ -1390,7 +1580,7 @@ describe('the cTrader session of a bot that may not use its data folder', () => 
   }
   /** A file next to the data folder, for the made-up broker (see MADE_UP_CTRADER). */
   const flag = (name: string) => writeFileSync(join(dir, name), '');
-  const ask = (what: 'drop' | 'renew') => {
+  const ask = (what: 'drop' | 'renew' | 'crash') => {
     writeFileSync(join(dir, 'ask'), what);
     bot!.kill('SIGUSR2');
   };
@@ -1665,6 +1855,46 @@ describe('the cTrader session of a bot that may not use its data folder', () => 
     expect(tokenFile()).toEqual(kept);
   });
 
+  it('a crash while a new pair waits because the folder can not be checked: the pair is not written, and the token file stays exactly as it was', async () => {
+    await connected();
+    flag('no-more-pairs');
+    await sleep(1500);
+    const kept = tokenFile();
+    flag('hide-on-refresh'); // at the next request for a pair, the folder can't be listed before the answer comes
+    const b = bot!;
+    try {
+      await until(() => output.includes('The new cTrader token pair is not saved yet'));
+      const gone = new Promise((r) => b.once('exit', r));
+      ask('crash');
+      await gone;
+      expect([b.exitCode, tokenFile()]).toEqual([1, kept]);
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    expect(output).toMatch(/\[ERR\] Crash: Error: a crash made by the test/);
+    expect([tokenFile(), existsSync(path(`${TOKENS}.tmp`))]).toEqual([kept, false]);
+  });
+
+  it('a crash right after the folder was taken over while a new pair waited: the pair is not written, and the token file stays as it was', async () => {
+    await connected();
+    flag('no-more-pairs');
+    await sleep(1500);
+    const kept = tokenFile();
+    flag('hide-on-refresh');
+    const b = bot!;
+    try {
+      await until(() => output.includes('The new cTrader token pair is not saved yet'));
+      writeFileSync(path('neonfx-state.lock-2'), '{}'); // meanwhile another bot takes the folder over
+    } finally {
+      chmodSync(path(''), 0o700);
+    }
+    const gone = new Promise((r) => b.once('exit', r));
+    ask('crash');
+    await gone;
+    expect([b.exitCode, tokenFile(), existsSync(path(`${TOKENS}.tmp`))]).toEqual([1, kept, false]);
+    expect(output).toMatch(/\[ERR\] Crash: Error: a crash made by the test/);
+  });
+
   it('a renewal and a folder that can not be checked at the same moment: the pair waits in memory, nothing is sent, and once the folder answers the pair is written before a new session is made', async () => {
     await connected();
     flag('no-more-pairs');
@@ -1781,7 +2011,7 @@ describe('the simulated market is not saved while the bot can not check that it 
     await stop('SIGTERM');
   });
 
-  it('when it crashes: the same, and a crash while it is known still saves the market', async () => {
+  it('when it crashes: nothing is written, also not while it is known that the bot owns its folder', async () => {
     account();
     const id = onDisk().account.orders[0].id;
     const crash = async () => {
@@ -1791,12 +2021,17 @@ describe('the simulated market is not saved while the bot can not check that it 
       await gone;
       expect(output).toMatch(/\[ERR\] Crash: Error: a crash made by the test/);
     };
-    // A crash while the bot knows it owns the folder: the market is saved.
-    await start(env, CRASH_ON_USR2);
-    await crash();
+    // A stop saves the market.
+    await start(env);
+    await stop('SIGTERM');
     const first = market();
     expect(first).not.toBeNull();
-    // A crash while the folder does not answer: it stays as it was.
+    // A crash while the bot knows it owns the folder: the market may be half way through a step, so it stays as it was.
+    output = '';
+    await start(env, CRASH_ON_USR2);
+    await crash();
+    expect(market()).toBe(first);
+    // A crash while the folder does not answer: the same.
     output = '';
     await start(env, CRASH_ON_USR2);
     try {
