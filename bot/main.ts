@@ -222,7 +222,26 @@ function saveCtraderTokens(t: Tokens): void {
  */
 const SECRET_SETTINGS = ['NEONFX_TOKEN', 'NEONFX_OANDA_TOKEN', 'NEONFX_CTRADER_CLIENT_ID', 'NEONFX_CTRADER_CLIENT_SECRET', 'NEONFX_CTRADER_ACCESS_TOKEN', 'NEONFX_CTRADER_REFRESH_TOKEN', 'NEONFX_TELEGRAM_TOKEN', 'NEONFX_TELEGRAM_CHAT', 'NEONFX_DISCORD_WEBHOOK', 'NEONFX_SLACK_WEBHOOK', 'NEONFX_NTFY_URL', 'NEONFX_WEBHOOK'];
 
+/**
+ * An error that stops the start: said as any crash is (bounded, with its secrets masked: see
+ * thrownText), and the bot stops with exit code 1. Saying it can't stop that. Nothing is saved:
+ * this comes before the bot trades, or instead of the crash handler (see main).
+ */
+function fatal(e: unknown): void {
+  try {
+    log(`Fatal: ${thrownText(e, 'log')}`, 'err');
+  } catch {
+    /* the exit below still comes */
+  }
+  process.exit(1);
+}
+
 async function main(): Promise<void> {
+  // Until the crash handler is there (at the end of the start), an error that nothing catches, in a
+  // timer or a connection while the start waits for a broker, stops the bot the same way: also not
+  // said as it is.
+  const early = (e: unknown) => fatal(e);
+  process.on('uncaughtException', early);
   for (const [name, value] of Object.entries(env)) if (SECRET_SETTINGS.includes(name) || (name.startsWith('NEONFX_') && isSecretName(name.slice('NEONFX_'.length)))) addSecret(value);
   // What has to be kept is kept first; if even that fails the bot does not start.
   // One bot per data folder. One that stops without giving it back is waited for this long (see StateFile.own).
@@ -1161,6 +1180,8 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
       /* the next step still runs */
     }
   };
+  // From here on the crash handler takes over: the start is done.
+  process.off('uncaughtException', early);
   process.on('uncaughtException', (e: unknown) => {
     // A second error while it stops: it is said, and the bot stops as the first one said.
     if (crashed) return step(() => log(`Another error while the bot stops after a crash: ${thrownText(e, 'log')}`, 'err'));
@@ -1185,7 +1206,4 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
   );
 }
 
-main().catch((e) => {
-  log(`Fatal: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`, 'err');
-  process.exit(1);
-});
+main().catch(fatal);

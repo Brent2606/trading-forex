@@ -340,3 +340,114 @@ describe('V-02: no secret in what is said about an error', () => {
     }
   });
 });
+
+describe('A: every name that isSecretName takes for a secret, also in free text', () => {
+  /** Made up for these tests. */
+  const V = 'MY_SECRET_VALUE';
+  const said = (text: string) => [redactText(text), thrownText(new Error(text)), thrownText(new Error(text), 'log'), thrownText(text)];
+
+  it.each([
+    ['auth=MY_SECRET_VALUE', 'auth=[redacted]'],
+    ['session: MY_SECRET_VALUE', 'session: [redacted]'],
+    ['"webhook": "MY_SECRET_VALUE"', '"webhook": "[redacted]"'],
+    ['pin=12345678', 'pin=[redacted]'],
+    ['key: MY_SECRET_VALUE', 'key: [redacted]'],
+    ['otp=MY_SECRET_VALUE', 'otp=[redacted]'],
+    ['jwt=MY_SECRET_VALUE', 'jwt=[redacted]'],
+    ['sig: MY_SECRET_VALUE', 'sig: [redacted]'],
+  ])('%s', (text, masked) => {
+    expect(redactText(text)).toBe(masked);
+    for (const t of said(text)) {
+      expect(t).not.toContain(V);
+      expect(t).not.toContain('12345678');
+    }
+  });
+
+  const NAMES = ['auth', 'session', 'webhook', 'pin', 'key', 'otp', 'jwt', 'sig', 'pwd', 'pass', 'token', 'secret', 'password', 'cookie', 'signature', 'credentials'];
+  /** Each way a name and a value can be written: separator, quotes, case, and words around the name. */
+  const FORMS: [string, (name: string) => string][] = [
+    ['name=value', (n) => `${n}=${V}`],
+    ['name: value', (n) => `${n}: ${V}`],
+    ['name = value', (n) => `${n} = ${V}`],
+    ['name:value', (n) => `${n}:${V}`],
+    ['JSON', (n) => `{"${n}":"${V}","user":"bob"}`],
+    ['JSON with spaces', (n) => `{"${n}": "${V}"}`],
+    ['single quotes', (n) => `{'${n}': '${V}'}`],
+    ['escaped JSON', (n) => `{\\"${n}\\":\\"${V}\\"}`],
+    ['upper case', (n) => `${n.toUpperCase()}=${V}`],
+    ['capitalised, colon', (n) => `${n[0].toUpperCase()}${n.slice(1)}: ${V}`],
+    ['with a hyphen', (n) => `x-${n}=${V}`],
+    ['with an underscore', (n) => `user_${n}: ${V}`],
+    ['with a dot', (n) => `config.${n}=${V}`],
+    ['in camelCase', (n) => `my${n[0].toUpperCase()}${n.slice(1)}=${V}`],
+    ['in an address', (n) => `https://example.test/path?page=2&${n}=${V}&x=1`],
+    ['URL-encoded', (n) => `next=%2Fhome%3F${n}%3D${V}`],
+    ['after words', (n) => `the request failed because the ${n}: ${V} was refused`],
+    ['quoted with spaces', (n) => `${n}: "${V} AND MORE"`],
+    ['unquoted with spaces after a colon', (n) => `${n}: ${V} AND MORE, then this`],
+    ['in a stack', (n) => `Error: start failed (${n}=${V})\n    at connect (file.js:10:5)`],
+  ];
+  for (const [form, write] of FORMS) {
+    it.each(NAMES)(`%s, written as ${form}`, (name) => {
+      const text = write(name);
+      for (const t of said(text)) {
+        expect(t).not.toContain(V);
+        // A value with spaces in it is masked whole, not only its first word.
+        expect(t).not.toContain('AND MORE');
+        expect(t).toContain('[redacted]');
+      }
+    });
+  }
+
+  it('a value with spaces after a colon is masked to the end of its part, not further', () => {
+    expect(redactText('password: my secret phrase, user: bob')).toBe('password: [redacted], user: bob');
+    expect(redactText('session: abc\n    at next (file.js:1:1)')).toBe('session: [redacted]\n    at next (file.js:1:1)');
+    expect(redactText(`key=${V} and more`)).toBe('key=[redacted] and more');
+  });
+
+  it.each([
+    'author: Jane Doe',
+    'monkey=banana',
+    'keyboard: us',
+    'spinning: yes',
+    'passed: 5 of 6',
+    'pinned: true',
+    'signal: SIGTERM',
+    'sigma: 0.5',
+    'design: final',
+    'jwtlib: loaded',
+    'Error: something failed',
+    'TypeError: x is not a function',
+    '    at Object.<anonymous> (/app/bot/main.ts:10:5)',
+    'started at 12:30:45',
+    'cTrader session closed: Trading waits: this bot can not check now that it still owns its data folder',
+    "Could not save state: EACCES: permission denied, open 'neonfx-state.json'",
+    'https://example.com:8080/path?page=2',
+    'The new cTrader token pair is saved',
+    'a key pair was made',
+    'ECONNRESET: socket hang up',
+    'The bot is paused: no broker is set up',
+  ])('left as it is: %s', (text) => {
+    expect(redactText(text)).toBe(text);
+    expect(thrownText(new Error(text))).toBe(text);
+  });
+
+  it('a long value, and a value at the limit, stay masked', () => {
+    const long = 'L'.repeat(5000);
+    for (const t of said(`key=${long}`)) expect(t).not.toMatch(/LLLL/);
+    for (const t of said(`session: "${long}"`)) expect(t).not.toMatch(/LLLL/);
+    // The name right before the limit of what is said: the value after it is still masked whole.
+    for (const t of said(`${'x'.repeat(TEXT_LIMIT - 12)} auth=${'S'.repeat(400)}`)) expect(t).not.toMatch(/SS/);
+    for (const t of said(`${'x'.repeat(TEXT_LIMIT - 3)} pin=${'7'.repeat(50)}`)) expect(t).not.toMatch(/77/);
+    // Many names in a row: still quick.
+    const many = 'key=a '.repeat(2000);
+    const t0 = performance.now();
+    expect(redactText(many)).not.toContain('key=a');
+    expect(performance.now() - t0).toBeLessThan(500);
+  });
+
+  it('isSecretName: the short names count as a word of a name, not as a part of a word', () => {
+    for (const name of ['auth', 'x-auth', 'AUTH_HEADER', 'authKey', 'user_pin', 'PIN', 'otp.code', 'jwt', 'my-jwt', 'sig', 'api_sig', 'key', 'Key', 'pwd', 'pass', 'session_id', 'webhookUrl']) expect([name, isSecretName(name)]).toEqual([name, true]);
+    for (const name of ['author', 'monkey', 'keyboard', 'spinning', 'pinned', 'passed', 'signal', 'sigma', 'design', 'jwtlib', 'code', 'message']) expect([name, isSecretName(name)]).toEqual([name, false]);
+  });
+});

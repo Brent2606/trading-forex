@@ -143,6 +143,48 @@ const THROW_ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComp
   }, 50);
 `)}`;
 /**
+ * As NO_NETWORK, and the start fails, as a file start-fails next to the data folder says:
+ * `<route>:<kind>`. Route main: the start itself throws (making the status server), so main()
+ * rejects. Route early: an error that nothing catches comes in a timer while the start still waits
+ * (for the rates of the simulator), before the crash handler is there. Kind: message (an Error with
+ * a secret in its message), stack (one with a secret in its stack only), null, undefined, string,
+ * object (an object with secret fields), or redact-fails (masking can't work any more, and an Error
+ * with a secret). The secrets are made up and built from parts, as in THROW_ON_ASK.
+ */
+const START_FAILS = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
+  import fs from 'node:fs';
+  import http from 'node:http';
+  import { syncBuiltinESMExports } from 'node:module';
+  const [route, kind] = (fs.existsSync('start-fails') ? fs.readFileSync('start-fails', 'utf8') : '').split(':');
+  const S = (n) => ['SECRET', n, 'abcdefgh'].join('-');
+  const thrown = () => {
+    console.log('START FAILS ' + route + ' ' + kind);
+    if (kind === 'message') return new Error('start failed: token=' + S('M1'));
+    if (kind === 'stack') { const e = new Error('start failed'); e.stack = 'Error: start failed\\n    at connect (https://api.example.test/?key=' + S('ST1') + ')'; return e; }
+    if (kind === 'null') return null;
+    if (kind === 'undefined') return undefined;
+    if (kind === 'string') return 'session: ' + S('STR1');
+    if (kind === 'object') return { code: 'E_START', apiKey: S('O1'), nested: { pin: S('O2') } };
+    if (kind === 'redact-fails') { String.prototype.replace = () => { throw new Error('replace fails in this test'); }; return new Error('token=' + S('RF1')); }
+    return new Error('unknown kind ' + kind);
+  };
+  if (route === 'main') {
+    http.createServer = () => { throw thrown(); };
+    syncBuiltinESMExports();
+  }
+  if (route === 'early') {
+    const sent = globalThis.fetch;
+    let armed = true;
+    // The first request for rates: it never gets an answer, and meanwhile a timer throws.
+    globalThis.fetch = (url, init) => {
+      if (!armed || url === 'http://owner.test/') return sent(url, init);
+      armed = false;
+      setTimeout(() => { throw thrown(); });
+      return new Promise(() => {});
+    };
+  }
+`)}`;
+/**
  * As NO_NETWORK, and a crash in the middle of a step of the simulated market: once a file crash is
  * next to the data folder, the next calculation inside a step throws an error that nothing catches.
  * The clock is a Wednesday noon from TEST_CLOCK_FROM on (the same for each start of a test), so the
@@ -1750,6 +1792,36 @@ describe('a crash saves nothing of what is in memory', () => {
     expect(files()).toEqual(before);
     expect(lineOf('[ERR] Crash: ')).toContain('"accessToken":"[redacted]"');
     noSecret();
+  });
+
+  describe('an error that stops the start: said as any crash, with its secrets masked, and exit code 1', () => {
+    const KINDS: [string, RegExp][] = [
+      ['message', /^.*\[ERR\] Fatal: Error: start failed: token=\[redacted\]$/m],
+      ['stack', /^.*\[ERR\] Fatal: Error: start failed\n {4}at connect \(https:\/\/api\.example\.test\/\?key=\[redacted\]\)$/m],
+      ['null', /^.*\[ERR\] Fatal: null$/m],
+      ['undefined', /^.*\[ERR\] Fatal: undefined$/m],
+      ['string', /^.*\[ERR\] Fatal: session: \[redacted\]$/m],
+      ['object', /^.*\[ERR\] Fatal: a thrown object: \{"code":"E_START","apiKey":"\[redacted\]","nested":\{"pin":"\[redacted\]"\}\}$/m],
+      ['redact-fails', /^.*\[ERR\] Fatal: an error that can not be described safely$/m],
+    ];
+    for (const route of ['main', 'early']) {
+      it.each(KINDS)(`${route === 'main' ? 'the start itself throws' : 'a timer throws while the start waits'}: %s`, async (kind, line) => {
+        const before = account();
+        writeFileSync(join(dir, 'start-fails'), `${route}:${kind}`);
+        await expect(start(env, START_FAILS)).rejects.toThrow(/did not start/);
+        const b = bot!;
+        if (b.exitCode === null && b.signalCode === null) await new Promise((r) => b.once('exit', r));
+        expect(b.exitCode).toBe(1);
+        expect(output).toContain(`START FAILS ${route} ${kind}`);
+        expect(output).toMatch(line);
+        // Not said as it is: no secret, and not printed by Node itself (that ends with its version), nor by the crash handler.
+        noSecret();
+        expect(output).not.toMatch(/^Node\.js v\d|^\s*\^+\s*$|\[ERR\] Crash: /m);
+        // Nothing saved: the account on disk is the one the start found, and no market and no crash state.
+        expect(trades(onDisk())).toEqual(trades(before));
+        expect(readdirSync(path('')).filter((n) => n === MARKET || /^neonfx-state\.(crash|unsaved)-/.test(n))).toEqual([]);
+      });
+    }
   });
 
   it('without a crash, saving goes on as before: the round of saves writes the state, and a stop saves the state and the market', async () => {
