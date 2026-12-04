@@ -54,6 +54,7 @@ import { chooseLabData, fileDatasets } from './labData';
 import { stateProblem, stateSummary, type Saved } from './savedState';
 import { OwnedWrite } from './ownedWrite';
 import { soon, StateFile } from './stateFile';
+import { thrownText } from './thrown';
 import type { BotControl, BotStatus, CandleRow, EngineOp, EngineOpResult, LiveDump, MarketDump, NotesDump } from '../src/core/botTypes';
 
 const env = process.env;
@@ -1130,17 +1131,28 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
    * kept aside (keepCrashState). A new token pair of the broker is written only while this bot
    * provably owns its folder (see OwnedWrite): the old pair may no longer work. Then it gives the
    * folder back and stops.
+   *
+   * What was thrown can be anything, also null or undefined, so nothing is read from it before the
+   * flag is set. Each step after it runs on its own: one that fails, such as the log line itself,
+   * stops neither the others nor the stop with exit code 1.
    */
-  process.on('uncaughtException', (e) => {
-    log(`Crash: ${e.stack ?? e.message}`, 'err');
+  const step = (f: () => void) => {
+    try {
+      f();
+    } catch {
+      /* the next step still runs */
+    }
+  };
+  process.on('uncaughtException', (e: unknown) => {
     // A second error while it stops: it is said, and the bot stops as the first one said.
-    if (crashed) return;
+    if (crashed) return step(() => log(`Another error while the bot stops after a crash: ${thrownText(e, true)}`, 'err'));
     crashed = true;
-    keepCrashState();
-    saveTokens();
+    step(() => log(`Crash: ${thrownText(e, true)}`, 'err'));
+    step(keepCrashState);
+    step(saveTokens);
     feed.hold = true;
-    stateFile.release();
-    notifier.send(`NEONFX bot CRASHED: ${e.message}. It will restart if run under Docker or a service manager.`, 'crash', true);
+    step(() => stateFile.release());
+    step(() => notifier.send(`NEONFX bot CRASHED: ${thrownText(e)}. It will restart if run under Docker or a service manager.`, 'crash', true));
     void notifier.flush(4000).finally(() => process.exit(1));
   });
   // On hold the owner has been told already, and the figures may be of the wrong account.

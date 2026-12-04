@@ -100,6 +100,35 @@ const ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(
   }, 50);
 `)}`;
 /**
+ * As ON_ASK, and a file throw makes the bot throw what it says, in a place where nothing catches it:
+ * null, undefined, string ('tekst'), number (123) or error (an Error). Or twice: an Error, and a
+ * second one right after, while the crash handler is still busy. Or log-fails: an Error, and the
+ * log line of the crash then fails itself.
+ */
+const THROW_ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(ON_ASK.slice('data:text/javascript,'.length))}
+  import { readFileSync } from 'node:fs';
+  every(() => {
+    if (!existsSync('throw')) return;
+    const what = readFileSync('throw', 'utf8');
+    rmSync('throw');
+    console.log('THROWS ' + what);
+    if (what === 'twice') {
+      process.nextTick(() => { throw new Error('the second error'); });
+      throw new Error('the first error');
+    }
+    if (what === 'log-fails') {
+      const real = console.log;
+      console.log = (...a) => {
+        if (!String(a[0]).includes('[ERR] Crash: ')) return real(...a);
+        console.log = real;
+        throw new Error('the log line itself fails');
+      };
+    }
+    const values = { null: null, undefined: undefined, string: 'tekst', number: 123 };
+    throw what in values ? values[what] : new Error('a crash made by the test');
+  }, 50);
+`)}`;
+/**
  * As NO_NETWORK, and a crash in the middle of a step of the simulated market: once a file crash is
  * next to the data folder, the next calculation inside a step throws an error that nothing catches.
  * The clock is a Wednesday noon from TEST_CLOCK_FROM on (the same for each start of a test), so the
@@ -1538,6 +1567,95 @@ describe('a crash saves nothing of what is in memory', () => {
     const after = files();
     expect([after[MARKET], after['neonfx-state.json']]).toEqual([before[MARKET], before['neonfx-state.json']]);
     expect(Object.keys(after).filter((n) => !(n in before))).toEqual([expect.stringMatching(/^neonfx-state\.crash-[0-9a-f]{12}\.json$/)]);
+  });
+
+  /** The bot throws what `what` says (see THROW_ON_ASK) and stops: its exit code. */
+  async function thrown(what: string): Promise<number | null> {
+    const b = bot!;
+    const gone = new Promise<number | null>((r) => b.once('exit', (code) => r(code)));
+    writeFileSync(join(dir, 'throw'), what);
+    return gone;
+  }
+  /** A bot that saved its account, and whose messages of the start are out: the one of a crash is then not behind them in the queue. */
+  async function saved(): Promise<OnDisk> {
+    account();
+    await start(env, THROW_ON_ASK);
+    expect((await api('/api/control', { lab: false }))[0]).toBe(200); // this saves
+    await until(() => /^SENT NEONFX bot started/m.test(output));
+    return onDisk();
+  }
+  /**
+   * After a crash: what was in the folder is still there as it was, and only the memory of the bot
+   * is added, aside. Only the log (the owner says what happened) and the lock (given back) changed.
+   */
+  function onlyAside(before: Record<string, string>): void {
+    const after = files();
+    expect(Object.keys(after).filter((n) => !(n in before))).toEqual([expect.stringMatching(/^neonfx-state\.crash-[0-9a-f]{12}\.json$/)]);
+    for (const n of Object.keys(before)) if (!/^neonfx\.log$|^neonfx-state\.lock-\d+$/.test(n)) expect([n, after[n]]).toEqual([n, before[n]]);
+    expect(existsSync(path(MARKET))).toBe(false);
+    const locks = Object.keys(after).filter((n) => /^neonfx-state\.lock-\d+$/.test(n));
+    expect([locks.length, (JSON.parse(read(locks[0])) as { given?: string }).given]).toEqual([1, expect.any(String)]);
+  }
+  /** The next start goes on from the last good save: the same account, from the state file itself. */
+  async function nextStartFrom(last: OnDisk): Promise<void> {
+    output = '';
+    const s = await start(env);
+    expect([s.account.balance, s.account.trades, s.positions.map((p) => p.id)]).toEqual([last.account.balance, last.account.history.length, last.account.positions.map((p) => p.id)]);
+    expect([check(s, 'save').state === 'fail', output.includes('No saved state'), output.includes('Restored from')]).toEqual([false, false, false]);
+    await stop('SIGTERM');
+  }
+
+  it.each([
+    ['null', 'null', 'null', 'null'],
+    ['undefined', 'undefined', 'undefined', 'undefined'],
+    ['a string', 'string', 'tekst', 'tekst'],
+    ['a number', 'number', '123', '123'],
+    ['an Error', 'error', 'Error: a crash made by the test', 'a crash made by the test'],
+  ])('when %s is thrown: the crash handler goes all the way, saves nothing, stops with exit code 1, and the next start uses the last good save', async (_name, what, logged, told) => {
+    const last = await saved();
+    const before = files();
+    expect(await thrown(what)).toBe(1);
+    expect(output).toMatch(new RegExp(`\\[ERR\\] Crash: ${logged}$`, 'm'));
+    expect(output).toMatch(/\[ERR\] What was in memory is kept as neonfx-state\.crash-[0-9a-f]{12}\.json and is not used/);
+    expect(output).toMatch(new RegExp(`^SENT NEONFX bot CRASHED: ${told}\\. It will restart if run under Docker or a service manager\\.$`, 'm'));
+    onlyAside(before);
+    await nextStartFrom(last);
+  });
+
+  it('when the log line of the crash itself fails: the crash handler still goes all the way', async () => {
+    const last = await saved();
+    const before = files();
+    expect(await thrown('log-fails')).toBe(1);
+    // The line could not be written; everything after it was still done.
+    expect([output.includes('THROWS log-fails'), output.includes('[ERR] Crash: ')]).toEqual([true, false]);
+    expect(output).toMatch(/\[ERR\] What was in memory is kept as neonfx-state\.crash-[0-9a-f]{12}\.json and is not used/);
+    expect(output).toMatch(/^SENT NEONFX bot CRASHED: a crash made by the test\. It will restart/m);
+    onlyAside(before);
+    await nextStartFrom(last);
+  });
+
+  it('a second error while it stops after a crash: it is said, and nothing of the crash handling is done twice', async () => {
+    const last = await saved();
+    const before = files();
+    expect(await thrown('twice')).toBe(1);
+    expect(output).toMatch(/\[ERR\] Crash: Error: the first error$/m);
+    expect(output).toMatch(/\[ERR\] Another error while the bot stops after a crash: Error: the second error$/m);
+    expect(output.match(/^SENT NEONFX bot CRASHED: .*$/gm)).toEqual(['SENT NEONFX bot CRASHED: the first error. It will restart if run under Docker or a service manager.']);
+    expect(output.match(/What was in memory is kept as/g)).toHaveLength(1);
+    onlyAside(before);
+    await nextStartFrom(last);
+  });
+
+  it('null thrown after another bot took its folder over: no file of the new owner changes, and nothing is added', async () => {
+    await saved();
+    // Another bot takes the folder over (a newer lock) and saves its own state. This one has not looked since.
+    writeFileSync(path('neonfx-state.lock-2'), '{}');
+    writeFileSync(path('neonfx-state.json'), JSON.stringify({ ...(JSON.parse(read('neonfx-state.json')) as object), savedAt: Date.now() }));
+    const before = files();
+    expect(await thrown('null')).toBe(1);
+    expect(output).toMatch(/\[ERR\] Crash: null$/m);
+    expect(files()).toEqual(before);
+    expect(output).not.toMatch(/What was in memory is kept as|unsaved/);
   });
 
   it('without a crash, saving goes on as before: the round of saves writes the state, and a stop saves the state and the market', async () => {
