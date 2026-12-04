@@ -215,6 +215,12 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   er geen echte fout maar `null`, een tekst of een getal wordt gegooid: de bot zet eerst vast dat
   hij gecrasht is, en elke stap daarna (logregel, kopie apart, map teruggeven, bericht) loopt los
   van de andere. Mislukt er een, dan gaan de rest en het stoppen met exitcode 1 gewoon door.
+  Wat de bot over zo'n fout zegt, is begrensd (een stack tot 8.000 tekens, de rest tot 1.000) en
+  bevat geen geheimen: zijn eigen tokens, webhook-adressen en het terminaltoken worden overal
+  vervangen door `[redacted]`, net als wat op een geheim lijkt (`token=…`, `Authorization: Bearer
+  …`, een veld `password`). Van een gegooid object krijgt het bericht aan de eigenaar, dat via
+  Telegram, Discord, Slack, ntfy of een webhook gaat, nooit de inhoud: alleen dát het een object was.
+  Lukt het maskeren niet, dan zegt de bot niets over de fout.
 * **Een bestand met de hand aanpassen:** stop de bot, pas het bestand aan en haal de velden `line`
   en `sum` weg. Verplaats daarna alle andere bestanden `neonfx-state*` naar een andere map. Doe je
   dat laatste niet, dan weet de bot niet welk bestand klopt en wacht hij op jou.
@@ -714,7 +720,12 @@ no save that was still to be made or confirmed. A new cTrader token pair is only
 bot provably owns the folder. This holds for whatever is thrown, also `null`, a string or a number:
 the crash is marked first, before anything is read from what was thrown, and each step after it
 (the log line, the copy aside, giving the folder back, the message) runs on its own, so one that fails
-stops neither the others nor the exit with code 1.
+stops neither the others nor the exit with code 1. What is said about the error is bounded (a stack to 8,000
+characters, anything else to 1,000) and holds no secret: the bot's own tokens, webhook addresses and
+terminal token are replaced by `[redacted]` wherever they appear, and so is what looks like a secret
+(`token=…`, `Authorization: Bearer …`, a field named `password`). The message to the owner, which goes
+through an outside service, never holds the content of a thrown object, only that one was thrown.
+When masking fails, nothing of the error is said.
 
 ### How this is checked
 

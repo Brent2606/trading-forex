@@ -54,6 +54,7 @@ import { chooseLabData, fileDatasets } from './labData';
 import { stateProblem, stateSummary, type Saved } from './savedState';
 import { OwnedWrite } from './ownedWrite';
 import { soon, StateFile } from './stateFile';
+import { addSecret, isSecretName } from './redact';
 import { thrownText } from './thrown';
 import type { BotControl, BotStatus, CandleRow, EngineOp, EngineOpResult, LiveDump, MarketDump, NotesDump } from '../src/core/botTypes';
 
@@ -215,7 +216,14 @@ function saveCtraderTokens(t: Tokens): void {
   renameSync(tmp, CTRADER_TOKENS_FILE);
 }
 
+/**
+ * The settings that hold a secret: what the bot says about an error never holds their value (see
+ * redact). Also every other NEONFX_ setting whose name says it holds one.
+ */
+const SECRET_SETTINGS = ['NEONFX_TOKEN', 'NEONFX_OANDA_TOKEN', 'NEONFX_CTRADER_CLIENT_ID', 'NEONFX_CTRADER_CLIENT_SECRET', 'NEONFX_CTRADER_ACCESS_TOKEN', 'NEONFX_CTRADER_REFRESH_TOKEN', 'NEONFX_TELEGRAM_TOKEN', 'NEONFX_TELEGRAM_CHAT', 'NEONFX_DISCORD_WEBHOOK', 'NEONFX_SLACK_WEBHOOK', 'NEONFX_NTFY_URL', 'NEONFX_WEBHOOK'];
+
 async function main(): Promise<void> {
+  for (const [name, value] of Object.entries(env)) if (SECRET_SETTINGS.includes(name) || (name.startsWith('NEONFX_') && isSecretName(name.slice('NEONFX_'.length)))) addSecret(value);
   // What has to be kept is kept first; if even that fails the bot does not start.
   // One bot per data folder. One that stops without giving it back is waited for this long (see StateFile.own).
   const stateFile = new StateFile<Saved>(STATE_FILE, stateProblem, undefined, undefined, stateSummary, { wait: 20_000, beat: 1000, folders: ['history'] });
@@ -277,7 +285,12 @@ async function main(): Promise<void> {
     log,
     'If cTrader refuses the stored pair at the next start, authorise again',
   );
-  const keepTokens = (t: Tokens) => tokenFile.keep(t);
+  const keepTokens = (t: Tokens) => {
+    // A new pair is a secret like the first one (see redact). addSecret never throws.
+    addSecret(t.accessToken);
+    addSecret(t.refreshToken);
+    tokenFile.keep(t);
+  };
   const saveTokens = () => tokenFile.flush();
   /**
    * Why cTrader may not be used now ('' = it may). Like its token file, a cTrader session belongs to
@@ -298,6 +311,8 @@ async function main(): Promise<void> {
     if (!env.NEONFX_CTRADER_CLIENT_ID || !env.NEONFX_CTRADER_CLIENT_SECRET) throw new Error('Set both NEONFX_CTRADER_CLIENT_ID and NEONFX_CTRADER_CLIENT_SECRET');
     const tokens = loadCtraderTokens();
     if (!tokens) throw new Error('No cTrader tokens: set NEONFX_CTRADER_ACCESS_TOKEN and NEONFX_CTRADER_REFRESH_TOKEN');
+    addSecret(tokens.accessToken);
+    addSecret(tokens.refreshToken);
     log('Connecting to cTrader demo account: loading real price history (this takes a minute)...');
     const market = await CTraderMarket.create({
       clientId: env.NEONFX_CTRADER_CLIENT_ID,
@@ -946,6 +961,7 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
 <h2>Log</h2><pre>${escapeHtml(s.log.slice().reverse().join('\n'))}</pre></body></html>`;
   };
   const access = loadOrCreateToken(DATA, env.NEONFX_TOKEN, () => stateFile.mayWrite());
+  addSecret(access.token);
   if (access.problem) log(access.problem, 'err');
   /** Does what the terminal asks, all of it or nothing, and says which. */
   const control = (c: BotControl): { ok: true } | { ok: false; error: string } => {
@@ -1134,7 +1150,9 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
    *
    * What was thrown can be anything, also null or undefined, so nothing is read from it before the
    * flag is set. Each step after it runs on its own: one that fails, such as the log line itself,
-   * stops neither the others nor the stop with exit code 1.
+   * stops neither the others nor the stop with exit code 1. What is said about it is bounded and
+   * has its secrets masked; the owner, whose message goes to an outside service, never gets the
+   * content of a thrown object (see thrownText).
    */
   const step = (f: () => void) => {
     try {
@@ -1145,9 +1163,9 @@ ${s.marketOpen ? '' : `<div style="color:#ffc23d">${escapeHtml(feed.closedReason
   };
   process.on('uncaughtException', (e: unknown) => {
     // A second error while it stops: it is said, and the bot stops as the first one said.
-    if (crashed) return step(() => log(`Another error while the bot stops after a crash: ${thrownText(e, true)}`, 'err'));
+    if (crashed) return step(() => log(`Another error while the bot stops after a crash: ${thrownText(e, 'log')}`, 'err'));
     crashed = true;
-    step(() => log(`Crash: ${thrownText(e, true)}`, 'err'));
+    step(() => log(`Crash: ${thrownText(e, 'log')}`, 'err'));
     step(keepCrashState);
     step(saveTokens);
     feed.hold = true;
