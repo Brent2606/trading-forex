@@ -484,17 +484,22 @@ export class StateFile<T extends Stored> {
       // The folders it needs, made here, in the claim, and nowhere else. A lock that was just made can't
       // be taken over before it has stood still for `wait`, so no other run can own the folder now (but
       // for a run that stands still for that long at this very spot, or a lock removed by hand). One
-      // more look comes right before each folder is made (see makeHistory), and one right after: a
-      // run that lost the folder at that very moment does nothing more, and removes nothing that it
-      // made, as the run that owns the folder now may use that name already. A run that takes the
-      // folder over makes them in its own claim, so a run that made one too late finds it there.
+      // more look comes right before each folder is made (see makeHistory), and one right after. A run
+      // that takes the folder over makes them in its own claim, so a run that made one too late finds
+      // it there.
       for (const folder of folders) {
         const why = makeHistory(join(dirname(this.file), folder), () => this.owns());
         if (why) this.unmadeWhy ||= why;
       }
-      // A newer lock is a lost claim. A folder that can't be looked at now is no answer either way: the
-      // next look at it (just below) goes on as for every claim.
-      if (folders.length && this.owns() === 'no') return this.ousted;
+      // The look right after: only 'yes' lets the claim go on. A newer lock is a lost claim, and a folder
+      // that can't be looked at proves nothing. Either way the run stops here, for good: it removes no
+      // old lock, starts no beat, gives nothing back (see beat and release), and removes nothing that it
+      // made, as the run that owns the folder now may use that name already.
+      if (folders.length) {
+        const now = this.owns();
+        if (now === 'no') return this.ousted;
+        if (now === 'unknown') return `This bot made its lock, but can't check right after that it still owns this data folder (${this.unsure}), so it does nothing: it does not trade, it does not save and it writes over nothing. Start it again once the folder can be read`;
+      }
       // What is left of earlier runs. Without effect on what is decided: only the newest counts.
       for (const old of this.locks()) {
         try {
@@ -518,8 +523,8 @@ export class StateFile<T extends Stored> {
    * whatever the clock says, so a clock that is set back or stands still can't hide it.
    */
   beat(): void {
-    // A lock that is not its own any more is never touched.
-    if (!this.lock || this.given || this.ousted) return;
+    // A lock that is not its own any more is never touched, nor one of a claim that did not go through.
+    if (!this.lock || this.given || this.ousted || this.refusedBy) return;
     try {
       // Only while this run provably still owns the folder: no beat when it does not, and none
       // when that can't be checked now (a folder that does not answer proves nothing).
@@ -559,7 +564,8 @@ export class StateFile<T extends Stored> {
     if (this.beating) clearInterval(this.beating);
     this.beating = null;
     try {
-      if (!this.lock || !this.owner()) return;
+      // A run whose claim did not go through never had the folder: it gives nothing back, also not its own lock.
+      if (!this.lock || this.refusedBy || !this.owner()) return;
     } catch {
       return;
     }

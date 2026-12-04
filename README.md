@@ -245,9 +245,11 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
     in zijn claim: direct na zijn eigen slot, met vlak ervoor en vlak erna nog een blik. Een slot dat
     net gemaakt is, mag 20 s lang door geen andere bot worden overgenomen. Nergens anders, ook niet
     tijdens het draaien, maakt de bot hem nog. Elke bot die de map overneemt, maakt hem dus meteen
-    in zijn eigen claim; een oude bot die te laat is, vindt hem er al en verandert niets. Ziet een
-    bot direct na het maken dat hij de map kwijt is, dan doet hij niets meer en verwijdert hij ook
-    niets. Een andere of geweigerde bot maakt of verandert daar niets. Vóór de claim maakt de bot
+    in zijn eigen claim; een oude bot die te laat is, vindt hem er al en verandert niets. Alleen als
+    de blik direct na het maken bewijst dat de map nog van hem is, gaat de claim door. Is de map dan
+    van een ander, of kan hij dat niet nagaan, dan stopt de bot: hij verwijdert geen oude sloten,
+    start geen hartslag en geen broker, geeft niets terug, schrijft niets en verwijdert ook niets wat
+    hij maakte. Hij staat op pauze tot hij opnieuw gestart wordt. Een andere of geweigerde bot maakt of verandert daar niets. Vóór de claim maakt de bot
     alleen de datamap zelf, en alleen als die nog niet bestaat. Is `history` er niet of niet te
     lezen, dan zegt de bot dat; het lab werkt dan zonder eigen koersbestanden.
   * **Een slot telt alleen voor de run die het maakte.** Wordt een slot met de hand verwijderd en
@@ -679,8 +681,10 @@ in the claim itself and nowhere else (`Ownership.folders`, `StateFile.own`, `mak
 `bot/history.ts`): right after the run made its lock, after one more look that says 'yes', and with
 one more look right after. A lock that was just made can't be taken over before it has stood still
 for 20 s, so no other bot can own the folder at that moment, but for one that stands still for that
-long at that very spot, or a lock removed by hand. A run that finds it lost the folder at the look
-right after does nothing more and removes nothing. Each run that takes the folder over makes the
+long at that very spot, or a lock removed by hand. Only a 'yes' at the look right after lets the claim
+go on: on 'no' (taken over) and on 'unknown' (the folder can't be looked at) the claim stops for good.
+The run then removes no old lock, starts no beat (`beat` and `release` do nothing for a run whose
+claim did not go through), opens no broker, writes nothing, and removes nothing that it made. Each run that takes the folder over makes the
 folder in its own claim, so a run that is too late finds it there (`EEXIST`) and changes nothing.
 
 The heartbeat (`StateFile.beat`) first looks whether this run still owns the folder, and skips the
