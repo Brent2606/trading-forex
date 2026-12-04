@@ -103,7 +103,11 @@ const ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(
  * As ON_ASK, and a file throw makes the bot throw what it says, in a place where nothing catches it:
  * null, undefined, string ('tekst'), number (123) or error (an Error). Or twice: an Error, and a
  * second one right after, while the crash handler is still busy. Or log-fails: an Error, and the
- * log line of the crash then fails itself.
+ * log line of the crash then fails itself. Or one with made-up secrets in it: secret-object (an
+ * object with secret fields, also nested and in an array), secret-error (an Error with secrets in
+ * its message), env-secret (an Error with the value of NEONFX_CTRADER_CLIENT_SECRET in it). Or
+ * huge-error (an Error with a message of 3 MB), or redact-fails (masking can't work any more: an
+ * Error with a secret in it).
  */
 const THROW_ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(ON_ASK.slice('data:text/javascript,'.length))}
   import { readFileSync } from 'node:fs';
@@ -123,6 +127,16 @@ const THROW_ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComp
         console.log = real;
         throw new Error('the log line itself fails');
       };
+    }
+    // Made-up secrets, built from parts: the text of this shim is in every stack, so no secret may be in it whole.
+    const S = (n) => ['SECRET', n, 'abcdefgh'].join('-');
+    if (what === 'secret-object') throw { code: 'E_PROBE', harmless: 'visible-harmless-value', accessToken: S('A1'), refresh_token: S('R1'), nested: { password: S('P1'), list: [{ API_KEY: S('K1') }, { 'api-key': S('K2') }] }, Authorization: 'Bearer ' + S('B1') };
+    if (what === 'secret-error') throw new Error('request failed: access_token=' + S('E1') + '&x=1, Authorization: Bearer ' + S('E2'));
+    if (what === 'env-secret') throw new Error('cTrader said no to ' + process.env.NEONFX_CTRADER_CLIENT_SECRET);
+    if (what === 'huge-error') throw new Error('H'.repeat(3000000));
+    if (what === 'redact-fails') {
+      String.prototype.replace = () => { throw new Error('replace fails in this test'); };
+      throw new Error('token=' + S('F1'));
     }
     const values = { null: null, undefined: undefined, string: 'tekst', number: 123 };
     throw what in values ? values[what] : new Error('a crash made by the test');
@@ -1656,6 +1670,86 @@ describe('a crash saves nothing of what is in memory', () => {
     expect(output).toMatch(/\[ERR\] Crash: null$/m);
     expect(files()).toEqual(before);
     expect(output).not.toMatch(/What was in memory is kept as|unsaved/);
+  });
+
+  /** No made-up secret anywhere: not on the bot's own output, not in its messages to the owner (also there), not in any file in its data folder. */
+  function noSecret(): void {
+    expect(output).not.toMatch(/SECRET-[A-Z0-9]+-abcdefgh/);
+    for (const n of readdirSync(path(''))) {
+      if (!statSync(path(n)).isFile()) continue;
+      expect([n, /SECRET-[A-Z0-9]+-abcdefgh/.test(readFileSync(path(n), 'latin1'))]).toEqual([n, false]);
+    }
+  }
+  const lineOf = (start: string) => output.split('\n').find((l) => l.includes(start)) ?? '';
+
+  it('an object with secrets in it is thrown: the log masks them, the owner hears nothing of its content, and nothing else changes', async () => {
+    const last = await saved();
+    const before = files();
+    expect(await thrown('secret-object')).toBe(1);
+    const said = lineOf('[ERR] Crash: ');
+    expect(said).toMatch(/\[ERR\] Crash: a thrown object: \{"code":"E_PROBE","harmless":"visible-harmless-value","accessToken":"\[redacted\]","refresh_token":"\[redacted\]","nested":\{"password":"\[redacted\]","list":\[\{"API_KEY":"\[redacted\]"\},\{"api-key":"\[redacted\]"\}\]\},"Authorization":"\[redacted\]"\}$/);
+    expect(output).toMatch(/^SENT NEONFX bot CRASHED: a thrown object \(code E_PROBE\)\. It will restart if run under Docker or a service manager\.$/m);
+    noSecret();
+    onlyAside(before);
+    await nextStartFrom(last);
+  });
+
+  it('an Error with secrets in its message: masked in the log and in the message to the owner', async () => {
+    const last = await saved();
+    const before = files();
+    expect(await thrown('secret-error')).toBe(1);
+    expect(lineOf('[ERR] Crash: ')).toMatch(/\[ERR\] Crash: Error: request failed: access_token=\[redacted\]&x=1, Authorization: \[redacted\]$/);
+    expect(output).toMatch(/^SENT NEONFX bot CRASHED: request failed: access_token=\[redacted\]&x=1, Authorization: \[redacted\]\. It will restart/m);
+    noSecret();
+    onlyAside(before);
+    await nextStartFrom(last);
+  });
+
+  it('an Error with a secret setting of the bot in it: that value is masked, also without a name in front of it', async () => {
+    account();
+    // Only part of the cTrader settings: the bot waits for cTrader, and connects to nothing.
+    await start({ ...env, NEONFX_CTRADER_CLIENT_SECRET: ['SECRET', 'ENV1', 'abcdefgh'].join('-') }, THROW_ON_ASK);
+    expect(await thrown('env-secret')).toBe(1);
+    expect(lineOf('[ERR] Crash: ')).toMatch(/\[ERR\] Crash: Error: cTrader said no to \[redacted\]$/);
+    noSecret();
+  });
+
+  it('an Error with a message of 3 MB: what is said of it is cut off, in the log and for the owner', async () => {
+    const last = await saved();
+    const before = files();
+    expect(await thrown('huge-error')).toBe(1);
+    const said = lineOf('[ERR] Crash: ');
+    expect(said.slice(said.indexOf('Crash: ') + 'Crash: '.length)).toMatch(/^Error: H{7980,}… \[truncated\]$/);
+    expect(said.length).toBeLessThan(8100);
+    const log = read('neonfx.log').split('\n');
+    expect(Math.max(...log.map((l) => l.length))).toBeLessThan(8100);
+    const sent = lineOf('SENT NEONFX bot CRASHED: ');
+    expect(sent).toMatch(/^SENT NEONFX bot CRASHED: H{980,}… \[truncated\]\. It will restart/);
+    expect(sent.length).toBeLessThan(1100);
+    onlyAside(before);
+    await nextStartFrom(last);
+  });
+
+  it('when masking itself fails: nothing of the error is said, and the crash handler still goes all the way', async () => {
+    const last = await saved();
+    const before = files();
+    expect(await thrown('redact-fails')).toBe(1);
+    expect(output).toMatch(/\[ERR\] Crash: an error that can not be described safely$/m);
+    expect(output).toMatch(/\[ERR\] What was in memory is kept as neonfx-state\.crash-[0-9a-f]{12}\.json and is not used/);
+    noSecret();
+    onlyAside(before);
+    await nextStartFrom(last);
+  });
+
+  it('an object with secrets thrown after another bot took its folder over: no file of the new owner changes, and no secret is said', async () => {
+    await saved();
+    writeFileSync(path('neonfx-state.lock-2'), '{}');
+    writeFileSync(path('neonfx-state.json'), JSON.stringify({ ...(JSON.parse(read('neonfx-state.json')) as object), savedAt: Date.now() }));
+    const before = files();
+    expect(await thrown('secret-object')).toBe(1);
+    expect(files()).toEqual(before);
+    expect(lineOf('[ERR] Crash: ')).toContain('"accessToken":"[redacted]"');
+    noSecret();
   });
 
   it('without a crash, saving goes on as before: the round of saves writes the state, and a stop saves the state and the market', async () => {
