@@ -704,13 +704,13 @@ describe('G-01: any blank space between a name, its separator and its value', ()
   const NAMES = ['auth', 'session', 'webhook', 'pin', 'key', 'otp', 'jwt', 'sig', 'pwd', 'pass', 'token', 'secret', 'password', 'cookie', 'signature', 'credentials'];
   /** White space that is no space, no tab and no line end. */
   const BLANKS: [string, string][] = [
-    ['a non-breaking space', ' '],
+    ['a non-breaking space', '\u00a0'],
     ['a vertical tab', '\v'],
     ['a form feed', '\f'],
-    ['an ideographic space', '　'],
-    ['a thin space', ' '],
-    ['a narrow non-breaking space', ' '],
-    ['a space, a non-breaking space and a tab', '  \t'],
+    ['an ideographic space', '\u3000'],
+    ['a thin space', '\u2009'],
+    ['a narrow non-breaking space', '\u202f'],
+    ['a space, a non-breaking space and a tab', ' \u00a0\t'],
   ];
   const FORMS: [string, (name: string, blank: string) => string][] = [
     ['after =', (n, b) => `${n}=${b}${V}`],
@@ -735,8 +735,8 @@ describe('G-01: any blank space between a name, its separator and its value', ()
 
   /** The ends of a line that are no \n and no \r. */
   const ENDS: [string, string][] = [
-    ['a line separator (U+2028)', ' '],
-    ['a paragraph separator (U+2029)', ' '],
+    ['a line separator (U+2028)', '\u2028'],
+    ['a paragraph separator (U+2029)', '\u2029'],
   ];
   for (const [end, e] of ENDS) {
     it.each(NAMES)(`%s, ${end} between the separator and the value`, (name) => {
@@ -747,31 +747,31 @@ describe('G-01: any blank space between a name, its separator and its value', ()
   }
 
   it.each(NAMES)('%s, a line end between the name and its separator', (name) => {
-    for (const text of [`${name}\n= ${V}`, `${name}\n: ${V} AND MORE`, `"${name}"\r\n  : "${V} AND MORE"`, `${name}\n\n=\n${V} AND MORE`, `${name} : ${V} AND MORE`]) {
+    for (const text of [`${name}\n= ${V}`, `${name}\n: ${V} AND MORE`, `"${name}"\r\n  : "${V} AND MORE"`, `${name}\n\n=\n${V} AND MORE`, `${name}\u2028:\u00a0${V} AND MORE`]) {
       for (const t of said(text)) expect([text, t.includes(V) || t.includes('AND MORE')]).toEqual([text, false]);
     }
   });
 
   it('what is around the value stays as it was', () => {
-    expect(redactText('token= abc def')).toBe('token= [redacted] def');
-    expect(redactText('token : abc def, more')).toBe('token : [redacted], more');
-    expect(redactText('{"token" : "abc def"}')).toBe('{"token" : "[redacted]"}');
+    expect(redactText('token=\u00a0abc def')).toBe('token=\u00a0[redacted] def');
+    expect(redactText('token\u00a0: abc def, more')).toBe('token\u00a0: [redacted], more');
+    expect(redactText('{"token"\u00a0:\u00a0"abc def"}')).toBe('{"token"\u00a0:\u00a0"[redacted]"}');
     expect(redactText('token\n= abc def')).toBe('token\n= [redacted] def');
-    expect(redactText('token= abc def\nnext line')).toBe('token= [redacted]\nnext line');
+    expect(redactText('token=\u2028abc def\nnext line')).toBe('token=\u2028[redacted]\nnext line');
     // A line that ends with a secret name, and the next one starts with a separator: taken for a value.
     expect(redactText('Refreshing the token\n==========\nnext line')).toBe('Refreshing the token\n=[redacted]\nnext line');
   });
 
-  it.each(['author: Jane Doe', 'signal = SIGTERM', 'monkey\n= banana', 'keyboard : us', 'Refreshing the page\n==========', 'spinning : yes', 'Error: something failed \n    at f (x.js:1:2)'])('left as it is: %j', (text) => {
+  it.each(['author:\u00a0Jane Doe', 'signal\u00a0=\u00a0SIGTERM', 'monkey\n= banana', 'keyboard\u2028: us', 'Refreshing the page\n==========', 'spinning\u00a0: yes', 'Error: something failed\u00a0\n    at f (x.js:1:2)'])('left as it is: %j', (text) => {
     expect(redactText(text)).toBe(text);
     expect(thrownText(new Error(text))).toBe(text);
   });
 
   it('many names, each with much blank space and no separator after it: still quick', () => {
     const t0 = performance.now();
-    const text = `key${'  \n'.repeat(300)}`.repeat(100);
+    const text = `key${' \u00a0\n'.repeat(300)}`.repeat(100);
     expect(redactText(text)).toBe(text);
-    expect(redactText(`token =${' '.repeat(100_000)}`)).toBe(`token =${' '.repeat(100_000)}`);
+    expect(redactText(`token\u00a0=${'\u00a0'.repeat(100_000)}`)).toBe(`token\u00a0=${'\u00a0'.repeat(100_000)}`);
     expect(performance.now() - t0).toBeLessThan(500);
   });
 });
@@ -830,9 +830,9 @@ describe('G-02: what was masked before is not said now', () => {
     // In escaped quotes, in capitals, and with blank space of any kind before its separator.
     expect(redactText('token:\n  x \\"api_key\\":\n  \\"abc\\"')).toBe('token:\n  [redacted]\n  [redacted]');
     expect(redactText('token:\n  x API_KEY =\n  abc def')).toBe('token:\n  [redacted]\n  [redacted]');
-    expect(redactText('token:\n  x Api-Key :\n  abc def')).toBe('token:\n  [redacted]\n  [redacted]');
+    expect(redactText('token:\n  x Api-Key\u00a0:\n  abc def')).toBe('token:\n  [redacted]\n  [redacted]');
     for (const second of NAMES) {
-      for (const text of [`token:\n  x \\"${second}\\":\n  \\"${V} AND MORE\\"`, `token:\n  x ${second.toUpperCase()} =\n  ${V} AND MORE`, `session: x ${second} =\n\n  ${V} AND MORE`]) {
+      for (const text of [`token:\n  x \\"${second}\\":\n  \\"${V} AND MORE\\"`, `token:\n  x ${second.toUpperCase()} =\n  ${V} AND MORE`, `session: x ${second}\u00a0=\n\n  ${V} AND MORE`]) {
         for (const t of said(text)) expect([text, t.includes(V) || t.includes('AND MORE')]).toEqual([text, false]);
       }
     }
@@ -863,8 +863,8 @@ describe('every secret name in a text is looked at where it stands', () => {
     const pick = <T>(a: T[]): T => a[Math.floor(rnd() * a.length)];
     const SECRET = ['auth', 'session', 'webhook', 'pin', 'key', 'otp', 'jwt', 'sig', 'pwd', 'pass', 'token', 'secret', 'password', 'cookie', 'signature', 'credentials', 'access_token', 'x-api-key', 'clientSecret', 'API_KEY'];
     const PLAIN = ['author', 'user', 'code', 'at', 'url', 'signal', 'name'];
-    const BLANK = ['', '', '', ' ', '\t', ' '];
-    const BEFORE = ['', '', '', '', ' ', ' ', '\n', '\n  '];
+    const BLANK = ['', '', '', ' ', '\t', '\u00a0'];
+    const BEFORE = ['', '', '', '', ' ', '\u00a0', '\n', '\n  '];
     const SEP = ['=', ':', '=', ':', '%3D', '%3A'];
     const wrap = (n: string) => pick([n, n, n, `"${n}"`, `'${n}'`, `\\"${n}\\"`]);
     let failed = 0;
@@ -884,13 +884,13 @@ describe('every secret name in a text is looked at where it stands', () => {
         const blank = pick(BLANK);
         // A value with spaces and no quotes only after a colon, and then it ends its part.
         const kind = pick(sep === ':' || sep === '%3A' ? ['word', 'quoted', 'phrase', 'later', 'empty'] : ['word', 'quoted', 'later', 'empty']);
-        if (kind === 'word') text += `${name}${sep}${blank}${secret()}${pick([' ', ' ', '\n', '\n  ', ', ', '; ', '\r\n', '\t', '  '])}`;
+        if (kind === 'word') text += `${name}${sep}${blank}${secret()}${pick([' ', ' ', '\n', '\n  ', ', ', '; ', '\r\n', '\t', ' \u00a0'])}`;
         if (kind === 'quoted') {
           const quote = pick(['"', "'", '\\"']);
           text += `${name}${sep}${blank}${quote}${secret()} ${secret()}${quote}${pick([' ', '\n', ', ', '; ', '\r\n'])}`;
         }
         if (kind === 'phrase') text += `${name}${sep}${blank}${secret()} ${secret()} ${secret()}${pick(['\n', ', ', '; ', '\r\n'])}`;
-        if (kind === 'later') text += `${name}${sep}${pick(['', ' '])}${pick(['\n', '\r\n', '\n\n', '\n  ', ' ', '\r'])}${secret()} ${secret()}${pick(['\n', '\r\n'])}`;
+        if (kind === 'later') text += `${name}${sep}${pick(['', ' '])}${pick(['\n', '\r\n', '\n\n', '\n  ', '\u2028', '\r'])}${secret()} ${secret()}${pick(['\n', '\r\n'])}`;
         // No value: the next name, on this line or the next, is then taken for it.
         if (kind === 'empty') text += `${name}${sep}${blank}${pick([' ', ' ', '\n', ', '])}`;
       }
@@ -929,5 +929,200 @@ describe('every secret name in a text is looked at where it stands', () => {
     expect(performance.now() - t1).toBeLessThan(2500);
     // After = a value is one word: what comes after that word is no part of it.
     expect(redactText(`pin=key=${V} and more`)).toBe('pin=[redacted] and more');
+  });
+});
+
+describe('H-02: a Bearer or Basic credential is masked, also when its word ends a value that is masked', () => {
+  /** Made up for these tests: a credential as the Bearer and Basic pattern takes it (8 or more of a-z, 0-9 and ._~+/=-). */
+  const T = 'MY_TOKEN-abcdefgh';
+  const NB = '\u00a0';
+  /** What is said of a text: masked, and in each description of an error with it. */
+  const said = (text: string) => [redactText(text), thrownText(new Error(text)), thrownText(new Error(text), 'log'), thrownText(text), thrownText(text, 'log'), thrownText({ note: text, list: [text] }, 'log')];
+
+  it.each([
+    ['auth: try Bearer, the token on the next line', `auth: try Bearer\n${T}`],
+    ['key : use Basic, the credential on the next line', `key : use Basic\n${T}`],
+    ['a non-breaking space before the colon', `key${NB}: use Basic\n${T}`],
+    ['a non-breaking space after the colon', `auth:${NB}try Bearer\n${T}`],
+    ['pin=session:try Bearer, the token on the next line', `pin=session:try Bearer\n${T}`],
+    ['the word after =', `pin=Bearer\n${T}`],
+    ['Authorization: Bearer TOKEN', `Authorization: Bearer ${T}`],
+    ['Authorization: Basic TOKEN', `Authorization: Basic ${T}`],
+    ['Authorization: Bearer, the token on the next line', `Authorization: Bearer\n${T}`],
+    ['in double quotes', `"auth": "try Bearer\n${T}"`],
+    ['in single quotes', `'auth': 'use Basic\n${T}'`],
+    ['in escaped quotes', `\\"auth\\":\\"try Bearer\n${T}\\"`],
+    ['in double quotes that are not closed, blank space after the word', `"token":"abc Bearer  \n${T}`],
+    ['the value on a later line ends with the word', `token:\n  use Bearer\n${T}`],
+    ['nested names', `token: session: key: use Bearer\n${T}`],
+    ['a name inside a value after =', `api_key=x%3Fauth%3Dtry Bearer\n${T}`],
+    ['in the middle of a value that is masked anyway', `password: my Bearer ${T} and more`],
+    ['in the middle of a quoted value', `"token": "abc Bearer ${T} def"`],
+    ['blank space after the word', `auth: try Bearer   \n${T}`],
+    ['a Windows line end', `auth: try Bearer\r\n${T}`],
+    ['a carriage return', `auth: try Bearer\r${T}`],
+    ['a line separator (U+2028)', `auth: try Bearer\u2028${T}`],
+    ['a non-breaking space and a line end', `auth: try Bearer${NB}\n${T}`],
+    ['in lower case', `auth: try bearer\n${T}`],
+    ['in capitals', `AUTH: TRY BASIC\n${T}`],
+    ['a stack: the message line ends with the word', `Error: request failed, auth: try Bearer\n${T}\n    at connect (file.js:10:5)`],
+  ])('%s: the credential is said nowhere', (_, text) => {
+    for (const t of said(text)) expect([text, t.includes(T)]).toEqual([text, false]);
+  });
+
+  it('what is said: the value and the credential, each masked; the usual forms as before', () => {
+    expect(redactText(`auth: try Bearer\n${T}\nnext line`)).toBe('auth: [redacted] [redacted]\nnext line');
+    expect(redactText(`key : use Basic\n${T}`)).toBe('key : [redacted] [redacted]');
+    expect(redactText(`pin=session:try Bearer\n${T}`)).toBe('pin=[redacted] [redacted]');
+    // As before.
+    expect(redactText(`Authorization: Bearer ${T}`)).toBe('Authorization: [redacted]');
+    expect(redactText(`Authorization: Bearer\n${T}`)).toBe('Authorization: [redacted]');
+    expect(redactText(`Authorization: Basic ${T}, more`)).toBe('Authorization: [redacted], more');
+    expect(redactText(`token=Bearer ${T}&x=1`)).toBe('token=[redacted]&x=1');
+    expect(redactText(`"token":"Bearer ${T}"`)).toBe('"token":"[redacted]"');
+    expect(redactText(`request failed: Bearer ${T} was refused`)).toBe('request failed: Bearer [redacted] was refused');
+    expect(redactText(`Bearer\t${T}`)).toBe('Bearer [redacted]');
+    // A word after it that is too short for a credential: as before.
+    expect(redactText('Basic auth is off')).toBe('Basic auth is off');
+    expect(redactText('auth: use Bearer\nnext')).toBe('auth: [redacted]\nnext');
+  });
+
+  it('after a colon, a credential is a value as any other: what follows it in its part is masked too', () => {
+    expect(redactText(`clientSecret: Bearer ${T} and the rest, more`)).toBe('clientSecret: [redacted], more');
+    expect(redactText(`clientSecret:${NB}Bearer ${T} and the rest\nnext`)).toBe(`clientSecret:${NB}[redacted]\nnext`);
+    expect(redactText(`Authorization: Basic ${T} more words`)).toBe('Authorization: [redacted]');
+    // Over a line end the credential is masked, and what follows it on its line stays as before.
+    expect(redactText(`Authorization: Bearer\n${T} more words`)).toBe('Authorization: [redacted] more words');
+    // After = a value is one word, also a credential.
+    expect(redactText(`token=Bearer ${T} more words`)).toBe('token=[redacted] more words');
+  });
+
+  it('a credential that ends with the word of the next one: both are masked', () => {
+    expect(redactText(`Basic ${T}/bearer ${T}2`)).toBe('Basic [redacted] [redacted]');
+    expect(redactText(`x: Basic ${T}/bearer ${T}2`)).toBe('x: Basic [redacted] [redacted]');
+    for (const t of said(`"password":"BASIC\n\n${T}/bearer ${T}9 x`)) expect(t).not.toContain('MY_TOKEN');
+  });
+
+  /** How far past its limit a text is looked at (MARGIN in bot/thrown.ts). */
+  const MARGIN = 256;
+  const saidAt = (text: string, limit: number): string[] => {
+    if (limit === TEXT_LIMIT) return [thrownText(text), thrownText(text, 'log'), thrownText(new Error(text))];
+    const e = new Error('short');
+    e.stack = text;
+    return [thrownText(e, 'log')];
+  };
+
+  it.each([TEXT_LIMIT, STACK_LIMIT])('a long text, cut at any place around the word and its credential: nothing of the credential is said (%i are said)', (limit) => {
+    for (const shape of [`auth: try Bearer\n${T}`, `pin=session:try Bearer\n${T}`, `key${NB}: use Basic\n${T}`, `Authorization: Bearer\n${T}`]) {
+      for (let at = limit - 60; at <= limit + MARGIN + 20; at++) {
+        const text = `${'x'.repeat(at)} ${shape} ${'z'.repeat(2000)}`;
+        for (const t of saidAt(text, limit)) {
+          expect([at, t.includes('MY_T')]).toEqual([at, false]);
+          expect(t.length).toBeLessThanOrEqual(limit);
+        }
+      }
+    }
+  }, 60_000);
+
+  it('twenty thousand made-up texts in which a value ends with Bearer or Basic and the credential follows it: no credential is ever said', () => {
+    let seed = 20261205;
+    const rnd = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32;
+    const pick = <T>(a: T[]): T => a[Math.floor(rnd() * a.length)];
+    const SECRET = ['auth', 'session', 'webhook', 'pin', 'key', 'otp', 'jwt', 'sig', 'pwd', 'pass', 'token', 'secret', 'password', 'cookie', 'signature', 'credentials', 'access_token', 'x-api-key', 'clientSecret', 'API_KEY', 'Authorization'];
+    const BLANK = ['', '', '', ' ', '\t', NB];
+    const BEFORE = ['', '', '', '', ' ', NB, '\n', '\n  '];
+    const SEP = ['=', ':', '=', ':', '%3D', '%3A'];
+    const WORD = ['Bearer', 'Basic', 'bearer', 'BASIC'];
+    /** What stands between the word and its credential. */
+    const BETWEEN = [' ', ' ', '\n', '\r\n', '\n  ', '   \n', `${NB}\n`, '\t', '\r', '\u2028', '\n\n'];
+    const wrap = (n: string) => pick([n, n, n, `"${n}"`, `'${n}'`, `\\"${n}\\"`]);
+    let failed = 0;
+    let first = '';
+    for (let i = 0; i < 20_000; i++) {
+      let serial = 0;
+      // Every credential is Z, a number, Z and eight letters: nothing else in a text looks like that.
+      const credential = () => `Z${serial++}Zabcdefgh`;
+      let text = pick(['', 'Error: start failed\n', 'request failed: ']);
+      for (let n = 1 + Math.floor(rnd() * 4); n > 0; n--) {
+        const name = `${wrap(pick(SECRET))}${pick(BEFORE)}${pick(SEP)}${pick(BLANK)}`;
+        const word = pick(WORD);
+        const end = pick([' ', '\n', ', ', '; ', '\r\n']);
+        const kind = pick(['plain', 'quoted', 'later', 'inside', 'alone', 'chain']);
+        if (kind === 'plain') text += `${name}${pick(['try ', 'use ', ''])}${word}${pick(BETWEEN)}${credential()}${end}`;
+        if (kind === 'quoted') {
+          const quote = pick(['"', "'", '\\"']);
+          text += `${name}${quote}abc ${word}${pick(BETWEEN)}${credential()}${quote}${end}`;
+        }
+        if (kind === 'later') text += `${name}\n  use ${word}${pick(BETWEEN)}${credential()}\n`;
+        if (kind === 'inside') text += `${name}x ${word} ${credential()} y${end}`;
+        if (kind === 'alone') text += `${word}${pick(BETWEEN)}${credential()}${end}`;
+        if (kind === 'chain') text += `${name}${wrap(pick(SECRET))}${pick(SEP)}try ${word}${pick(BETWEEN)}${credential()}${end}`;
+      }
+      if (/Z\d+Z/.test(redactText(text)) || /Z\d+Z/.test(thrownText(text))) {
+        failed++;
+        first ||= text;
+      }
+    }
+    expect([failed, first]).toEqual([0, '']);
+  }, 60_000);
+});
+
+describe('H-06: a text whose lines do not end with \\n is read once', () => {
+  const LS = '\u2028';
+  const PS = '\u2029';
+  /** At most n characters: unit again and again, whole units only. */
+  const big = (unit: string, n: number) => unit.repeat(Math.floor(n / unit.length));
+  /** The fastest of five runs, in ms: what else the machine does counts least. A run that is far too slow ends the measuring. */
+  const time = (f: () => void): number => {
+    let best = Infinity;
+    for (let i = 0; i < 5; i++) {
+      const t0 = performance.now();
+      f();
+      best = Math.min(best, performance.now() - t0);
+      if (best > 2000) break;
+    }
+    return best;
+  };
+  /** Many names in one text, none of whose lines ends with \n (and two that do, as before). */
+  const FAMILIES: [string, (n: number) => string][] = [
+    ['carriage returns only', (n) => big('token=\rabc ', n)],
+    ['line separators (U+2028) only', (n) => big(`token=${LS}abc `, n)],
+    ['paragraph separators (U+2029) only', (n) => big(`token=${PS}abc `, n)],
+    ['the three mixed, after = and after :', (n) => big(`token=\rabc key:${LS}def pin=${PS}ghi `, n)],
+    ['a name without a value on each line', (n) => big('\rtoken=\r7_', n)],
+    ['quoted names, with %3d', (n) => big('token\\"%3d\r\t%3d', n)],
+    ['much blank space at the end of the one long line', (n) => `${big('token=\rabc ', n / 2)}${' '.repeat(n / 2)}`],
+    ['line feeds', (n) => big('token=\nabc ', n)],
+    ['Windows line ends', (n) => big('token=\r\nabc ', n)],
+  ];
+
+  it.each(FAMILIES)('%s: eight times as long takes about eight times as long, not sixty-four times', (_, make) => {
+    const small = make(64_000);
+    const large = make(512_000);
+    redactText(small); // once before measuring
+    const a = time(() => redactText(small));
+    const b = time(() => redactText(large));
+    // In step with the length this is about 8, and quadratic about 64; a slow or busy machine changes both alike.
+    expect([a, b, b / Math.max(a, 1) < 24]).toEqual([a, b, true]);
+    expect(b).toBeLessThan(1500);
+  }, 120_000);
+
+  it('the same is masked as before: a value on a later line up to the next \\n, and the blank space at its end stays', () => {
+    expect(redactText('token=\rabc token=\rdef')).toBe('token=\r[redacted]');
+    expect(redactText(`token=${LS}abc token=${LS}def`)).toBe(`token=${LS}[redacted]`);
+    expect(redactText(`token=${PS}abc def\nnext line`)).toBe(`token=${PS}[redacted]\nnext line`);
+    expect(redactText('\rtoken=\r7_\rtoken=\r7_')).toBe('\rtoken=\r[redacted]');
+    expect(redactText('token\\"%3d\r\t%3d')).toBe('token\\"%3d\r\t[redacted]');
+    expect(redactText(`token=\rabc key:${LS}def pin=${PS}ghi \nnext`)).toBe('token=\r[redacted] \nnext');
+    expect(redactText('token=\rabc   \t ')).toBe('token=\r[redacted]   \t ');
+    expect(redactText(`password:\r  one two   ${LS}  \nnext`)).toBe(`password:[redacted]   ${LS}  \nnext`);
+    expect(redactText('token:\r\r\r  value here  \r\nnext')).toBe('token:[redacted]  \r\nnext');
+    expect(redactText('token=\r\nabc def\r\nnext')).toBe('token=\r\n[redacted]\r\nnext');
+    // Many names, and the text cut where the bot cuts it: no value is said.
+    for (const [, make] of FAMILIES) {
+      const text = make(50_000);
+      expect(redactText(text)).not.toMatch(/abc|def|ghi|7_|%3d$/);
+      expect(thrownText(text, 'log')).not.toMatch(/abc|def|ghi|7_/);
+    }
   });
 });

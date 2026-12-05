@@ -112,7 +112,9 @@ const ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(
  * characters), so only its first 40 characters are looked at, after a value that is masked. Or
  * next-line: an Error with secrets on the line after their name. Or blank-space (a non-breaking
  * space between a name and its value), value-is-a-name (two names without a value and then a quoted
- * name with its value) or cr-in-value (a value with a carriage return in it, under a name).
+ * name with its value) or cr-in-value (a value with a carriage return in it, under a name). Or
+ * bearer-next-line, basic-blank-space and bearer-in-a-name: a value that ends with the word Bearer
+ * or Basic, and the credential on the line after it.
  */
 const THROW_ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(ON_ASK.slice('data:text/javascript,'.length))}
   import { readFileSync } from 'node:fs';
@@ -149,6 +151,9 @@ const THROW_ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComp
     if (what === 'blank-space') throw new Error('login failed, token=\\u00a0' + S('NB1'));
     if (what === 'value-is-a-name') throw new Error('pin= key= "token":"' + S('VN1') + '"');
     if (what === 'cr-in-value') throw new Error('token:\\n  "password": "abc\\r' + S('CR1') + '"');
+    if (what === 'bearer-next-line') throw new Error('request failed, auth: try Bearer\\n' + S('BR1'));
+    if (what === 'basic-blank-space') throw new Error('key' + String.fromCharCode(160) + ': use Basic\\n' + S('BS1'));
+    if (what === 'bearer-in-a-name') throw new Error('pin=session:try Bearer\\n' + S('BR2'));
     if (what === 'redact-fails') {
       String.prototype.replace = () => { throw new Error('replace fails in this test'); };
       throw new Error('token=' + S('F1'));
@@ -166,9 +171,10 @@ const THROW_ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComp
  * object (an object with secret fields), or redact-fails (masking can't work any more, and an Error
  * with a secret), next-line (a secret on the line after its name), or cut-secret (a long stack with
  * the value of NEONFX_CTRADER_CLIENT_SECRET right where the bot stops looking, so only its first 10
- * characters are looked at), blank-space (a non-breaking space between a name and its value) or
- * value-is-a-name (two names without a value and then a quoted name with its value). The secrets
- * are made up and built from parts, as in THROW_ON_ASK.
+ * characters are looked at), blank-space (a non-breaking space between a name and its value),
+ * value-is-a-name (two names without a value and then a quoted name with its value), or
+ * bearer-next-line and basic-blank-space (a value that ends with the word Bearer or Basic, and the
+ * credential on the line after it). The secrets are made up and built from parts, as in THROW_ON_ASK.
  */
 const START_FAILS = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
   import fs from 'node:fs';
@@ -189,6 +195,8 @@ const START_FAILS = `data:text/javascript,${encodeURIComponent(`${decodeURICompo
     if (kind === 'cut-secret') { const e = new Error('start failed'); e.stack = 'token=' + 'T'.repeat(700) + ' ' + 'x'.repeat(8000 + 256 - 707 - 10) + process.env.NEONFX_CTRADER_CLIENT_SECRET + ' ' + 'z'.repeat(2000); return e; }
     if (kind === 'blank-space') { const e = new Error('start failed'); e.stack = 'Error: start failed: token=\\u00a0' + S('NB1'); return e; }
     if (kind === 'value-is-a-name') { const e = new Error('start failed'); e.stack = 'Error: start failed: pin= key= "token":"' + S('VN1') + '"'; return e; }
+    if (kind === 'bearer-next-line') { const e = new Error('start failed'); e.stack = 'Error: start failed: auth: try Bearer\\n' + S('BR1') + '\\n    at connect (file.js:10:5)'; return e; }
+    if (kind === 'basic-blank-space') { const e = new Error('start failed'); e.stack = 'Error: start failed: key' + String.fromCharCode(160) + ': use Basic\\n' + S('BS1'); return e; }
     return new Error('unknown kind ' + kind);
   };
   if (route === 'main') {
@@ -1808,6 +1816,9 @@ describe('a crash saves nothing of what is in memory', () => {
     ['a non-breaking space between a name and its value', 'blank-space', 'login failed, token=\u00a0[redacted]'],
     ['two names without a value, and then a quoted name with its value', 'value-is-a-name', 'pin= [redacted] "[redacted]":"[redacted]"'],
     ['a value with a carriage return in it, under a name', 'cr-in-value', 'token:\n  [redacted]'],
+    ['a value that ends with Bearer, and the token on the next line', 'bearer-next-line', 'request failed, auth: [redacted] [redacted]'],
+    ['a non-breaking space, a value that ends with Basic, and the credential on the next line', 'basic-blank-space', 'key\u00a0: [redacted] [redacted]'],
+    ['a name inside a value that ends with Bearer, and the token on the next line', 'bearer-in-a-name', 'pin=[redacted] [redacted]'],
   ])('an Error with %s: masked in the log and in the message to the owner', async (_, what, said) => {
     const last = await saved();
     const before = files();
@@ -1871,6 +1882,8 @@ describe('a crash saves nothing of what is in memory', () => {
       ['cut-secret', /^.*\[ERR\] Fatal: token=\[redacted\] x{6000,}… \[truncated\]$/m],
       ['blank-space', /^.*\[ERR\] Fatal: Error: start failed: token=\u00a0\[redacted\]$/m],
       ['value-is-a-name', /^.*\[ERR\] Fatal: Error: start failed: pin= \[redacted\] "\[redacted\]":"\[redacted\]"$/m],
+      ['bearer-next-line', /^.*\[ERR\] Fatal: Error: start failed: auth: \[redacted\] \[redacted\]\n {4}at connect \(file\.js:10:5\)$/m],
+      ['basic-blank-space', /^.*\[ERR\] Fatal: Error: start failed: key\u00a0: \[redacted\] \[redacted\]$/m],
     ];
     for (const route of ['main', 'early']) {
       it.each(KINDS)(`${route === 'main' ? 'the start itself throws' : 'a timer throws while the start waits'}: %s`, async (kind, line) => {
