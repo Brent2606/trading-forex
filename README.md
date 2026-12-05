@@ -230,6 +230,10 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   Tussen een naam, het scheidingsteken en de waarde mag elke witruimte staan, ook een harde spatie.
   Elke geheime naam in een tekst wordt bekeken waar hij staat, ook binnen een waarde die al
   gemaskeerd is: wat de ene naam maskeert, verbergt dus nooit de waarde van een andere.
+  Eindigt een gemaskeerde waarde op het woord `Bearer` of `Basic`, dan wordt de credential erna ook
+  gemaskeerd, ook als die op de volgende regel staat. Na `:` loopt een Bearer- of Basic-waarde, net
+  als elke andere waarde, door tot het eind van haar deel. Een tekst waarvan de regels niet op `\n`
+  eindigen (alleen een carriage return, U+2028 of U+2029), wordt nog steeds in één keer gelezen.
 * **Een bestand met de hand aanpassen:** stop de bot, pas het bestand aan en haal de velden `line`
   en `sum` weg. Verplaats daarna alle andere bestanden `neonfx-state*` naar een andere map. Doe je
   dat laatste niet, dan weet de bot niet welk bestand klopt en wacht hij op jou.
@@ -742,7 +746,11 @@ value below it) is masked with that whole line. Of a long text only the first pa
 the last piece that was looked at is not said: a secret that was cut in two there does not come
 through as a half. Between a name, its separator and its value any white space may stand, also a
 non-breaking space. Every secret name in a text is looked at where it stands, also inside a value
-that is already masked: what one name masks never hides the value of another.
+that is already masked: what one name masks never hides the value of another. A masked value that
+ends with the word `Bearer` or `Basic` does not take the word away from its credential: that is
+masked too, also on the next line. After `:` a Bearer or Basic value runs to the end of its part, as
+any other value does. A text whose lines do not end with `\n` (a carriage return, U+2028 or U+2029
+only) is still read once.
 
 ### How this is checked
 
