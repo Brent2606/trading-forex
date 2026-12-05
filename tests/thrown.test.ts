@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { addSecret, isSecretName, REDACTED, redactText } from '../bot/redact';
+import { addSecret, isSecretName, REDACTED, redactText, withoutCutSecret } from '../bot/redact';
 import { STACK_LIMIT, TEXT_LIMIT, thrownText, TRUNCATED } from '../bot/thrown';
 
 /**
@@ -449,5 +449,238 @@ describe('A: every name that isSecretName takes for a secret, also in free text'
   it('isSecretName: the short names count as a word of a name, not as a part of a word', () => {
     for (const name of ['auth', 'x-auth', 'AUTH_HEADER', 'authKey', 'user_pin', 'PIN', 'otp.code', 'jwt', 'my-jwt', 'sig', 'api_sig', 'key', 'Key', 'pwd', 'pass', 'session_id', 'webhookUrl']) expect([name, isSecretName(name)]).toEqual([name, true]);
     for (const name of ['author', 'monkey', 'keyboard', 'spinning', 'pinned', 'passed', 'signal', 'sigma', 'design', 'jwtlib', 'code', 'message']) expect([name, isSecretName(name)]).toEqual([name, false]);
+  });
+});
+
+describe('F-01: of a text that was cut off, no part of a secret is said', () => {
+  /** How far past its limit a text is looked at (MARGIN in bot/thrown.ts). */
+  const MARGIN = 256;
+  /** Made up for these tests and built from parts. It starts with HELD: no other text here has a capital H in it. */
+  const held = (n: string, length = 90) => ['HELD', n, 'q7w3'.repeat(length)].join('-').slice(0, length);
+  /** What is said of `text`, each way that says at most `limit` of it. For the stack limit: as the stack of an Error, in the log. */
+  const saidAt = (text: string, limit: number): string[] => {
+    if (limit === TEXT_LIMIT) return [thrownText(text), thrownText(text, 'log'), thrownText(new Error(text))];
+    const e = new Error('short');
+    e.stack = text;
+    return [thrownText(e, 'log')];
+  };
+  /**
+   * A long text of which `limit + MARGIN` characters are looked at, with `secret` placed so that
+   * exactly `inside` of its characters are among them. First comes a value of `masked` characters
+   * that is masked, so all that follows moves up (by 690 characters, unless said otherwise): what
+   * is cut is then within the limit.
+   */
+  const cutAt = (limit: number, secret: string, inside: number, masked = 700): string => {
+    const first = masked ? `token=${'T'.repeat(masked)} ` : '';
+    return `${first}${'x'.repeat(limit + MARGIN - inside - first.length - 1)} ${secret} ${'z'.repeat(2000)}`;
+  };
+  /** Nothing of a held secret, within the limit, and said to be cut off. */
+  const clean = (t: string, limit: number) => {
+    expect(t).not.toMatch(/H/);
+    expect(t.length).toBeLessThanOrEqual(limit);
+    expect(t.endsWith(TRUNCATED)).toBe(true);
+  };
+
+  it.each([TEXT_LIMIT, STACK_LIMIT])('a secret the bot holds, cut at any place, after a value that is masked (%i are said)', (limit) => {
+    const secret = held('CUT');
+    addSecret(secret);
+    for (let inside = 1; inside < secret.length; inside++) for (const t of saidAt(cutAt(limit, secret, inside), limit)) clean(t, limit);
+    // All of it is looked at: masked as any secret.
+    for (const t of saidAt(cutAt(limit, secret, secret.length), limit)) clean(t, limit);
+  });
+
+  it.each([TEXT_LIMIT, STACK_LIMIT])('a held secret that is longer than what is looked at past the limit (%i are said)', (limit) => {
+    const secret = held('LONG', 600);
+    addSecret(secret);
+    for (let inside = 1; inside < secret.length; inside += 7) {
+      for (const masked of [0, 300]) for (const t of saidAt(cutAt(limit, secret, inside, masked), limit)) clean(t, limit);
+    }
+    // What comes before it is still said.
+    expect(thrownText(cutAt(TEXT_LIMIT, secret, 400, 0))).toBe(`${'x'.repeat(TEXT_LIMIT + MARGIN - 401)} ${TRUNCATED}`);
+  });
+
+  it('a held secret as it appears in an address, cut at any place', () => {
+    const spaced = `${held('ENC', 60)} with/slash and more of it`;
+    addSecret(spaced);
+    const inAddress = encodeURIComponent(spaced);
+    expect(inAddress).not.toBe(spaced);
+    for (const limit of [TEXT_LIMIT, STACK_LIMIT]) {
+      for (let inside = 1; inside <= inAddress.length; inside++) for (const t of saidAt(cutAt(limit, inAddress, inside), limit)) clean(t, limit);
+    }
+  });
+
+  it('a held secret that ends as it starts, whole at the end of what is looked at: masked, not taken for a cut one', () => {
+    const secret = `HELD-BORDER-${'k9'.repeat(280)}-HELD-BORDER`;
+    addSecret(secret);
+    for (const limit of [TEXT_LIMIT, STACK_LIMIT]) {
+      for (const masked of [0, 300]) {
+        for (const t of saidAt(cutAt(limit, secret, secret.length, masked), limit)) {
+          clean(t, limit);
+          expect(t).toContain(REDACTED);
+        }
+      }
+    }
+  });
+
+  it('a secret that is known by its shape only, cut before its shape is complete', () => {
+    const telegram = '123456789:made_up_telegram_token_for_this_test';
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJwcm9iZSJ9.c2lnbmF0dXJlc2lnbmF0dXJl';
+    const bearer = 'Bearer abcdefghijklmnop';
+    for (const limit of [TEXT_LIMIT, STACK_LIMIT]) {
+      for (const [secret, part] of [
+        [telegram, 'made_up'],
+        [jwt, 'eyJhbGci'],
+        [bearer, 'abcd'],
+      ]) {
+        for (let inside = 1; inside <= secret.length; inside++) {
+          for (const t of saidAt(cutAt(limit, secret, inside), limit)) {
+            expect([inside, t.includes(part)]).toEqual([inside, false]);
+            expect(t.endsWith(TRUNCATED)).toBe(true);
+          }
+        }
+      }
+    }
+  });
+
+  it('a text in a thrown object, of which 200 characters are said: the same', () => {
+    const secret = held('FIELD', 250);
+    addSecret(secret);
+    for (let inside = 1; inside < secret.length; inside += 3) {
+      const first = `token=${'T'.repeat(150)} `;
+      const note = `${first}${'x'.repeat(200 + MARGIN - inside - first.length)}${secret} ${'z'.repeat(500)}`;
+      const t = thrownText({ note }, 'log');
+      expect([inside, /H/.test(t)]).toEqual([inside, false]);
+      expect(t).toMatch(/^a thrown object: \{"note":"token=\[redacted\] x*… \[truncated\]"\}$/);
+    }
+  });
+
+  it('what is said of a text that was cut off: not the last part that was looked at, unless it was masked', () => {
+    // Nothing masked: the first part, up to the limit, as before.
+    expect(thrownText('A'.repeat(5000))).toBe(`${'A'.repeat(TEXT_LIMIT - TRUNCATED.length)}${TRUNCATED}`);
+    // A text that is looked at whole is said as before: this one is exactly as long as what is looked at.
+    expect(thrownText(`token=${'T'.repeat(700)} ${'b'.repeat(TEXT_LIMIT + MARGIN - 707)}`)).toBe(`token=[redacted] ${'b'.repeat(TEXT_LIMIT + MARGIN - 707)}`);
+    // A value that is masked up to where looking stopped: said as masked, and as cut off.
+    expect(thrownText(`key=${'L'.repeat(5000)}`)).toBe(`key=[redacted]${TRUNCATED}`);
+    // What comes after a masked value moves up. Of that, the last 256 characters that were looked at are not said.
+    expect(thrownText(`token=${'T'.repeat(300)} ${'b'.repeat(5000)}`)).toBe(`token=[redacted] ${'b'.repeat(TEXT_LIMIT + MARGIN - 307 - MARGIN)}${TRUNCATED}`);
+    expect(thrownText(`${'a'.repeat(300)} token=${'T'.repeat(700)} ${'b'.repeat(5000)}`)).toBe(`${'a'.repeat(300)} token=[redacted]${TRUNCATED}`);
+    // The same for a stack in the log.
+    const e = new Error('short');
+    e.stack = `Error: short\n    at f (x.js:1:2) key=${'L'.repeat(20_000)}`;
+    expect(thrownText(e, 'log')).toBe(`Error: short\n    at f (x.js:1:2) key=[redacted]${TRUNCATED}`);
+  });
+
+  it('withoutCutSecret: the start of a held secret at the end of a text is left out, a whole one is not', () => {
+    const secret = held('UNIT', 40);
+    addSecret(secret);
+    for (let n = 1; n < secret.length; n++) expect(withoutCutSecret(`before. ${secret.slice(0, n)}`)).toBe('before. ');
+    expect(withoutCutSecret(`before. ${secret}`)).toBe(`before. ${secret}`);
+    expect(withoutCutSecret(`before. ${secret} after.`)).toBe(`before. ${secret} after.`);
+    expect(withoutCutSecret(`${secret.slice(0, 10)} in the middle.`)).toBe(`${secret.slice(0, 10)} in the middle.`);
+    expect(withoutCutSecret('nothing held in this.')).toBe('nothing held in this.');
+    expect(withoutCutSecret('')).toBe('');
+    // One held secret inside another: the longer one counts, whether the cut is in, before or after the inner one.
+    const inner = held('INNER', 30);
+    const outer = `HELD-OUTER-${inner}-and-the-end-of-the-outer-one`;
+    addSecret(inner);
+    addSecret(outer);
+    for (let n = 1; n < outer.length; n++) expect([n, withoutCutSecret(`before. ${outer.slice(0, n)}`)]).toEqual([n, 'before. ']);
+    expect(withoutCutSecret(`before. ${outer}`)).toBe(`before. ${outer}`);
+    expect(withoutCutSecret(`before. ${inner}`)).toBe(`before. ${inner}`);
+  });
+
+  it('a very long text with many starts of a held secret in it: still quick', () => {
+    const secret = `HELD-QUICK-${'a'.repeat(4000)}`;
+    addSecret(secret);
+    const e = new Error('short');
+    e.stack = `${'HELD-QUICK-a'.repeat(1000)}${'a'.repeat(20_000)}`;
+    const t0 = performance.now();
+    const t = thrownText(e, 'log');
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(t.length).toBeLessThanOrEqual(STACK_LIMIT);
+  });
+});
+
+describe('F-02: a value on a line after its name', () => {
+  /** Made up for these tests. */
+  const V = 'MY_SECRET_VALUE';
+  const said = (text: string) => [redactText(text), thrownText(new Error(text)), thrownText(new Error(text), 'log'), thrownText(text)];
+  const NAMES = ['auth', 'session', 'webhook', 'pin', 'key', 'otp', 'jwt', 'sig', 'pwd', 'pass', 'token', 'secret', 'password', 'cookie', 'signature', 'credentials'];
+  const FORMS: [string, (name: string) => string][] = [
+    ['name: and the value on the next line, indented', (n) => `${n}:\n  ${V}`],
+    ['name = and the value on the next line', (n) => `${n} =\n${V}`],
+    ['name= and the value on the next line', (n) => `${n}=\n${V}`],
+    ['spaces after the colon and a Windows line end', (n) => `${n}:  \r\n\t${V}`],
+    ['an old Mac line end', (n) => `${n}=\r${V}`],
+    ['an empty line in between', (n) => `${n}:\n\n    ${V}`],
+    ['JSON over two lines', (n) => `{"${n}":\n    "${V}"}`],
+    ['a value with spaces on the next line', (n) => `${n}:\n  ${V} AND MORE`],
+    ['a value with spaces on the next line, after =', (n) => `${n} =\n  ${V} AND MORE`],
+    ['in a text of more lines', (n) => `Error: start failed\n${n}:\n    ${V}\n    at connect (file.js:10:5)`],
+  ];
+  for (const [form, write] of FORMS) {
+    it.each(NAMES)(`%s, written as ${form}`, (name) => {
+      for (const t of said(write(name))) {
+        expect(t).not.toContain(V);
+        expect(t).not.toContain('AND MORE');
+        expect(t).toContain('[redacted]');
+      }
+    });
+  }
+
+  it('the first line with something on it is masked whole, and only that one', () => {
+    expect(redactText('token:\n  abc def\nnext line')).toBe('token:\n  [redacted]\nnext line');
+    expect(redactText('password =\nhunter2 and more  \nnext line')).toBe('password =\n[redacted]  \nnext line');
+    expect(redactText('token:\n\n\n  abc def\nnext line')).toBe('token:\n\n\n  [redacted]\nnext line');
+    // An empty value with a secret right under it: nothing of that one is left either.
+    expect(redactText('token=\npassword: one two three')).toBe('token=\n[redacted]');
+    // A line of a stack right under a name is masked too. The lines after it stay.
+    expect(redactText('Error: no key:\n    at f (x.js:1:2)\n    at g (y.js:3:4)')).toBe('Error: no key:\n    [redacted]\n    at g (y.js:3:4)');
+    // A value on the same line: the next line is left alone, as before.
+    expect(redactText('token: abc\nplain words')).toBe('token: [redacted]\nplain words');
+    // Nothing after the name at all.
+    expect(redactText('token:\n  \n')).toBe('token:\n  \n');
+    expect(redactText('token=')).toBe('token=');
+  });
+
+  it('a masked value that ends with a name of its own: that name is looked at too', () => {
+    // After = a value stops at a space, so the next name is taken for the value: its own value is still masked.
+    expect(redactText('pin= password: one two three')).toBe('pin= [redacted] [redacted]');
+    expect(redactText('password: abc token="xyz" and more')).toBe('password: [redacted]"[redacted]" and more');
+    // A line that is masked whole, or to its end, and ends with a name: the value under that name is masked as well.
+    expect(redactText('session: abc key:\n   def ghi\nnext line')).toBe('session: [redacted]\n   [redacted]\nnext line');
+    expect(redactText('token:\n  abc key:\n  def ghi\nnext line')).toBe('token:\n  [redacted]\n  [redacted]\nnext line');
+    expect(redactText('token:\n  abc "key" :  \n\n  def ghi\nnext line')).toBe('token:\n  [redacted]  \n\n  [redacted]\nnext line');
+    expect(redactText('auth=x%3Fkey%3D\n  def ghi\nnext line')).toBe('auth=[redacted]\n  [redacted]\nnext line');
+    // Many of them in a row.
+    expect(redactText(`token:${'\n key:'.repeat(50)}\n the-last-value\nnext line`)).toBe(`token:${'\n [redacted]'.repeat(51)}\nnext line`);
+    // The name it ends with holds no secret: what is under it stays.
+    expect(redactText('token: abc author:\n  Jane Doe')).toBe('token: [redacted]\n  Jane Doe');
+    // Each of these names in each place.
+    for (const first of NAMES) {
+      for (const second of NAMES) {
+        for (const text of [`${first}= ${second}: ${V} AND MORE`, `${first}: x ${second}:\n  ${V} AND MORE`, `${first}:\n  x ${second} =\n${V} AND MORE`, `${first}=x ${second}="${V} AND MORE"`]) {
+          for (const t of said(text)) {
+            expect([text, t.includes(V) || t.includes('AND MORE')]).toEqual([text, false]);
+          }
+        }
+      }
+    }
+  });
+
+  it.each(['author:\n  Jane Doe', 'signal =\nSIGTERM', 'keyboard:\r\n  us', 'Error: something failed\n    at f (x.js:1:2)\n    at g (y.js:3:4)', 'monkey=\nbanana'])('left as it is: %j', (text) => {
+    expect(redactText(text)).toBe(text);
+    expect(thrownText(new Error(text))).toBe(text);
+  });
+
+  it('many names with nothing after them, and a name with very many empty lines after it: still quick', () => {
+    const t0 = performance.now();
+    expect(redactText('key=\n'.repeat(2000))).not.toContain('key=\nkey');
+    expect(redactText(`token:${'\n'.repeat(100_000)}`)).toBe(`token:${'\n'.repeat(100_000)}`);
+    expect(redactText(`token:\n${' \t'.repeat(50_000)}`)).toBe(`token:\n${' \t'.repeat(50_000)}`);
+    // A long value that is masked to the end of its line, and many of them.
+    expect(redactText(`password: ${'word '.repeat(20_000)}key:\n  under it`)).toBe('password: [redacted]\n  [redacted]');
+    expect(redactText('password: one two three key:\n'.repeat(3000))).not.toContain('one');
+    expect(performance.now() - t0).toBeLessThan(500);
   });
 });

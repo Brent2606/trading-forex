@@ -107,7 +107,10 @@ const ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(
  * object with secret fields, also nested and in an array), secret-error (an Error with secrets in
  * its message), env-secret (an Error with the value of NEONFX_CTRADER_CLIENT_SECRET in it). Or
  * huge-error (an Error with a message of 3 MB), or redact-fails (masking can't work any more: an
- * Error with a secret in it).
+ * Error with a secret in it). Or cut-secret: an Error whose message and stack are long, with the
+ * value of NEONFX_CTRADER_CLIENT_SECRET right where the bot stops looking at them (1256 and 8256
+ * characters), so only its first 40 characters are looked at, after a value that is masked. Or
+ * next-line: an Error with secrets on the line after their name.
  */
 const THROW_ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(ON_ASK.slice('data:text/javascript,'.length))}
   import { readFileSync } from 'node:fs';
@@ -134,6 +137,13 @@ const THROW_ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComp
     if (what === 'secret-error') throw new Error('request failed: access_token=' + S('E1') + '&x=1, Authorization: Bearer ' + S('E2'));
     if (what === 'env-secret') throw new Error('cTrader said no to ' + process.env.NEONFX_CTRADER_CLIENT_SECRET);
     if (what === 'huge-error') throw new Error('H'.repeat(3000000));
+    if (what === 'cut-secret') {
+      const cut = (limit) => 'token=' + 'T'.repeat(700) + ' ' + 'x'.repeat(limit + 256 - 707 - 40) + process.env.NEONFX_CTRADER_CLIENT_SECRET + ' ' + 'z'.repeat(2000);
+      const e = new Error(cut(1000));
+      e.stack = cut(8000);
+      throw e;
+    }
+    if (what === 'next-line') throw new Error('request failed\\ntoken:\\n    ' + S('NL1') + ' and more\\npassword =\\n' + S('NL2'));
     if (what === 'redact-fails') {
       String.prototype.replace = () => { throw new Error('replace fails in this test'); };
       throw new Error('token=' + S('F1'));
@@ -149,7 +159,9 @@ const THROW_ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComp
  * (for the rates of the simulator), before the crash handler is there. Kind: message (an Error with
  * a secret in its message), stack (one with a secret in its stack only), null, undefined, string,
  * object (an object with secret fields), or redact-fails (masking can't work any more, and an Error
- * with a secret). The secrets are made up and built from parts, as in THROW_ON_ASK.
+ * with a secret), next-line (a secret on the line after its name), or cut-secret (a long stack with
+ * the value of NEONFX_CTRADER_CLIENT_SECRET right where the bot stops looking, so only its first 10
+ * characters are looked at). The secrets are made up and built from parts, as in THROW_ON_ASK.
  */
 const START_FAILS = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
   import fs from 'node:fs';
@@ -166,6 +178,8 @@ const START_FAILS = `data:text/javascript,${encodeURIComponent(`${decodeURICompo
     if (kind === 'string') return 'session: ' + S('STR1');
     if (kind === 'object') return { code: 'E_START', apiKey: S('O1'), nested: { pin: S('O2') } };
     if (kind === 'redact-fails') { String.prototype.replace = () => { throw new Error('replace fails in this test'); }; return new Error('token=' + S('RF1')); }
+    if (kind === 'next-line') { const e = new Error('start failed'); e.stack = 'Error: start failed\\ntoken:\\n    ' + S('NL1') + ' and more\\n    at connect (file.js:10:5)'; return e; }
+    if (kind === 'cut-secret') { const e = new Error('start failed'); e.stack = 'token=' + 'T'.repeat(700) + ' ' + 'x'.repeat(8000 + 256 - 707 - 10) + process.env.NEONFX_CTRADER_CLIENT_SECRET + ' ' + 'z'.repeat(2000); return e; }
     return new Error('unknown kind ' + kind);
   };
   if (route === 'main') {
@@ -1756,6 +1770,31 @@ describe('a crash saves nothing of what is in memory', () => {
     noSecret();
   });
 
+  it('an Error with a secret setting of the bot right where the bot stops looking at a long text: no part of it is said', async () => {
+    account();
+    const held = ['SECRET', 'ENV2', 'abcdefgh', 'q7w3'.repeat(15)].join('-');
+    await start({ ...env, NEONFX_CTRADER_CLIENT_SECRET: held }, THROW_ON_ASK);
+    await until(() => /^SENT NEONFX bot started/m.test(output));
+    expect(await thrown('cut-secret')).toBe(1);
+    // Only x after the masked value: nothing of the secret, and said to be cut off.
+    expect(lineOf('[ERR] Crash: ')).toMatch(/\[ERR\] Crash: token=\[redacted\] x{6000,}… \[truncated\]$/);
+    expect(lineOf('SENT NEONFX bot CRASHED: ')).toMatch(/^SENT NEONFX bot CRASHED: token=\[redacted\] x{200,}… \[truncated\]\. It will restart/);
+    expect(output).not.toContain('SECRET-ENV2');
+    expect(read('neonfx.log')).not.toContain('SECRET-ENV2');
+    noSecret();
+  });
+
+  it('an Error with secrets on the line after their name: masked in the log and in the message to the owner', async () => {
+    const last = await saved();
+    const before = files();
+    expect(await thrown('next-line')).toBe(1);
+    expect(output).toMatch(/\[ERR\] Crash: Error: request failed\ntoken:\n {4}\[redacted\]\npassword =\n\[redacted\]\n {4}at /);
+    expect(output).toMatch(/^SENT NEONFX bot CRASHED: request failed\ntoken:\n {4}\[redacted\]\npassword =\n\[redacted\]\. It will restart/m);
+    noSecret();
+    onlyAside(before);
+    await nextStartFrom(last);
+  });
+
   it('an Error with a message of 3 MB: what is said of it is cut off, in the log and for the owner', async () => {
     const last = await saved();
     const before = files();
@@ -1803,6 +1842,9 @@ describe('a crash saves nothing of what is in memory', () => {
       ['string', /^.*\[ERR\] Fatal: session: \[redacted\]$/m],
       ['object', /^.*\[ERR\] Fatal: a thrown object: \{"code":"E_START","apiKey":"\[redacted\]","nested":\{"pin":"\[redacted\]"\}\}$/m],
       ['redact-fails', /^.*\[ERR\] Fatal: an error that can not be described safely$/m],
+      ['next-line', /^.*\[ERR\] Fatal: Error: start failed\ntoken:\n {4}\[redacted\]\n {4}at connect \(file\.js:10:5\)$/m],
+      // The secret setting the bot holds here is made-up-secret: only x after the masked value, nothing of it.
+      ['cut-secret', /^.*\[ERR\] Fatal: token=\[redacted\] x{6000,}… \[truncated\]$/m],
     ];
     for (const route of ['main', 'early']) {
       it.each(KINDS)(`${route === 'main' ? 'the start itself throws' : 'a timer throws while the start waits'}: %s`, async (kind, line) => {

@@ -1,4 +1,4 @@
-import { isSecretName, REDACTED, redactText } from './redact';
+import { isSecretName, REDACTED, redactText, withoutCutSecret } from './redact';
 
 /** At most this much is said about an error, a thrown text or a thrown object. */
 export const TEXT_LIMIT = 1000;
@@ -64,9 +64,25 @@ function describe(e: unknown, where: ThrownFor): string {
 /** How much more is read of a text than is said: a secret that runs across the limit is still recognised whole (when it is shorter than this). */
 const MARGIN = 256;
 
-/** A text with its secrets replaced, and at most `limit` long. Only its first part is looked at. */
+/**
+ * A text with its secrets replaced, and at most `limit` long. Of a long text only the first part is
+ * looked at: `limit` and MARGIN more. Where looking stops, a secret may be cut in two, and half a
+ * secret is not recognised. So of a text that was cut there:
+ * - the start of a secret the bot holds, at its end, is left out, however long that secret is;
+ * - what is left of those last MARGIN characters is not said, except up to the last thing that
+ *   was replaced: they are only there so that what comes before them is seen whole. Without this,
+ *   a masked value earlier in the text, which makes it shorter, would bring them within the limit.
+ * Such a text always ends with TRUNCATED.
+ */
 function safe(text: string, limit: number): string {
-  return cut(redactText(text.length > limit + MARGIN ? text.slice(0, limit + MARGIN) : text), limit);
+  if (text.length <= limit + MARGIN) return cut(redactText(text), limit);
+  const looked = text.slice(0, limit + MARGIN);
+  const whole = withoutCutSecret(looked);
+  const seen = redactText(whole);
+  const unsure = Math.max(0, MARGIN - (looked.length - whole.length));
+  const replaced = seen.lastIndexOf(REDACTED);
+  const sure = Math.max(seen.length - unsure, replaced < 0 ? 0 : replaced + REDACTED.length);
+  return seen.slice(0, Math.min(sure, limit - TRUNCATED.length)) + TRUNCATED;
 }
 
 /** At most `limit` characters, with TRUNCATED at the end when it was longer. */

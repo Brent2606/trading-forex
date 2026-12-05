@@ -224,6 +224,9 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   zoals in een veld (ook `auth=`, `session:`, `"webhook":`, `pin=`, `key:`, `otp=`, `jwt=` en `sig:`,
   met elke schrijfwijze). Ook een fout die de start zelf stopt, wordt zo beschreven: ook als die komt
   terwijl de start nog op een broker wacht. De bot stopt dan met exitcode 1 en slaat niets op.
+  Staat een waarde op een regel onder haar naam (`token:` en daaronder de waarde), dan wordt die
+  regel gemaskeerd. Van een lange tekst bekijkt de bot alleen het begin. Het laatste stuk dat hij
+  bekeek, zegt hij niet: een geheim dat daar doormidden is geknipt, komt er dus niet half in.
 * **Een bestand met de hand aanpassen:** stop de bot, pas het bestand aan en haal de velden `line`
   en `sum` weg. Verplaats daarna alle andere bestanden `neonfx-state*` naar een andere map. Doe je
   dat laatste niet, dan weet de bot niet welk bestand klopt en wacht hij op jou.
@@ -731,7 +734,10 @@ through an outside service, never holds the content of a thrown object, only tha
 When masking fails, nothing of the error is said. A name counts the same in a text as in a field (also `auth=`, `session:`,
 `"webhook":`, `pin=`, `key:`, `otp=`, `jwt=` and `sig:`, however written). An error that stops the
 start is described the same way, also one that comes while the start still waits for a broker; the bot
-then stops with exit code 1 and saves nothing.
+then stops with exit code 1 and saves nothing. A value on a line under its name (`token:` and the
+value below it) is masked with that whole line. Of a long text only the first part is looked at, and
+the last piece that was looked at is not said: a secret that was cut in two there does not come
+through as a half.
 
 ### How this is checked
 
