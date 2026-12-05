@@ -110,7 +110,9 @@ const ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(
  * Error with a secret in it). Or cut-secret: an Error whose message and stack are long, with the
  * value of NEONFX_CTRADER_CLIENT_SECRET right where the bot stops looking at them (1256 and 8256
  * characters), so only its first 40 characters are looked at, after a value that is masked. Or
- * next-line: an Error with secrets on the line after their name.
+ * next-line: an Error with secrets on the line after their name. Or blank-space (a non-breaking
+ * space between a name and its value), value-is-a-name (two names without a value and then a quoted
+ * name with its value) or cr-in-value (a value with a carriage return in it, under a name).
  */
 const THROW_ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(ON_ASK.slice('data:text/javascript,'.length))}
   import { readFileSync } from 'node:fs';
@@ -144,6 +146,9 @@ const THROW_ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComp
       throw e;
     }
     if (what === 'next-line') throw new Error('request failed\\ntoken:\\n    ' + S('NL1') + ' and more\\npassword =\\n' + S('NL2'));
+    if (what === 'blank-space') throw new Error('login failed, token=\\u00a0' + S('NB1'));
+    if (what === 'value-is-a-name') throw new Error('pin= key= "token":"' + S('VN1') + '"');
+    if (what === 'cr-in-value') throw new Error('token:\\n  "password": "abc\\r' + S('CR1') + '"');
     if (what === 'redact-fails') {
       String.prototype.replace = () => { throw new Error('replace fails in this test'); };
       throw new Error('token=' + S('F1'));
@@ -161,7 +166,9 @@ const THROW_ON_ASK = `data:text/javascript,${encodeURIComponent(`${decodeURIComp
  * object (an object with secret fields), or redact-fails (masking can't work any more, and an Error
  * with a secret), next-line (a secret on the line after its name), or cut-secret (a long stack with
  * the value of NEONFX_CTRADER_CLIENT_SECRET right where the bot stops looking, so only its first 10
- * characters are looked at). The secrets are made up and built from parts, as in THROW_ON_ASK.
+ * characters are looked at), blank-space (a non-breaking space between a name and its value) or
+ * value-is-a-name (two names without a value and then a quoted name with its value). The secrets
+ * are made up and built from parts, as in THROW_ON_ASK.
  */
 const START_FAILS = `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(NO_NETWORK.slice('data:text/javascript,'.length))}
   import fs from 'node:fs';
@@ -180,6 +187,8 @@ const START_FAILS = `data:text/javascript,${encodeURIComponent(`${decodeURICompo
     if (kind === 'redact-fails') { String.prototype.replace = () => { throw new Error('replace fails in this test'); }; return new Error('token=' + S('RF1')); }
     if (kind === 'next-line') { const e = new Error('start failed'); e.stack = 'Error: start failed\\ntoken:\\n    ' + S('NL1') + ' and more\\n    at connect (file.js:10:5)'; return e; }
     if (kind === 'cut-secret') { const e = new Error('start failed'); e.stack = 'token=' + 'T'.repeat(700) + ' ' + 'x'.repeat(8000 + 256 - 707 - 10) + process.env.NEONFX_CTRADER_CLIENT_SECRET + ' ' + 'z'.repeat(2000); return e; }
+    if (kind === 'blank-space') { const e = new Error('start failed'); e.stack = 'Error: start failed: token=\\u00a0' + S('NB1'); return e; }
+    if (kind === 'value-is-a-name') { const e = new Error('start failed'); e.stack = 'Error: start failed: pin= key= "token":"' + S('VN1') + '"'; return e; }
     return new Error('unknown kind ' + kind);
   };
   if (route === 'main') {
@@ -1795,6 +1804,21 @@ describe('a crash saves nothing of what is in memory', () => {
     await nextStartFrom(last);
   });
 
+  it.each([
+    ['a non-breaking space between a name and its value', 'blank-space', 'login failed, token=\u00a0[redacted]'],
+    ['two names without a value, and then a quoted name with its value', 'value-is-a-name', 'pin= [redacted] "[redacted]":"[redacted]"'],
+    ['a value with a carriage return in it, under a name', 'cr-in-value', 'token:\n  [redacted]'],
+  ])('an Error with %s: masked in the log and in the message to the owner', async (_, what, said) => {
+    const last = await saved();
+    const before = files();
+    expect(await thrown(what)).toBe(1);
+    expect(output).toContain(`[ERR] Crash: Error: ${said}\n    at `);
+    expect(output).toContain(`SENT NEONFX bot CRASHED: ${said}. It will restart`);
+    noSecret();
+    onlyAside(before);
+    await nextStartFrom(last);
+  });
+
   it('an Error with a message of 3 MB: what is said of it is cut off, in the log and for the owner', async () => {
     const last = await saved();
     const before = files();
@@ -1845,6 +1869,8 @@ describe('a crash saves nothing of what is in memory', () => {
       ['next-line', /^.*\[ERR\] Fatal: Error: start failed\ntoken:\n {4}\[redacted\]\n {4}at connect \(file\.js:10:5\)$/m],
       // The secret setting the bot holds here is made-up-secret: only x after the masked value, nothing of it.
       ['cut-secret', /^.*\[ERR\] Fatal: token=\[redacted\] x{6000,}… \[truncated\]$/m],
+      ['blank-space', /^.*\[ERR\] Fatal: Error: start failed: token=\u00a0\[redacted\]$/m],
+      ['value-is-a-name', /^.*\[ERR\] Fatal: Error: start failed: pin= \[redacted\] "\[redacted\]":"\[redacted\]"$/m],
     ];
     for (const route of ['main', 'early']) {
       it.each(KINDS)(`${route === 'main' ? 'the start itself throws' : 'a timer throws while the start waits'}: %s`, async (kind, line) => {

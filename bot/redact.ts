@@ -8,9 +8,10 @@
  *   main) are replaced wherever they appear;
  * - what looks like a secret is replaced: the value after every name that isSecretName takes for
  *   one (`name=value`, `name: value`, `"name":"value"`, `'name': 'value'`, also with `%3D` or
- *   escaped quotes), a Bearer or Basic credential, a JSON web token, a Telegram bot token, and the
+ *   escaped quotes, with blank space of any kind around the separator, and with the value on a
+ *   later line), a Bearer or Basic credential, a JSON web token, a Telegram bot token, and the
  *   secret part of a Discord, Slack or ntfy address. So a name counts the same in a text as in
- *   the fields of a thrown object.
+ *   the fields of a thrown object, and every name in a text is looked at, wherever it stands.
  * What is not recognised can't be replaced. That is why the content of a thrown object never goes
  * to the owner (see thrownText), and why the log masks the fields of such an object by their name.
  */
@@ -78,13 +79,22 @@ export function isSecretName(name: string): boolean {
     .some((word) => SECRET_WORDS.has(word));
 }
 
+/** Blank space within a line, of any kind: a space or a tab, but also a non-breaking space, a form feed and so on. No end of a line. */
+const BLANK = String.raw`[^\S\r\n  ]`;
+/** The end of a line: \n, \r\n, \r, or one of the two Unicode ones. */
+const LINE_END = String.raw`(?:\r\n?|[\n  ])`;
+
 /**
  * A name and what follows it up to its value: `name=`, `name: `, `"name":`, `'name' =`, `name%3D`,
  * `\"name\":`. The name is one word (letters, digits, -, _ and .) of at most 60 characters: in
- * `access token: x` it is `token`. Only the name and the separator are matched here, so a text is
- * looked at once whatever is in it; the value is matched only after a secret name (see VALUE).
+ * `access token: x` it is `token`. Before the separator there may be white space of any kind, also
+ * the end of a line (`token` and `= x` under it); after it only blank space within the line: a
+ * value on a later line is found by VALUE_ON_A_LATER_LINE. Only the name and the separator are
+ * matched here, so a text is looked at once whatever is in it; the value is matched only after a
+ * secret name (see VALUE).
  */
-const NAME_AND_SEPARATOR = /([a-z0-9_.-]{1,60})(\\?["']?[ \t]*(?:[:=]|%3[ad])[ \t]*)/gi;
+const NAME_THEN_SEPARATOR = String.raw`([a-z0-9_.-]{1,60})(\\?["']?\s*(?:[:=]|%3[ad])${BLANK}*)`;
+const NAME_AND_SEPARATOR = new RegExp(NAME_THEN_SEPARATOR, 'gi');
 /**
  * The value right after a secret name: in double, single or escaped double quotes, however long (the
  * closing one may be missing: the text may have been cut off right there), a Bearer or Basic credential, or
@@ -98,66 +108,97 @@ const VALUE_AFTER_COLON = new RegExp(String.raw`${QUOTED}|[^\n,;&"'}\])\\]*[^\s,
 /**
  * Nothing after a secret name on its own line: its value may then be on a line below it (`token:`
  * and under it, indented or not, the value). That is the first line with something on it, and it
- * is masked whole: what is on it is one value, whatever it looks like. Each part of the pattern
- * takes what the part before it can't, so this too looks at a text only once.
+ * is masked whole, up to its \n as the values above are: what is on it is one value, whatever it
+ * looks like, also with a carriage return in it. The blank space after the separator is behind
+ * us here: NAME_AND_SEPARATOR took it. Each part of the pattern takes what the part before it
+ * can't, so this too looks at a text only once.
  */
-const VALUE_ON_A_LATER_LINE = /[^\S\r\n]*(?:\r\n?|\n)\s*(?=\S)([^\r\n]*)/y;
+const VALUE_ON_A_LATER_LINE = new RegExp(String.raw`${LINE_END}\s*(?=\S)([^\n]*)`, 'y');
+
+/** What a quoted value, or a Bearer or Basic credential, starts with: see QUOTED. */
+const QUOTED_STARTS = /["']|\\"|(?:bearer|basic)\s/iy;
+/** Where a plain value stops: after `=` at blank space or one of these, after `:` at the end of the line or one of these. */
+const ENDS_A_WORD = /[\s,;&"'}\])\\]/g;
+const ENDS_A_PART = /[\n,;&"'}\])\\]/g;
 
 /**
- * A masked value may itself end with a name and a separator: `pin= password: a b c` (after `=` a
- * value stops at a space, so `password:` is taken for it), or a line that ends with `token:` and
- * has its value below it. That name is looked at next, so its own value is masked too. This says
- * where such a name starts in `text` from `from` to `to`, or `to` when there is none. It reads
- * back from the end, in the order of NAME_AND_SEPARATOR, and never further than it has to.
+ * Says for a place in `text` where the first match of `end` at or after it is (or the end of the
+ * text). The places asked for only go up, so the last answer holds for every place up to it:
+ * however many names stand in one long value, the text is read once.
  */
-function nameAtTheEnd(text: string, from: number, to: number): number {
-  let i = to;
-  const blanks = () => {
-    while (i > from && (text[i - 1] === ' ' || text[i - 1] === '\t')) i--;
+function firstAfter(text: string, end: RegExp): (from: number) => number {
+  let asked = 0;
+  let found = -1;
+  return (from) => {
+    if (from < asked || from > found) {
+      end.lastIndex = from;
+      asked = from;
+      found = end.exec(text)?.index ?? text.length;
+    }
+    return found;
   };
-  blanks();
-  if (i > from && (text[i - 1] === ':' || text[i - 1] === '=')) i--;
-  else if (i - 3 >= from && /^%3[ad]$/i.test(text.slice(i - 3, i))) i -= 3;
-  else return to;
-  blanks();
-  if (i > from && (text[i - 1] === '"' || text[i - 1] === "'")) i--;
-  if (i > from && text[i - 1] === '\\') i--;
-  const end = i;
-  while (i > from && end - i < 60 && /[a-z0-9_.-]/i.test(text[i - 1])) i--;
-  return i < end ? i : to;
 }
 
-/** Every value after a secret name masked, its quotes kept. Any other name is passed over, and so is what follows it, which is looked at for names in turn (`url: https://x?token=…`). */
+/**
+ * Every value after a secret name masked, its quotes kept. Every name in the text is looked at
+ * where it stands, also one inside a value that is already masked: `pin= password: a b c` (after
+ * `=` a value stops at a space, so `password:` is taken for the value of `pin`), a line that ends
+ * with `token:` and has its value below it, or `pin= "token":"abc"` (the quoted name is taken for
+ * a value). So what one name masks never hides the value of another: a value that starts inside
+ * a masked one and runs on after it makes that mask longer.
+ */
 function redactNamed(text: string): string {
   let out = '';
   let done = 0;
-  /** `text` from `from` to `to` is a value: it is masked, and looking goes on after it, or at the name it ends with. */
-  const mask = (from: number, to: number, before = '', after = ''): void => {
-    out += `${text.slice(done, from)}${before}${REDACTED}${after}`;
-    done = to;
-    NAME_AND_SEPARATOR.lastIndex = nameAtTheEnd(text, from, to);
-  };
+  const wordEnd = firstAfter(text, ENDS_A_WORD);
+  const partEnd = firstAfter(text, ENDS_A_PART);
+  /** For the part that ends at `trimmedFor`: where it ends without the blank space at its end. */
+  let trimmedFor = -1;
+  let trimmed = -1;
   NAME_AND_SEPARATOR.lastIndex = 0;
   for (let m = NAME_AND_SEPARATOR.exec(text); m; m = NAME_AND_SEPARATOR.exec(text)) {
     // In an address the name may follow an encoded character, such as %3F (?): its two digits are no part of it.
     const name = text[m.index - 1] === '%' && /^[0-9a-f]{2}/i.test(m[1]) ? m[1].slice(2) : m[1];
     if (!isSecretName(name)) continue;
-    // Never before what is already masked: a name at the end of a masked value ends where that value ends, or after it.
-    const after = Math.max(done, m.index + m[0].length);
-    const VALUE = /:|%3a/i.test(m[2]) ? VALUE_AFTER_COLON : VALUE_AFTER_EQUALS;
-    VALUE.lastIndex = after;
-    const value = VALUE.exec(text)?.[0];
-    if (value) {
-      const quote = value.startsWith('\\"') ? '\\"' : value[0] === '"' || value[0] === "'" ? value[0] : '';
-      const closed = quote && value.length > quote.length && value.endsWith(quote) ? quote : '';
-      mask(after, after + value.length, quote, closed);
-      continue;
+    const after = m.index + m[0].length;
+    const colon = /:|%3a/i.test(m[2]);
+    let from = after;
+    let to = after;
+    let quote = '';
+    let closed = '';
+    QUOTED_STARTS.lastIndex = after;
+    if (QUOTED_STARTS.test(text)) {
+      const VALUE = colon ? VALUE_AFTER_COLON : VALUE_AFTER_EQUALS;
+      VALUE.lastIndex = after;
+      const value = VALUE.exec(text)?.[0] ?? '';
+      quote = value.startsWith('\\"') ? '\\"' : value[0] === '"' || value[0] === "'" ? value[0] : '';
+      closed = quote && value.length > quote.length && value.endsWith(quote) ? quote : '';
+      to = after + value.length;
+    } else if (colon) {
+      // As VALUE_AFTER_COLON: up to the end of its part, without the blank space at its end.
+      const end = partEnd(after);
+      if (trimmedFor !== end) {
+        trimmedFor = end;
+        trimmed = end;
+        while (trimmed > after && /\s/.test(text[trimmed - 1])) trimmed--;
+      }
+      to = Math.max(after, trimmed);
+    } else {
+      // As VALUE_AFTER_EQUALS: one word.
+      to = wordEnd(after);
     }
-    VALUE_ON_A_LATER_LINE.lastIndex = after;
-    const line = VALUE_ON_A_LATER_LINE.exec(text)?.[1];
-    if (!line) continue;
-    const from = VALUE_ON_A_LATER_LINE.lastIndex - line.length;
-    mask(from, from + line.trimEnd().length);
+    if (to === after) {
+      VALUE_ON_A_LATER_LINE.lastIndex = after;
+      const line = VALUE_ON_A_LATER_LINE.exec(text)?.[1];
+      if (!line) continue;
+      quote = closed = '';
+      from = VALUE_ON_A_LATER_LINE.lastIndex - line.length;
+      to = from + line.trimEnd().length;
+    }
+    if (to <= done) continue;
+    // A value that starts inside what is already masked makes that mask longer: nothing of it is said.
+    if (from >= done) out += `${text.slice(done, from)}${quote}${REDACTED}${closed}`;
+    done = to;
   }
   return out + text.slice(done);
 }
