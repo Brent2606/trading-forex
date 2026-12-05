@@ -227,6 +227,9 @@ NEONFX_SIMULATOR=on NEONFX_DATA=./data/oefenen npm run bot
   Staat een waarde op een regel onder haar naam (`token:` en daaronder de waarde), dan wordt die
   regel gemaskeerd. Van een lange tekst bekijkt de bot alleen het begin. Het laatste stuk dat hij
   bekeek, zegt hij niet: een geheim dat daar doormidden is geknipt, komt er dus niet half in.
+  Tussen een naam, het scheidingsteken en de waarde mag elke witruimte staan, ook een harde spatie.
+  Elke geheime naam in een tekst wordt bekeken waar hij staat, ook binnen een waarde die al
+  gemaskeerd is: wat de ene naam maskeert, verbergt dus nooit de waarde van een andere.
 * **Een bestand met de hand aanpassen:** stop de bot, pas het bestand aan en haal de velden `line`
   en `sum` weg. Verplaats daarna alle andere bestanden `neonfx-state*` naar een andere map. Doe je
   dat laatste niet, dan weet de bot niet welk bestand klopt en wacht hij op jou.
@@ -737,7 +740,9 @@ start is described the same way, also one that comes while the start still waits
 then stops with exit code 1 and saves nothing. A value on a line under its name (`token:` and the
 value below it) is masked with that whole line. Of a long text only the first part is looked at, and
 the last piece that was looked at is not said: a secret that was cut in two there does not come
-through as a half.
+through as a half. Between a name, its separator and its value any white space may stand, also a
+non-breaking space. Every secret name in a text is looked at where it stands, also inside a value
+that is already masked: what one name masks never hides the value of another.
 
 ### How this is checked
 
