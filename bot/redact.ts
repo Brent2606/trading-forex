@@ -80,16 +80,16 @@ export function isSecretName(name: string): boolean {
 }
 
 /** Blank space within a line, of any kind: a space or a tab, but also a non-breaking space, a form feed and so on. No end of a line. */
-const BLANK = String.raw`[^\S\r\n  ]`;
+const BLANK = String.raw`[^\S\r\n\u2028\u2029]`;
 /** The end of a line: \n, \r\n, \r, or one of the two Unicode ones. */
-const LINE_END = String.raw`(?:\r\n?|[\n  ])`;
+const LINE_END = String.raw`(?:\r\n?|[\n\u2028\u2029])`;
 
 /**
  * A name and what follows it up to its value: `name=`, `name: `, `"name":`, `'name' =`, `name%3D`,
  * `\"name\":`. The name is one word (letters, digits, -, _ and .) of at most 60 characters: in
  * `access token: x` it is `token`. Before the separator there may be white space of any kind, also
  * the end of a line (`token` and `= x` under it); after it only blank space within the line: a
- * value on a later line is found by VALUE_ON_A_LATER_LINE. Only the name and the separator are
+ * value on a later line is found by A_LATER_LINE. Only the name and the separator are
  * matched here, so a text is looked at once whatever is in it; the value is matched only after a
  * secret name (see VALUE).
  */
@@ -100,7 +100,8 @@ const NAME_AND_SEPARATOR = new RegExp(NAME_THEN_SEPARATOR, 'gi');
  * closing one may be missing: the text may have been cut off right there), a Bearer or Basic credential, or
  * else up to a `,`, `;`, `&`, a quote, a bracket, a backslash or the end of the line. After `=` (an
  * address, a query) also up to a space; after `:` (a header, a line of text) a value can have
- * spaces in it: `password: my secret phrase` is masked whole.
+ * spaces in it: `password: my secret phrase` is masked whole, and so is what follows a Bearer or
+ * Basic credential in its part (see redactNamed).
  */
 const QUOTED = String.raw`"(?:[^"\\\n]|\\.)*"?|'[^'\n]*'?|\\"[^"\\\n]*(?:\\")?|(?:bearer|basic)\s+[^\s,;&"'}\])\\]+`;
 const VALUE_AFTER_EQUALS = new RegExp(String.raw`${QUOTED}|[^\s,;&"'}\])\\]+`, 'iy');
@@ -110,10 +111,21 @@ const VALUE_AFTER_COLON = new RegExp(String.raw`${QUOTED}|[^\n,;&"'}\])\\]*[^\s,
  * and under it, indented or not, the value). That is the first line with something on it, and it
  * is masked whole, up to its \n as the values above are: what is on it is one value, whatever it
  * looks like, also with a carriage return in it. The blank space after the separator is behind
- * us here: NAME_AND_SEPARATOR took it. Each part of the pattern takes what the part before it
- * can't, so this too looks at a text only once.
+ * us here: NAME_AND_SEPARATOR took it. This pattern finds where that line starts. Where it ends
+ * (the next \n) is looked up for all names together (see firstAfter): a text whose lines end with
+ * a carriage return, U+2028 or U+2029 only has no \n, and each name would otherwise read on to the
+ * end of the text.
  */
-const VALUE_ON_A_LATER_LINE = new RegExp(String.raw`${LINE_END}\s*(?=\S)([^\n]*)`, 'y');
+const A_LATER_LINE = new RegExp(String.raw`${LINE_END}\s*(?=\S)`, 'y');
+const NEXT_LINE_FEED = /\n/g;
+/**
+ * A Bearer or Basic credential: the word, blank space or the end of a line, and 8 or more of the
+ * characters a credential is made of. See redactNamed: it is masked there too, in the text as the
+ * names see it, so a value that ends with the word (`auth: try Bearer` and the token on the next
+ * line) does not take the word away from its credential.
+ */
+const BEARER_OR_BASIC = String.raw`\b(bearer|basic)\s+[a-z0-9._~+/=-]{8,}`;
+const CREDENTIAL = new RegExp(BEARER_OR_BASIC, 'gi');
 
 /** What a quoted value, or a Bearer or Basic credential, starts with: see QUOTED. */
 const QUOTED_STARTS = /["']|\\"|(?:bearer|basic)\s/iy;
@@ -146,15 +158,55 @@ function firstAfter(text: string, end: RegExp): (from: number) => number {
  * with `token:` and has its value below it, or `pin= "token":"abc"` (the quoted name is taken for
  * a value). So what one name masks never hides the value of another: a value that starts inside
  * a masked one and runs on after it makes that mask longer.
+ *
+ * Every Bearer or Basic credential is masked here as well, as the pattern after the names masks it
+ * (the word stays, then a space and REDACTED), and together with the values: what is masked is
+ * what either of them masks. A value that ends with the word, with the credential after it (on the
+ * next line, say), would otherwise take the word with it, and the pattern after the names would
+ * then no longer see the credential.
  */
 function redactNamed(text: string): string {
   let out = '';
   let done = 0;
   const wordEnd = firstAfter(text, ENDS_A_WORD);
   const partEnd = firstAfter(text, ENDS_A_PART);
+  const lineEnd = firstAfter(text, NEXT_LINE_FEED);
   /** For the part that ends at `trimmedFor`: where it ends without the blank space at its end. */
   let trimmedFor = -1;
   let trimmed = -1;
+  /** Where a value after `:` that starts at `after` ends: at the end of its part, without the blank space at its end (as VALUE_AFTER_COLON). */
+  const partTrimmed = (after: number) => {
+    const end = partEnd(after);
+    if (trimmedFor !== end) {
+      trimmedFor = end;
+      trimmed = end;
+      while (trimmed > after && /\s/.test(text[trimmed - 1])) trimmed--;
+    }
+    return Math.max(after, trimmed);
+  };
+  /** The same for a later line that ends at `lineTrimmedFor`. */
+  let lineTrimmedFor = -1;
+  let lineTrimmed = -1;
+  /** Nothing of from..to is said; what starts inside what is already masked makes that mask longer. Asked in the order in which they start. */
+  const mask = (from: number, to: number, opening: string, closing: string) => {
+    if (to <= done) return;
+    if (from >= done) out += `${text.slice(done, from)}${opening}${REDACTED}${closing}`;
+    done = to;
+  };
+  CREDENTIAL.lastIndex = 0;
+  let credential = CREDENTIAL.exec(text);
+  /**
+   * The credentials whose blank space before them starts before `at`, masked from that blank space
+   * on. A credential may end with the word of the next one (`Basic abc/bearer` and a token after
+   * it): looking goes on right after the start of each word, so that next one is found too.
+   */
+  const credentialsBefore = (at: number) => {
+    while (credential && credential.index + credential[1].length < at) {
+      mask(credential.index + credential[1].length, credential.index + credential[0].length, ' ', '');
+      CREDENTIAL.lastIndex = credential.index + 1;
+      credential = CREDENTIAL.exec(text);
+    }
+  };
   NAME_AND_SEPARATOR.lastIndex = 0;
   for (let m = NAME_AND_SEPARATOR.exec(text); m; m = NAME_AND_SEPARATOR.exec(text)) {
     // In an address the name may follow an encoded character, such as %3F (?): its two digits are no part of it.
@@ -174,37 +226,38 @@ function redactNamed(text: string): string {
       quote = value.startsWith('\\"') ? '\\"' : value[0] === '"' || value[0] === "'" ? value[0] : '';
       closed = quote && value.length > quote.length && value.endsWith(quote) ? quote : '';
       to = after + value.length;
+      // After `:` a Bearer or Basic credential is a value as any other: what follows it in its part is masked too.
+      if (colon && !quote) to = Math.max(to, partTrimmed(after));
     } else if (colon) {
       // As VALUE_AFTER_COLON: up to the end of its part, without the blank space at its end.
-      const end = partEnd(after);
-      if (trimmedFor !== end) {
-        trimmedFor = end;
-        trimmed = end;
-        while (trimmed > after && /\s/.test(text[trimmed - 1])) trimmed--;
-      }
-      to = Math.max(after, trimmed);
+      to = partTrimmed(after);
     } else {
       // As VALUE_AFTER_EQUALS: one word.
       to = wordEnd(after);
     }
     if (to === after) {
-      VALUE_ON_A_LATER_LINE.lastIndex = after;
-      const line = VALUE_ON_A_LATER_LINE.exec(text)?.[1];
-      if (!line) continue;
+      A_LATER_LINE.lastIndex = after;
+      if (!A_LATER_LINE.test(text)) continue;
       quote = closed = '';
-      from = VALUE_ON_A_LATER_LINE.lastIndex - line.length;
-      to = from + line.trimEnd().length;
+      from = A_LATER_LINE.lastIndex;
+      // Up to its \n, without the blank space at its end. The line starts with something that is no blank space.
+      const end = lineEnd(from);
+      if (lineTrimmedFor !== end) {
+        lineTrimmedFor = end;
+        lineTrimmed = end;
+        while (/\s/.test(text[lineTrimmed - 1])) lineTrimmed--;
+      }
+      to = lineTrimmed;
     }
-    if (to <= done) continue;
-    // A value that starts inside what is already masked makes that mask longer: nothing of it is said.
-    if (from >= done) out += `${text.slice(done, from)}${quote}${REDACTED}${closed}`;
-    done = to;
+    credentialsBefore(from);
+    mask(from, to, quote, closed);
   }
+  credentialsBefore(Infinity);
   return out + text.slice(done);
 }
 
 const PATTERNS: [RegExp, string][] = [
-  [/\b(bearer|basic)\s+[a-z0-9._~+/=-]{8,}/gi, `$1 ${REDACTED}`],
+  [new RegExp(BEARER_OR_BASIC, 'gi'), `$1 ${REDACTED}`],
   [/\beyJ[a-z0-9_-]{5,}\.[a-z0-9_-]{5,}\.[a-z0-9_-]{5,}/gi, REDACTED],
   [/\b\d{6,12}:[a-z0-9_-]{30,}/gi, REDACTED],
   [/(https?:\/\/(?:[a-z0-9-]+\.)*(?:discord(?:app)?\.com\/api\/webhooks|hooks\.slack\.com\/services|ntfy\.sh)\/)[^\s"'<>]+/gi, `$1${REDACTED}`],
