@@ -1,5 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
+import { IN_DOUBT, NO_BROKER, ON_HOLD, TAKEN_OVER } from '../bot/feed';
+import { PRECAUTION } from '../src/core/autopilot';
 import { detectLang, hasTranslation, setLang, tr, trLines } from '../src/core/i18n';
 import { dateTime } from '../src/core/format';
 
@@ -54,6 +56,158 @@ describe('Dutch translation', () => {
       'Koersen komen uit een simulator, verankerd aan je vorige sessie. Het is geen live marktfeed.',
     );
     expect(tr('something unknown')).toBe('something unknown');
+  });
+
+  it('translates every reason why a strategy is not swapped or chosen, also in a list', () => {
+    setLang('nl');
+    const d = 'EMA 10/50 cross · SL 1.5×ATR · TP 2R';
+    const nl = 'EMA 10/50-kruising · SL 1.5×ATR · TP 2R';
+    expect(tr(`The best candidate scores 0.74; it takes 2.86 to replace ${d} (2.21)`)).toBe(`De beste kandidaat scoort 0.74; er is 2.86 nodig om ${nl} (2.21) te vervangen`);
+    expect(tr('AUTOPILOT skipped BUY EURUSD: lesson "Avoid trades against the 200 EMA", as a precaution until it is checked on the prices and costs of now')).toMatch(/: les "[^"]+", uit voorzorg tot hij is gecontroleerd met de koersen en kosten van nu$/);
+    expect(tr('AUTOPILOT drops a lesson: Avoid trades against the 200 EMA. For a day it could not be checked on the prices and costs of now')).toMatch(/^AUTOPILOT laat een les vallen: [^.]+\. Een dag lang kon hij niet worden gecontroleerd met de koersen en kosten van nu$/);
+    expect(trLines('  Avoid trades against the 200 EMA (waits for a new check)')).toMatch(/^  \D+200 EMA.* \(wacht op een nieuwe controle\)$/);
+    expect(tr(PRECAUTION)).toMatch(/^Wacht op een controle met de koersen en kosten van nu\. .+ alleen uit voorzorg tegen$/);
+    expect(tr('Replaced by a stronger candidate (score 3.00 vs 2.00, estimated from 37 validation trades)')).toBe(
+      'Vervangen door een sterkere kandidaat (score 3.00 tegen 2.00, geschat uit 37 validatietrades)',
+    );
+    expect(tr('Replaced by a stronger candidate (score 3.00 vs 2.00)')).toBe('Vervangen door een sterkere kandidaat (score 3.00 tegen 2.00)');
+    expect(tr('Not validated: no profit on the validation data; 3 validation trades (needs 40); profit factor 0.50 (needs 1.10)')).toBe(
+      'Niet gevalideerd: geen winst op de validatiedata; 3 validatietrades (40 nodig); winstfactor 0.50 (1.10 nodig)',
+    );
+    expect(tr('Strict mode also asks for the last check: SQN 0.80 (needs 1.00); profitable on 2 of 5 pairs (needs 60%)')).toBe(
+      'Strenge modus vraagt ook de extra controle: SQN 0.80 (1.00 nodig); winst op 2 van de 5 paren (60% nodig)',
+    );
+    expect(tr(`All places are taken: it takes a score of 2.60 to replace ${d}`)).toBe(`Alle plekken zijn bezet: er is een score van 2.60 nodig om ${nl} te vervangen`);
+    expect(tr('AUTOPILOT drops a lesson: Avoid entries in the Asia session. History disagrees: those 45 trades made +3.1R in total')).toBe(
+      'AUTOPILOT laat een les vallen: Vermijd instappen in de Azië-sessie. Historie spreekt het tegen: die 45 trades leverden in totaal +3.1R op',
+    );
+    expect(
+      tr('Live: 10 trades averaged -0.90R vs 0.10R otherwise. History agrees: those 45 trades lost -3.1R in total. Checked again: History disagrees: those 40 trades made +1.0R in total'),
+    ).toBe(
+      'Live: 10 trades gemiddeld -0.90R tegen 0.10R anders. Historie bevestigt: die 45 trades verloren in totaal -3.1R. Opnieuw gecontroleerd: Historie spreekt het tegen: die 40 trades leverden in totaal +1.0R op',
+    );
+    expect(tr('AUTOPILOT skipped BUY EURUSD: the moment to enter was 22 minutes ago')).toBe('AUTOPILOT slaat over: KOOP EURUSD: het instapmoment was 22 minuten geleden');
+    for (const s of [
+      'AUTOPILOT holds back a swap: 1 strategies on probation have too few trades in history for a fair comparison',
+      'There are more strategies than places, so none is replaced',
+      'The leaderboard has no candidate now',
+      'No strategy can make room: each has traded five times, is active or has an open position',
+      '1 strategies on probation have no score on the prices in use yet',
+      'No candidate fits beside the strategies that stay (the same bet, or a full family)',
+      'Benched before, on its own results',
+      'Leaving: waits for its position to close',
+      `The same bet as ${d}`,
+      'Its family already has its share of the places',
+      'A place is free: it is among the next to be chosen',
+      'All places are taken',
+      'All places are taken. At most one strategy is replaced every ten minutes',
+      'All places are taken. 1 strategies on probation have too few trades in history for a fair comparison',
+      `Its score is high enough to replace ${d}, but the rules above it come first`,
+      "No valid price for EURUSD: the account can't be valued, so no new orders",
+      'No price to convert EURJPY with',
+      'A stop loss or take profit must be a valid price',
+    ])
+      expect(tr(s)).not.toMatch(/\b(the|places|swap|price|with|replace|strategies|bet|waits)\b/i);
+  });
+
+  it('tells in plain Dutch where a saved state came from, and why the bot has no prices', () => {
+    setLang('nl');
+    expect(tr('NEONFX · The saved state is missing. Restored from neonfx-state.good.json of 2026-12-01T10:00:00.000Z, kept as /app/data/a.json: what happened after that is not in it')).toBe(
+      'NEONFX · De bewaarde status ontbreekt. Hersteld uit neonfx-state.good.json van 2026-12-01T10:00:00.000Z, bewaard als /app/data/a.json: wat daarna is gebeurd, staat er niet in',
+    );
+    expect(
+      tr("The saved state can't be used (the file is empty); it is kept as /app/data/a.json. neonfx-state.good.json can't be used (it is not a saved state); it is kept as /app/data/b.json. Restored from neonfx-state.json.tmp of 2026-12-01T10:00:00.000Z, kept as /app/data/c.json: what happened after that is not in it"),
+    ).toBe(
+      'De bewaarde status is onbruikbaar (het bestand is leeg) en blijft bewaard als /app/data/a.json. neonfx-state.good.json is onbruikbaar (het is geen bewaarde status) en blijft bewaard als /app/data/b.json. Hersteld uit neonfx-state.json.tmp van 2026-12-01T10:00:00.000Z, bewaard als /app/data/c.json: wat daarna is gebeurd, staat er niet in',
+    );
+    expect(
+      tr('The saved state is missing. Restored from neonfx-state.good.json of 2026-12-01T10:00:00.000Z, kept as /app/data/e.json: what happened after that is not in it. neonfx-state.json.tmp is not used; it is kept as /app/data/c.json. neonfx-state.good.json.tmp is not used; it is kept as /app/data/d.json'),
+    ).toBe(
+      'De bewaarde status ontbreekt. Hersteld uit neonfx-state.good.json van 2026-12-01T10:00:00.000Z, bewaard als /app/data/e.json: wat daarna is gebeurd, staat er niet in. neonfx-state.json.tmp is niet gebruikt en blijft bewaard als /app/data/c.json. neonfx-state.good.json.tmp is niet gebruikt en blijft bewaard als /app/data/d.json',
+    );
+    expect(tr("The saved state is missing. neonfx-state.good.json can't be used (the account in it is missing or not valid); it is kept as /app/data/b.json. There is no good copy, so this is a new start. Kept here: b.json, c.json")).toBe(
+      'De bewaarde status ontbreekt. neonfx-state.good.json is onbruikbaar (de rekening erin ontbreekt of klopt niet) en blijft bewaard als /app/data/b.json. Er is geen goede kopie, dus de bot begint opnieuw. Hier bewaard: b.json, c.json',
+    );
+    expect(
+      tr('The saved state of 2026-12-01T10:00:00.000Z is older than neonfx-state.good.json of 2026-12-01T12:00:00.000Z; it is kept as /app/data/a.json. Restored from neonfx-state.good.json of 2026-12-01T12:00:00.000Z, kept as /app/data/b.json: what happened after that is not in it'),
+    ).toBe(
+      'De bewaarde status van 2026-12-01T10:00:00.000Z is ouder dan neonfx-state.good.json van 2026-12-01T12:00:00.000Z en blijft bewaard als /app/data/a.json. Hersteld uit neonfx-state.good.json van 2026-12-01T12:00:00.000Z, bewaard als /app/data/b.json: wat daarna is gebeurd, staat er niet in',
+    );
+    expect(tr("neonfx-state.good.json can't be used (the file is empty); it is kept as /app/data/a.json. neonfx-state.json.tmp can't be used (it is not a saved state); it is kept as /app/data/b.json")).toBe(
+      'neonfx-state.good.json is onbruikbaar (het bestand is leeg) en blijft bewaard als /app/data/a.json. neonfx-state.json.tmp is onbruikbaar (het is geen bewaarde status) en blijft bewaard als /app/data/b.json',
+    );
+    const unclear = (kept: string) =>
+      `It is not clear which saved account is the right one, so nothing is traded or saved. neonfx-state.json: saved 2026-12-01T10:00:00.000Z, balance 9924.01, 9 closed trades, 1 open positions, 0 waiting orders, next number 1019; neonfx-state.good.json can't be read (EACCES: permission denied, open '/app/data/neonfx-state.good.json'); neonfx-state.json.tmp can't be used (the file is empty)${kept}. Stop the bot, move each file that should not be used to another folder, and start it again`;
+    const nl = (kept: string) =>
+      `Het is niet duidelijk welke bewaarde rekening de juiste is, dus er wordt niet gehandeld en niets opgeslagen. neonfx-state.json: opgeslagen 2026-12-01T10:00:00.000Z, saldo 9924.01, 9 gesloten trades, 1 open posities, 0 wachtende orders, volgend nummer 1019; neonfx-state.good.json is niet te lezen (EACCES: permission denied, open '/app/data/neonfx-state.good.json'); neonfx-state.json.tmp is onbruikbaar (het bestand is leeg)${kept}. Stop de bot, verplaats elk bestand dat niet gebruikt moet worden naar een andere map en start hem opnieuw`;
+    expect(tr(`NEONFX · ${unclear('. Kept as a.json, b.json')}`)).toBe(`NEONFX · ${nl('. Bewaard als a.json, b.json')}`);
+    expect(tr(`The state is not saved: ${unclear('')}`)).toBe(`De status wordt niet opgeslagen: ${nl('')}`);
+    const figures = 'balance 9924.01, 9 closed trades, 1 open positions, 0 waiting orders, next number 1019';
+    expect(
+      tr(
+        `Could not save state: neonfx-state.json was changed by something else while the bot was running, so nothing is traded or saved. neonfx-state.json: saved 2026-12-01T10:00:00.000Z, ${figures}, 8 strategies, 12 earlier ones, 2 lessons, 1 benched for good, 24 rules on the leaderboard, 5000 tested; neonfx-state.good.json can't be used (it was changed after the bot saved it), but the account in it is valid: ${figures}. Not the same in each: account, autopilot, equity, lab. Kept as a.json, b.json. Stop the bot, move each file that should not be used to another folder, and start it again`,
+      ),
+    ).toBe(
+      'Status opslaan mislukt: neonfx-state.json is door iets anders toegevoegd of gewijzigd terwijl de bot draaide, dus er wordt niet gehandeld en niets opgeslagen. neonfx-state.json: opgeslagen 2026-12-01T10:00:00.000Z, saldo 9924.01, 9 gesloten trades, 1 open posities, 0 wachtende orders, volgend nummer 1019, 8 strategieën, 12 eerdere, 2 lessen, 1 voorgoed op de bank, 24 regels op de ranglijst, 5000 getest; neonfx-state.good.json is onbruikbaar (het is gewijzigd nadat de bot het had opgeslagen), maar de rekening erin klopt wel: saldo 9924.01, 9 gesloten trades, 1 open posities, 0 wachtende orders, volgend nummer 1019. Niet overal gelijk: rekening, autopilot, vermogensverloop, lab. Bewaard als a.json, b.json. Stop de bot, verplaats elk bestand dat niet gebruikt moet worden naar een andere map en start hem opnieuw',
+    );
+    expect(
+      tr('NEONFX bot stopped (SIGTERM). Nothing was saved: the bot was waiting for its owner. neonfx-state.json was changed by something else while the bot was running, so nothing is traded or saved. What this bot had not saved yet could not be kept either: ENOSPC: no space left'),
+    ).toBe(
+      'NEONFX-bot gestopt (SIGTERM). Er is niets opgeslagen: de bot wachtte op zijn eigenaar. neonfx-state.json is door iets anders toegevoegd of gewijzigd terwijl de bot draaide, dus er wordt niet gehandeld en niets opgeslagen. Ook wat deze bot nog niet had opgeslagen, kon niet worden bewaard: ENOSPC: no space left',
+    );
+    for (const part of ['leaderboard', 'equity history', 'daily report']) expect(tr(`not saved, because it could not be loaded again: the ${part} in it is not valid`)).toMatch(/^niet opgeslagen, want .+: (de|het) \S+ erin klopt niet$/);
+    for (const why of ['it was not saved by this version of the bot', 'the links to the practice trades in it are not valid']) expect(tr(why)).not.toMatch(/\b(it|the|was|valid)\b/);
+    expect(tr('NEONFX · NEONFX_OANDA_TRADE is ignored: NEONFX never sends an order, a close or another stop to a broker')).toBe(
+      'NEONFX · NEONFX_OANDA_TRADE wordt genegeerd: NEONFX stuurt nooit een order, sluiting of andere stop naar een broker',
+    );
+    for (const [trades, it, n] of [['practice trade that was', 'it', '1 oefentrade die'], ['practice trades that were', 'them', '3 oefentrades die']]) {
+      expect(tr(`${n[0]} ${trades} copied before may still be open at OANDA. NEONFX does not touch ${it}: check ${it} there by hand`)).toMatch(new RegExp(`^${n} eerder .+ misschien nog open bij OANDA\\. NEONFX doet daar niets mee: controleer .+ zelf$`));
+    }
+    expect(tr("NEONFX · The good copy can't be renewed: EISDIR: illegal operation")).toBe('NEONFX · De goede kopie kan niet worden vernieuwd: EISDIR: illegal operation');
+    expect(tr("The saved state is missing. The good copy can't be renewed: EACCES")).toBe('De bewaarde status ontbreekt. De goede kopie kan niet worden vernieuwd: EACCES');
+    for (const [what, nl] of [
+      ['neonfx-state.good.json.0123456789abcdef.tmp was changed by something else while the bot was running', 'neonfx-state.good.json.0123456789abcdef.tmp is door iets anders toegevoegd of gewijzigd terwijl de bot draaide'],
+      ['neonfx-state.json does not hold what was written to it', 'in neonfx-state.json staat niet wat is weggeschreven'],
+      ["neonfx-state.json.tmp can't be read any more", 'neonfx-state.json.tmp is niet meer te lezen'],
+    ]) {
+      expect(tr(`${what}, so nothing is traded or saved. neonfx-state.json.0123456789abcdef.tmp: saved 2026-12-01T10:00:00.000Z, ${figures}. Kept as a.json. Stop the bot, move each file that should not be used to another folder, and start it again`)).toMatch(
+        new RegExp(`^${nl}, dus er wordt niet gehandeld en niets opgeslagen\\. neonfx-state\\.json\\.0123456789abcdef\\.tmp: opgeslagen 2026-12-01T10:00:00\\.000Z, saldo 9924\\.01, .+ Bewaard als a\\.json\\. Stop de bot, verplaats`),
+      );
+      expect(tr(`${what}, so nothing is traded or saved. What this bot had not saved yet could not be kept either: ENOSPC`)).toBe(`${nl}, dus er wordt niet gehandeld en niets opgeslagen. Ook wat deze bot nog niet had opgeslagen, kon niet worden bewaard: ENOSPC`);
+    }
+    expect(tr(ON_HOLD)).toBe('De bot staat op pauze: het is niet duidelijk welke bewaarde rekening de juiste is, dus hij wacht op zijn eigenaar');
+    expect(tr('NEONFX bot stopped (SIGTERM). Nothing was saved: the bot was waiting for its owner.')).toBe('NEONFX-bot gestopt (SIGTERM). Er is niets opgeslagen: de bot wachtte op zijn eigenaar.');
+    expect(tr('NEONFX bot stopped (SIGTERM). Equity $9,924.01. State NOT saved: the file is empty')).toBe('NEONFX-bot gestopt (SIGTERM). Equity $9,924.01. Toestand NIET opgeslagen: het bestand is leeg');
+    expect(tr('Could not save state: not saved, because it could not be loaded again: the strategies in it are not valid')).toBe(
+      'Status opslaan mislukt: niet opgeslagen, want dit is niet opnieuw te laden: de strategieën erin kloppen niet',
+    );
+    expect(tr(NO_BROKER)).toBe('De bot staat op pauze: er is geen broker ingesteld. Stel er een in, of sta nagemaakte koersen toe met NEONFX_SIMULATOR=on');
+    expect(tr(`NEONFX · ${NO_BROKER}. Until then nothing opens or closes, and open positions wait`)).toBe(
+      'NEONFX · De bot staat op pauze: er is geen broker ingesteld. Stel er een in, of sta nagemaakte koersen toe met NEONFX_SIMULATOR=on. Tot dan opent en sluit er niets en wachten open posities',
+    );
+    for (const s of ['PAUSED · no broker is set up', 'The simulator is on (NEONFX_SIMULATOR): this paper account now trades on made-up prices', 'the file does not hold what was written to it']) {
+      expect(tr(s)).not.toMatch(/\b(no|the|on|prices|paper|file|was|hold)\b/i);
+    }
+  });
+
+  it('says in plain Dutch that another bot took the folder over, or that the folder can not be read', () => {
+    setLang('nl');
+    expect(tr(TAKEN_OVER)).toBe('De bot staat op pauze: een andere NEONFX-bot heeft deze datamap overgenomen, dus deze doet niets meer: stop hem');
+    expect(tr(IN_DOUBT)).toBe('Handelen wacht: deze bot kan nu niet nagaan of de datamap nog van hem is');
+    expect(tr("This bot can't check that it still owns the data folder, so nothing is saved now: EIO: i/o error")).toBe(
+      'Deze bot kan niet nagaan of de datamap nog van hem is, dus er wordt nu niets opgeslagen: EIO: i/o error',
+    );
+    expect(tr("The state is written, but this bot can't check that it still owns the data folder, so it does not count as saved: EIO: i/o error")).toBe(
+      'De status is weggeschreven, maar deze bot kan niet nagaan of de datamap nog van hem is, dus dit telt niet als opgeslagen: EIO: i/o error',
+    );
+    expect(tr("The data folder can't be read any more, so nothing is traded or saved. What this bot had not saved yet is kept, but not everything else could be looked at and kept: EACCES: permission denied, scandir 'data'")).toBe(
+      "De datamap is niet meer te lezen, dus er wordt niet gehandeld en niets opgeslagen. Wat deze bot nog niet had opgeslagen, is bewaard, maar niet alles daarnaast kon worden bekeken en bewaard: EACCES: permission denied, scandir 'data'",
+    );
+    expect(
+      tr("The data folder can't be read any more, so nothing is traded or saved. neonfx-state.json: saved 2026-12-01T10:00:00.000Z. Kept as neonfx-state.original-0123456789ab.json. Stop the bot, move each file that should not be used to another folder, and start it again"),
+    ).toBe(
+      'De datamap is niet meer te lezen, dus er wordt niet gehandeld en niets opgeslagen. neonfx-state.json: opgeslagen 2026-12-01T10:00:00.000Z. Bewaard als neonfx-state.original-0123456789ab.json. Stop de bot, verplaats elk bestand dat niet gebruikt moet worden naar een andere map en start hem opnieuw',
+    );
   });
 
   it('translates multi-line bot messages, keeping indentation', () => {

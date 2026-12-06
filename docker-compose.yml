@@ -28,6 +28,9 @@ services:
       # NEONFX_TELEGRAM_CHAT: "${NEONFX_TELEGRAM_CHAT}"
       # NEONFX_NTFY_URL: "https://ntfy.sh/your-long-random-topic"
       # NEONFX_DISCORD_WEBHOOK: "${NEONFX_DISCORD_WEBHOOK}"
+      # Without any broker setting the bot is paused. "on" allows made-up prices instead (for trying
+      # things out, with a data folder of its own). Never used when there are broker settings.
+      NEONFX_SIMULATOR: "${NEONFX_SIMULATOR:-off}"
       # Real prices from an OANDA practice (demo) account. Real-money accounts are not supported.
       NEONFX_OANDA_TOKEN: "${NEONFX_OANDA_TOKEN:-}"
       # cTrader demo account (real broker prices). Values come from /opt/neonfx/.env (neonfx-set-ctrader).
@@ -37,7 +40,7 @@ services:
       NEONFX_CTRADER_REFRESH_TOKEN: "${NEONFX_CTRADER_REFRESH_TOKEN:-}"
       NEONFX_CTRADER_ACCOUNT: "${NEONFX_CTRADER_ACCOUNT:-}"
       # NEONFX_OANDA_ACCOUNT: ""             # optional, default: first account of the token
-      # NEONFX_OANDA_TRADE: "off"            # "on" copies the bot's trades to the practice account
-      # NEONFX_OANDA_MAX_UNITS: "100000"
+      # NEONFX never sends an order, a close or a stop to a broker: OANDA and cTrader only give prices.
+      # NEONFX_OANDA_TRADE and NEONFX_OANDA_MAX_UNITS do nothing any more (see README).
       # Terminal access token (default: generated in data/neonfx-token.txt)
       # NEONFX_TOKEN: "${NEONFX_TOKEN}"

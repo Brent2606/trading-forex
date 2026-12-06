@@ -1,12 +1,12 @@
+import { readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { freshMirrorState, fromOanda, OandaClient, OandaError, OandaMarket, OandaMirror, resolveBaseUrl, toOanda } from '../bot/oanda';
-import { DEFAULT_GUARD, DEFAULT_SETTINGS, freshState, TradingEngine, type Position } from '../src/core/account';
+import * as oanda from '../bot/oanda';
+import { fromOanda, OandaClient, OandaError, OandaMarket, resolveBaseUrl, toOanda } from '../bot/oanda';
 import { INSTRUMENTS } from '../src/core/instruments';
-import { FakeMarket } from './helpers';
 
-/** A small fake of the OANDA v20 REST API (only what NEONFX uses). */
+/** A small fake of the OANDA v20 REST API. It also accepts orders, closes and other stops, so a test can see that none is sent. */
 const TOKEN = 'practice-token';
 const ACCOUNT = '101-004-1234567-001';
 const H = 3_600_000;
@@ -143,72 +143,48 @@ describe('OANDA market', () => {
   });
 });
 
-describe('OANDA order mirror', () => {
-  function setup() {
-    const fm = new FakeMarket();
-    const engine = new TradingEngine(freshState({ ...DEFAULT_SETTINGS, commissionPerLot: 0 }, DEFAULT_GUARD), fm);
-    engine.onTick();
-    const logs: { m: string; important?: boolean }[] = [];
-    const mirror = new OandaMirror(new OandaClient(base, TOKEN), ACCOUNT, freshMirrorState(), engine, fm.mid, 60_000, (m, important) => logs.push({ m, important }), 0);
-    return { fm, engine, mirror, logs };
-  }
-
-  it('mirrors an open with scaled units and stops, then closes it', async () => {
-    const { engine, mirror } = setup();
-    await mirror.refreshAccount();
-    expect(mirror.currency).toBe('EUR');
-    expect(mirror.navUsd).toBeCloseTo(50_000 * 1.10005, 6);
-    const r = engine.submit({ symbol: 'EURUSD', side: 'sell', units: 10_000, type: 'market', slPips: 20, tpPips: 40 });
-    expect(r.ok).toBe(true);
-    const p = (r as { value: Position }).value;
-    calls.length = 0;
-    await mirror.onOpen(p);
-    const order = calls.find((c) => c.method === 'POST')!.body as { order: Record<string, unknown> };
-    // paper units scaled by practice NAV (55,002.50 USD) / paper equity, capped at 60,000; negative = sell
-    const expectedUnits = Math.round(10_000 * ((50_000 * 1.10005) / engine.metrics().equity));
-    expect(expectedUnits).toBeGreaterThan(55_000);
-    expect(order.order).toEqual({
-      type: 'MARKET',
-      instrument: 'EUR_USD',
-      units: String(-expectedUnits),
-      timeInForce: 'FOK',
-      positionFill: 'DEFAULT',
-      stopLossOnFill: { price: '1.10200', timeInForce: 'GTC' },
-      takeProfitOnFill: { price: '1.09600', timeInForce: 'GTC' },
-    });
-    const tradeId = mirror.state.trades[String(p.id)];
-    expect(tradeId).toBeDefined();
-    // trailing / edited stop is synced
-    expect(engine.modify(p.id, { sl: 1.1015 }).ok).toBe(true);
-    calls.length = 0;
-    await mirror.syncStops();
-    expect(calls[0]).toMatchObject({ method: 'PUT', path: `/v3/accounts/${ACCOUNT}/trades/${tradeId}/orders`, body: { stopLoss: { price: '1.10150', timeInForce: 'GTC' } } });
-    // manual close
-    const closed = engine.close(p.id);
-    expect(closed.ok).toBe(true);
-    await mirror.onClose((closed as { value: Parameters<OandaMirror['onClose']>[0] }).value);
-    expect(trades.has(tradeId)).toBe(false);
-    expect(mirror.state.trades[String(p.id)]).toBeUndefined();
+describe('OANDA is only read', () => {
+  it('there is nothing that could send an order, a close or another stop', () => {
+    // Anything that is added here has to be looked at.
+    expect(Object.keys(oanda).sort()).toEqual(['OANDA_PRACTICE', 'OandaClient', 'OandaError', 'OandaMarket', 'fromOanda', 'resolveBaseUrl', 'toOanda']);
+    expect(Object.getOwnPropertyNames(OandaClient.prototype).sort()).toEqual(['candles', 'constructor', 'firstAccount', 'get', 'pricing']);
+    const source = readFileSync('bot/oanda.ts', 'utf8').replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, '');
+    // One place from which something is sent, which always asks and never has a body.
+    expect([source.match(/fetch\(/g)?.length, source.match(/method\b.*/g), /\bbody\b|POST|PUT|PATCH|DELETE/.test(source)]).toEqual([1, ["method: 'GET',"], false]);
+    expect(source.match(/\/v3\/[^`'?]*/g)).toEqual(['/v3/accounts', '/v3/accounts/${account}/pricing', '/v3/instruments/${instrument}/candles']);
   });
 
-  it('handles a stop that OANDA already executed', async () => {
-    const { engine, mirror, logs, fm } = setup();
-    const p = (engine.submit({ symbol: 'EURUSD', side: 'buy', units: 10_000, type: 'market', slPips: 10 }) as { value: Position }).value;
-    await mirror.onOpen(p);
-    trades.delete(mirror.state.trades[String(p.id)]); // OANDA closed it first
-    fm.set('EURUSD', 1.0985);
-    const closes: Parameters<OandaMirror['onClose']>[0][] = [];
-    engine.on((e) => e.type === 'close' && closes.push(e.trade));
-    engine.onTick();
-    await mirror.onClose(closes[0]);
-    expect(logs.some((l) => /already closed/.test(l.m))).toBe(true);
+  it('it only asks, whatever it is asked to do', async () => {
+    calls.length = 0;
+    const c = new OandaClient(base, TOKEN);
+    const odd = [ACCOUNT, `${ACCOUNT}/orders`, `${ACCOUNT}/trades/500/close#`, '../../orders', 'x', ''];
+    for (const x of odd) {
+      for (const ask of [() => c.pricing(x, ['EUR_USD', x]), () => c.candles(x, 'H1', 1), () => c.firstAccount()]) await ask().catch(() => undefined);
+    }
+    // Also when it is called in a way that its types do not allow.
+    const get = (c as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>).get.bind(c);
+    for (const extra of [[], [{ order: {} }], ['POST', { order: {} }], [{ method: 'PUT', body: '{}' }]]) await get(`/v3/accounts/${ACCOUNT}/orders`, ...extra).catch(() => undefined);
+    expect(calls.length).toBeGreaterThan(15);
+    expect(calls.filter((x) => x.method !== 'GET' || x.body !== undefined)).toEqual([]);
+    expect(trades.size).toBe(0);
   });
 
-  it('reports a rejected order as important', async () => {
-    const { engine, mirror, logs } = setup();
-    const p = (engine.submit({ symbol: 'GBPJPY', side: 'buy', units: 1000, type: 'market', slPips: 30 }) as { value: Position } | { ok: false }) as { value?: Position };
-    if (!p.value) return; // FakeMarket has no GBPJPY quote: nothing to mirror
-    await mirror.onOpen(p.value);
-    expect(logs.find((l) => /did not fill/.test(l.m))?.important).toBe(true);
+  it('loading history, prices, a failure and the repair of missed bars are all questions', async () => {
+    calls.length = 0;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(Date.UTC(2026, 10, 25, 14, 0)));
+    try {
+      const m = await OandaMarket.create(new OandaClient(base, TOKEN), ACCOUNT, () => undefined, 400, 60);
+      for (const minutes of [1, 2, 30, 31, 300]) {
+        vi.setSystemTime(new Date(Date.UTC(2026, 10, 25, 14, minutes)));
+        await m.poll();
+      }
+      m.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(calls.filter((x) => x.path.includes('/pricing')).length).toBeGreaterThan(5);
+    expect(calls.filter((x) => x.method !== 'GET' || x.body !== undefined)).toEqual([]);
+    expect(trades.size).toBe(0);
   });
 });

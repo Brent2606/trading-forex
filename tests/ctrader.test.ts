@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CTraderClient,
   CTraderError,
   CTraderMarket,
+  MAY_SEND,
   normalizeBrokerSymbol,
   PT,
   resolveCtraderUrl,
@@ -11,109 +12,9 @@ import {
   type WsLike,
 } from '../bot/ctrader';
 import { INSTRUMENTS } from '../src/core/instruments';
+import { FakeCtrader, FakeWs } from './fakeCtrader';
 
 const MIN = 60_000;
-const H = 3_600_000;
-
-/** In-memory fake of the cTrader Open API JSON endpoint (only what NEONFX uses). */
-class FakeCtrader {
-  sockets: FakeWs[] = [];
-  received: { payloadType: number; payload: Record<string, unknown> }[] = [];
-  accounts: Record<string, unknown>[] = [{ ctidTraderAccountId: 777, isLive: false, traderLogin: 5550001, brokerTitleShort: 'DemoBroker' }];
-  validAccess = 'access-1';
-  refreshCount = 0;
-  failAppAuth = false;
-  symbolNames = INSTRUMENTS.map((i) => `${i.symbol}.r`);
-
-  factory = (url: string): WsLike => {
-    const ws = new FakeWs(this, url);
-    this.sockets.push(ws);
-    queueMicrotask(() => ws.onopen?.());
-    return ws;
-  };
-
-  get last(): FakeWs {
-    return this.sockets[this.sockets.length - 1];
-  }
-
-  answer(ws: FakeWs, raw: string): void {
-    const msg = JSON.parse(raw) as { clientMsgId?: string; payloadType: number; payload: Record<string, unknown> };
-    this.received.push({ payloadType: msg.payloadType, payload: msg.payload });
-    const reply = (payloadType: number, payload: Record<string, unknown>) =>
-      queueMicrotask(() => ws.onmessage?.({ data: JSON.stringify({ clientMsgId: msg.clientMsgId, payloadType, payload }) }));
-    const err = (code: string) => reply(PT.OA_ERROR_RES, { errorCode: code, description: code.toLowerCase() });
-    const p = msg.payload;
-    switch (msg.payloadType) {
-      case PT.HEARTBEAT:
-        return;
-      case PT.APP_AUTH_REQ:
-        return this.failAppAuth || p.clientSecret !== 'secret' ? err('CH_CLIENT_AUTH_FAILURE') : reply(PT.APP_AUTH_RES, {});
-      case PT.ACCOUNT_LIST_REQ:
-        return p.accessToken !== this.validAccess
-          ? err('CH_ACCESS_TOKEN_INVALID')
-          : reply(PT.ACCOUNT_LIST_RES, { accessToken: p.accessToken, permissionScope: 1, ctidTraderAccount: this.accounts });
-      case PT.REFRESH_TOKEN_REQ:
-        if (p.refreshToken !== `refresh-${this.refreshCount + 1}`) return err('CH_ACCESS_TOKEN_INVALID');
-        this.refreshCount++;
-        this.validAccess = `access-${this.refreshCount + 1}`;
-        return reply(PT.REFRESH_TOKEN_RES, { accessToken: this.validAccess, tokenType: 'bearer', expiresIn: 2628000, refreshToken: `refresh-${this.refreshCount + 1}` });
-      case PT.ACCOUNT_AUTH_REQ:
-        return p.accessToken !== this.validAccess ? err('CH_ACCESS_TOKEN_INVALID') : reply(PT.ACCOUNT_AUTH_RES, { ctidTraderAccountId: p.ctidTraderAccountId });
-      case PT.SYMBOLS_LIST_REQ:
-        return reply(PT.SYMBOLS_LIST_RES, {
-          symbol: [
-            ...this.symbolNames.map((n, i) => ({ symbolId: 100 + i, symbolName: n, enabled: true })),
-            { symbolId: 999, symbolName: 'XAUUSD', enabled: true },
-          ],
-        });
-      case PT.SYMBOL_BY_ID_REQ:
-        return reply(PT.SYMBOL_BY_ID_RES, {
-          symbol: (p.symbolId as number[]).map((id) => ({ symbolId: id, digits: this.symbolNames[id - 100]?.includes('JPY') ? 3 : 5 })),
-        });
-      case PT.TRENDBARS_REQ: {
-        const from = p.fromTimestamp as number;
-        const to = p.toTimestamp as number;
-        const step = p.period === 9 ? H : MIN;
-        const jpy = this.symbolNames[(p.symbolId as number) - 100]?.includes('JPY');
-        const base = jpy ? 15_000_000 : 110_000;
-        const bars = [];
-        for (let t = Math.ceil(from / step) * step; t < to; t += step) {
-          bars.push({ low: base, deltaOpen: 10, deltaHigh: 30, deltaClose: 20, utcTimestampInMinutes: t / MIN, volume: 5, period: p.period });
-        }
-        return reply(PT.TRENDBARS_RES, { ctidTraderAccountId: 777, period: p.period, trendbar: bars, symbolId: p.symbolId });
-      }
-      case PT.SUBSCRIBE_SPOTS_REQ:
-        return reply(PT.SUBSCRIBE_SPOTS_RES, { ctidTraderAccountId: 777 });
-      default:
-        return err('UNKNOWN');
-    }
-  }
-
-  /** Pushes an unsolicited event to the latest socket. */
-  push(payloadType: number, payload: Record<string, unknown>): void {
-    this.last.onmessage?.({ data: JSON.stringify({ payloadType, payload }) });
-  }
-}
-
-class FakeWs implements WsLike {
-  onopen: ((ev?: unknown) => void) | null = null;
-  onmessage: ((ev: { data: unknown }) => void) | null = null;
-  onclose: ((ev?: unknown) => void) | null = null;
-  onerror: ((ev?: unknown) => void) | null = null;
-  closed = false;
-  constructor(
-    private readonly server: FakeCtrader,
-    readonly url: string,
-  ) {}
-  send(data: string): void {
-    if (!this.closed) this.server.answer(this, data);
-  }
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    queueMicrotask(() => this.onclose?.());
-  }
-}
 
 const tokens = (): Tokens => ({ accessToken: 'access-1', refreshToken: 'refresh-1', expiresAt: 0 });
 let markets: CTraderMarket[] = [];
@@ -146,6 +47,49 @@ describe('cTrader helpers', () => {
     expect(resolveCtraderUrl('ws://127.0.0.1:9999')).toBe('ws://127.0.0.1:9999');
   });
 
+  it('connects only to the demo address, or to one on this computer for tests: any other address is refused before it is used', () => {
+    for (const ok of [undefined, '', 'wss://demo.ctraderapi.com:5036', ' wss://demo.ctraderapi.com:5035 ', 'wss://DEMO.ctraderapi.com:5036', 'ws://localhost:1', 'ws://[::1]:1', 'wss://127.0.0.1:9']) {
+      expect(() => resolveCtraderUrl(ok)).not.toThrow();
+    }
+    const refused = [
+      'wss://live.ctraderapi.com:5036',
+      'wss://LIVE.ctraderapi.com:5036',
+      'wss://live-uk.ctraderapi.com:5036',
+      'wss://live1.example.com:5036',
+      'wss://demo.ctraderapi.com.example.com:5036',
+      'wss://demo.ctraderapi.com@example.com:5036',
+      'wss://xdemo.ctraderapi.com:5036',
+      'wss://ctraderapi.com:5036',
+      'wss://example.com:5036',
+      'wss://203.0.113.7:5036',
+      'ws://demo.ctraderapi.com:5036',
+      'https://demo.ctraderapi.com',
+      'demo.ctraderapi.com:5036',
+      'not an address',
+    ];
+    for (const url of refused) {
+      let e: unknown = null;
+      try {
+        resolveCtraderUrl(url);
+      } catch (x) {
+        e = x;
+      }
+      expect([url, e instanceof CTraderError && ['LIVE_REFUSED', 'BAD_URL'].includes(e.code)]).toEqual([url, true]);
+    }
+  });
+
+  it('can not be made to send more while it runs: the list of what it may send can not be changed', async () => {
+    expect(Object.isFrozen(MAY_SEND)).toBe(true);
+    expect(() => (MAY_SEND as number[]).push(2106)).toThrow();
+    const fake = new FakeCtrader();
+    const c = new CTraderClient('ws://127.0.0.1:1', fake.factory);
+    await c.connect();
+    const sent = fake.received.length;
+    await expect(c.request(2106, { ctidTraderAccountId: 1 })).rejects.toMatchObject({ code: 'NOT_ALLOWED' });
+    expect(fake.received.length).toBe(sent);
+    c.close();
+  });
+
   it('maps broker symbol names to NEONFX pairs', () => {
     expect(normalizeBrokerSymbol('EURUSD')).toBe('EURUSD');
     expect(normalizeBrokerSymbol('EURUSD.r')).toBe('EURUSD');
@@ -170,6 +114,21 @@ describe('cTrader helpers', () => {
     await expect(c.request(PT.APP_AUTH_REQ, { clientId: 'id', clientSecret: 'nope' })).rejects.toMatchObject({ code: 'CH_CLIENT_AUTH_FAILURE' });
     await expect(c.request(PT.APP_AUTH_REQ, { clientId: 'id', clientSecret: 'secret' })).resolves.toEqual({});
     c.close();
+  });
+
+  it('never sends an order, a close, a cancel or a stop change, whatever it is asked: those never leave this computer', async () => {
+    const fake = new FakeCtrader();
+    const c = new CTraderClient('ws://127.0.0.1:1', fake.factory);
+    await c.connect();
+    const sent = fake.received.length;
+    // ProtoOANewOrderReq, ProtoOACancelOrderReq, ProtoOAAmendOrderReq, ProtoOAAmendPositionSLTPReq, ProtoOAClosePositionReq, and one that does not exist.
+    for (const order of [2106, 2108, 2109, 2110, 2111, 2999]) {
+      await expect(c.request(order, { ctidTraderAccountId: 1, symbolId: 1, orderType: 1, tradeSide: 1, volume: 100_000 })).rejects.toMatchObject({ code: 'NOT_ALLOWED' });
+    }
+    expect(fake.received.length).toBe(sent);
+    c.close();
+    // Only what logs in and asks for accounts, symbols, prices and bars.
+    expect([...MAY_SEND].sort()).toEqual([PT.HEARTBEAT, PT.APP_AUTH_REQ, PT.ACCOUNT_AUTH_REQ, PT.SYMBOLS_LIST_REQ, PT.SYMBOL_BY_ID_REQ, PT.SUBSCRIBE_SPOTS_REQ, PT.TRENDBARS_REQ, PT.ACCOUNT_LIST_REQ, PT.REFRESH_TOKEN_REQ].sort());
   });
 });
 
@@ -236,6 +195,28 @@ describe('CTraderMarket', () => {
     await expect(connect(new FakeCtrader(), { account: '999' })).rejects.toMatchObject({ code: 'NO_DEMO_ACCOUNT' });
   });
 
+  it('only uses an account that cTrader says is demo: one whose kind it does not say is refused, also by name, and so is an answer for another account', async () => {
+    const unsaid: Record<string, unknown>[] = [{}, { isLive: null }, { isLive: 'false' }, { isLive: 0 }];
+    for (const kind of unsaid) {
+      const fake = new FakeCtrader();
+      fake.accounts = [{ ctidTraderAccountId: 1, traderLogin: 111, ...kind }];
+      await expect(connect(fake)).rejects.toMatchObject({ code: 'UNKNOWN_ACCOUNT_KIND' });
+      const named = new FakeCtrader();
+      named.accounts = fake.accounts;
+      await expect(connect(named, { account: '111' })).rejects.toMatchObject({ code: 'UNKNOWN_ACCOUNT_KIND' });
+    }
+    // Next to one that cTrader says is demo, that one is used.
+    const mixed = new FakeCtrader();
+    mixed.accounts = [{ ctidTraderAccountId: 1, traderLogin: 111 }, { ctidTraderAccountId: 2, isLive: false, traderLogin: 222, brokerTitleShort: 'B' }];
+    const m = await connect(mixed);
+    expect([m.accountLabel, m.demo]).toEqual(['B 222', true]);
+    m.stop();
+    // The authorisation is answered for another account than the one that was asked for.
+    const other = new FakeCtrader();
+    other.authAs = 778;
+    await expect(connect(other)).rejects.toMatchObject({ code: 'ACCOUNT_MISMATCH' });
+  });
+
   it('refreshes an expired access token and stores the new pair', async () => {
     const fake = new FakeCtrader();
     fake.validAccess = 'access-2'; // access-1 has expired on the server
@@ -266,4 +247,195 @@ describe('CTraderMarket', () => {
     expect(m.quote('GBPUSD')?.bid).toBe(1.27);
     expect(m.error).toBe('');
   }, 10_000);
+});
+
+describe('a cTrader session that may not be used: nothing leaves the bot, and it is never opened again by itself', () => {
+  const DAY = 86_400_000;
+  /** A pair that is renewed `after` ms after the session is made (see scheduleRefresh). */
+  const renewedAfter = (after: number): Tokens => ({ accessToken: 'access-1', refreshToken: 'refresh-1', expiresAt: Date.now() + 3 * DAY + after });
+  /** The made-up broker, with what each connection got. While `hold` is set, a new connection only opens when the test says so. */
+  function broker() {
+    const fake = new FakeCtrader();
+    const sent = new Map<FakeWs, number[]>();
+    const b = {
+      fake,
+      sent,
+      hold: false,
+      opening: [] as FakeWs[],
+      /** Everything that was sent, on every connection. */
+      all: () => [...sent.values()].flat(),
+      /** What a connection got, apart from history and heartbeats. */
+      asked: (ws: FakeWs) => sent.get(ws)!.filter((t) => t !== PT.TRENDBARS_REQ && t !== PT.HEARTBEAT),
+      factory: (url: string): WsLike => {
+        const ws = new FakeWs(fake, url);
+        fake.sockets.push(ws);
+        const types: number[] = [];
+        sent.set(ws, types);
+        const send = ws.send.bind(ws);
+        ws.send = (data: string) => {
+          types.push((JSON.parse(data) as { payloadType: number }).payloadType);
+          send(data);
+        };
+        if (b.hold) b.opening.push(ws);
+        else queueMicrotask(() => ws.onopen?.());
+        return ws;
+      },
+    };
+    return b;
+  }
+  const SESSION = [PT.APP_AUTH_REQ, PT.ACCOUNT_LIST_REQ, PT.ACCOUNT_AUTH_REQ, PT.SUBSCRIBE_SPOTS_REQ];
+  beforeEach(() => void vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] }));
+  afterEach(() => {
+    for (const m of markets) m.stop();
+    markets = [];
+    vi.useRealTimers();
+  });
+
+  it('when it may not be used before it is made: no connection is opened and nothing is sent', async () => {
+    const b = broker();
+    await expect(connect(b.fake, { wsFactory: b.factory, may: () => 'another bot may use the data folder' })).rejects.toMatchObject({ code: 'NOT_NOW' });
+    expect([b.fake.sockets.length, b.all()]).toEqual([0, []]);
+  });
+
+  it('a renewal that was planned asks first: when the folder is not provably its own at that moment, nothing is sent, no pair is kept, and the session is closed', async () => {
+    const b = broker();
+    let no = '';
+    const saved: Tokens[] = [];
+    const m = await connect(b.fake, { wsFactory: b.factory, tokens: renewedAfter(65_000), may: () => no, saveTokens: (t) => saved.push(t) });
+    await vi.advanceTimersByTimeAsync(61_000); // heartbeats until then, while it may
+    const before = b.all().length;
+    // Nobody tells the session: only the renewal itself, at 65 s, asks (the next heartbeat is at 70 s).
+    no = "this bot can't check now that it still owns its data folder";
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect([b.all().length - before, saved, m.suspended, m.online, b.fake.last.closed]).toEqual([0, [], true, false, true]);
+    expect(m.error).toBe(`cTrader session closed: ${no}`);
+    // Never again by itself: no reconnect, no renewal, no heartbeat.
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    expect([b.fake.sockets.length, b.all().length - before, saved]).toEqual([1, 0, []]);
+    expect(b.fake.received.some((r) => r.payloadType === PT.REFRESH_TOKEN_REQ)).toBe(false);
+  });
+
+  it('a heartbeat asks first as well: when the answer is no, it is not sent, nothing breaks, and the session is closed', async () => {
+    const b = broker();
+    let no = '';
+    const m = await connect(b.fake, { wsFactory: b.factory, may: () => no });
+    await vi.advanceTimersByTimeAsync(10_500);
+    expect(b.sent.get(b.fake.last)!.filter((t) => t === PT.HEARTBEAT)).toHaveLength(1);
+    const before = b.all().length;
+    no = 'another bot has taken over this data folder';
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect([b.all().length - before, m.suspended, b.fake.last.closed]).toEqual([0, true, true]);
+  });
+
+  it('pause closes the session at once: the connection ends, a renewal or reconnect that was planned never comes, and nothing more is sent', async () => {
+    const b = broker();
+    const saved: Tokens[] = [];
+    const m = await connect(b.fake, { wsFactory: b.factory, tokens: renewedAfter(1000), saveTokens: (t) => saved.push(t) });
+    const before = b.all().length;
+    m.pause('test');
+    expect([b.fake.last.closed, m.online, m.suspended, m.isOpen()]).toEqual([true, false, true, false]);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect([b.fake.sockets.length, b.all().length - before, saved]).toEqual([1, 0, []]);
+    // Stopped is for good: no resume after it.
+    m.stop();
+    m.resume();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect([b.fake.sockets.length, b.all().length - before, m.suspended]).toEqual([1, 0, false]);
+  });
+
+  it('a renewal that was planned before and comes anyway after the session was closed asks nothing', async () => {
+    const b = broker();
+    const saved: Tokens[] = [];
+    const planned: (() => void)[] = [];
+    const later = globalThis.setTimeout;
+    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((f: () => void, ms?: number) => {
+      if (String(f).includes('refreshTokens')) planned.push(f);
+      return later(f, ms);
+    }) as typeof setTimeout);
+    try {
+      const m = await connect(b.fake, { wsFactory: b.factory, tokens: renewedAfter(1000), saveTokens: (t) => saved.push(t) });
+      expect(planned).toHaveLength(1);
+      const before = b.all().length;
+      m.pause('test');
+      planned[0](); // as if it had not been cancelled
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect([b.fake.sockets.length, b.all().length - before, saved, planned.length]).toEqual([1, 0, [], 1]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('a load of history that is under way when the session is closed fails, and starts nothing: no connection, no renewal, no pair kept', async () => {
+    const b = broker();
+    const saved: Tokens[] = [];
+    const m = await connect(b.fake, { wsFactory: b.factory, tokens: renewedAfter(1000), saveTokens: (t) => saved.push(t) });
+    // From here on the broker does not answer requests for history: the first one stays under way.
+    const answer = b.fake.answer.bind(b.fake);
+    b.fake.answer = (ws, raw) => ((JSON.parse(raw) as { payloadType: number }).payloadType === PT.TRENDBARS_REQ ? undefined : answer(ws, raw));
+    const load = m.loadResearch(3000).then(
+      () => 'loaded',
+      (e: CTraderError) => e.code,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(b.sent.get(b.fake.last)!.at(-1)).toBe(PT.TRENDBARS_REQ);
+    const before = b.all().length;
+    m.pause('test');
+    expect(await load).toBe('DISCONNECTED');
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect([b.fake.sockets.length, b.all().length - before, saved, m.suspended]).toEqual([1, 0, [], true]);
+    // Asked again while it is closed: it says so, and asks nothing.
+    await expect(m.loadResearch(3000)).rejects.toMatchObject({ code: 'CLOSED' });
+    expect(b.all().length - before).toBe(0);
+  });
+
+  it('what comes in on a connection after it was closed is not used', async () => {
+    const b = broker();
+    const m = await connect(b.fake, { wsFactory: b.factory });
+    const old = b.fake.last;
+    b.fake.push(PT.SPOT_EVENT, { symbolId: 100, bid: 108_500, ask: 108_507, timestamp: Date.now() });
+    expect(m.quote('EURUSD')?.bid).toBe(1.085);
+    m.pause('test');
+    old.onmessage?.({ data: JSON.stringify({ payloadType: PT.SPOT_EVENT, payload: { symbolId: 100, bid: 109_000, ask: 109_007, timestamp: Date.now() } }) });
+    old.onmessage?.({ data: JSON.stringify({ payloadType: PT.TOKEN_INVALIDATED_EVENT, payload: { reason: 'late' } }) });
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect([m.quote('EURUSD')?.bid, m.error, b.fake.sockets.length]).toEqual([1.085, 'cTrader session closed: test', 1]);
+  });
+
+  it('resume makes a new session, with everything asked again, and none while it may not be used', async () => {
+    const b = broker();
+    let no = '';
+    const m = await connect(b.fake, { wsFactory: b.factory, may: () => no });
+    const first = b.fake.last;
+    m.pause('test');
+    m.resume();
+    await vi.advanceTimersByTimeAsync(2100);
+    const second = b.fake.last;
+    expect([second === first, first.closed, b.asked(second), m.online, m.suspended, m.error]).toEqual([false, true, SESSION, true, false, '']);
+    // The bars missed while it was closed are fetched before prices are asked for again.
+    expect(b.sent.get(second)!.indexOf(PT.TRENDBARS_REQ)).toBeLessThan(b.sent.get(second)!.indexOf(PT.SUBSCRIBE_SPOTS_REQ));
+    m.pause('test');
+    no = "this bot can't check now that it still owns its data folder";
+    m.resume();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    // The status says why: not that a connection failed.
+    expect([b.fake.sockets.length, m.suspended, m.online, m.error]).toEqual([2, true, false, `cTrader session closed: ${no}`]);
+  });
+
+  it('a connection that was still being made when the session was closed is never used, also when a new session was begun before it opened', async () => {
+    const b = broker();
+    const m = await connect(b.fake, { wsFactory: b.factory });
+    b.hold = true;
+    b.fake.last.close(); // the broker drops the connection: a reconnect follows in 2 s
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(b.opening).toHaveLength(1);
+    const early = b.opening[0];
+    m.pause('test');
+    m.resume(); // before it is open
+    b.hold = false;
+    early.onopen?.();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect([b.sent.get(early), early.closed]).toEqual([[], true]);
+    const fresh = b.fake.last;
+    expect([fresh === early, b.asked(fresh), m.online]).toEqual([false, SESSION, true]);
+  });
 });

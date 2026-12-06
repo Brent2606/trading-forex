@@ -10,16 +10,39 @@ export function quoteConv(inst: Instrument, mid: MidLookup): QuoteConv {
   return { kind: 'const', k: convert(1, inst.quote, ACCOUNT_CCY, mid) };
 }
 
-/** Closed bars of every pair in the universe (the forming bar is excluded). */
+/**
+ * Prices for converting a result to dollars, taken from the data itself: the close of the newest
+ * bar of each series. Only a pair the data does not hold is looked up in `fallback` (today's
+ * price).
+ *
+ * A fixed conversion rate is part of what a score is made of. Taken from the bars, it depends
+ * on the data alone: the same bars always give the same rate and so the same scores. Taken from
+ * today's price it would differ on every look at the same bars.
+ */
+export function ratesFromData(series: Iterable<readonly [string | null, readonly Candle[]]>, fallback: MidLookup): MidLookup {
+  const close = new Map<string, number>();
+  for (const [symbol, candles] of series) {
+    const last = candles[candles.length - 1];
+    if (symbol && last && last.c > 0) close.set(symbol, last.c);
+  }
+  return (symbol) => close.get(symbol) ?? fallback(symbol);
+}
+
+/**
+ * Closed bars of every pair in the universe (the forming bar is excluded). Conversion rates
+ * come from those bars; `mid` is only asked for a pair outside the universe.
+ */
 export function marketDatasets(
   series: (symbol: string, tf: Timeframe) => readonly Candle[],
   tf: Timeframe,
   universe: readonly string[],
   mid: MidLookup,
 ): Dataset[] {
-  return universe.map((symbol) => {
+  const closed = universe.map((symbol) => [symbol, series(symbol, tf).slice(0, -1)] as const);
+  const rate = ratesFromData(closed, mid);
+  return closed.map(([symbol, candles]) => {
     const inst = getInstrument(symbol);
-    return { symbol, candles: series(symbol, tf).slice(0, -1), pip: inst.pip, spreadPips: inst.spread, conv: quoteConv(inst, mid) };
+    return { symbol, candles, pip: inst.pip, spreadPips: inst.spread, conv: quoteConv(inst, rate) };
   });
 }
 

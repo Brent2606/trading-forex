@@ -4,11 +4,13 @@ import type { Evaluation, LabStats } from '../core/lab';
 import { checkAlerts, inferCondition, validateAlert, type PriceAlert } from '../core/alerts';
 import { TIMEFRAMES, type Candle, type Timeframe } from '../core/candles';
 import { HELP_LINES, parseCommand, type Command } from '../core/command';
+import { evidenceOf, tValue } from '../core/evidence';
 import { clock, duration, escapeHtml, lots as fmtLots, money, moneySigned, pct, pips as fmtPips, price as fmtPrice } from '../core/format';
+import { healthChecks, worst } from '../core/health';
 import { displaySymbol, FALLBACK_RATES, getInstrument, INSTRUMENTS, unitsToLots } from '../core/instruments';
 import { MarketSim, sanitizeRates, type MarketSeed } from '../core/market';
 import { randomSeed } from '../core/rng';
-import { load, save } from '../core/storage';
+import { load, save, loadValid } from '../core/storage';
 import { DAY, nextFxChange } from '../core/time';
 import { initAnalysis } from './analysis';
 import { initAutopilotPanel } from './autopilotPanel';
@@ -169,7 +171,9 @@ export async function boot(): Promise<void> {
   await paint();
   const market = new MarketSim(seed, Date.now(), randomSeed());
   await say('  CROSS RATES LOCKED · NO TRIANGULAR ARBITRAGE ...... OK');
-  const state = parseState(load('account')) ?? freshState();
+  const account = loadValid('account', parseState);
+  const state = account.value ?? freshState();
+  if (account.kept) await say('! SAVED ACCOUNT NOT USABLE · KEPT ASIDE · NEW ACCOUNT STARTED');
   await say(`> RISK ENGINE ARMED · STOP-OUT ${state.settings.stopOutLevel}% · GUARD ${state.guard.enabled ? 'ON' : 'OFF'}`);
   await say('> PAPER TRADING. NO REAL MONEY IS AT RISK.');
   start(market, state);
@@ -188,6 +192,7 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
     mid: market.mid,
     now: () => market.time,
     isOpen: () => market.isOpen(),
+    closedReason: () => market.closedReason?.() ?? null,
   };
   const remote = bot ? new RemoteEngine(state, view, bot.link) : null;
   if (remote && bot) remote.sync(bot.live);
@@ -881,7 +886,7 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
   let autopilot: Autopilot | null = null;
   let lab: LabClient | null = null;
   if (!bot) {
-    const apSaved = parseAutopilotState(load('autopilot')) ?? freshAutopilotState();
+    const apSaved = loadValid('autopilot', parseAutopilotState).value ?? freshAutopilotState();
     const labSaved = load<{ hof?: Evaluation[]; stats?: Partial<LabStats> }>('lab');
     const lc = new LabClient({
       type: 'init',
@@ -898,6 +903,8 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
       mid: market.mid,
       now: () => market.time,
       validate: (lesson, genomes) => lc.validate(lesson, genomes),
+      settings: () => lc.settingsId(),
+      scores: () => lc.scoresOn(),
       log: (msg, kind) => log(msg, kind),
     });
     engine.on((e) => {
@@ -949,7 +956,35 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
     const now = Date.now();
     const hist = engine.state.history;
     const hof = apPanel.currentHof();
+    const stats = lab?.stats ?? null;
+    const trading = autopilot?.liveDeployments() ?? [];
+    const risk = engine.openRisk();
+    const items = healthChecks({
+      now,
+      broker: null,
+      simulator: true,
+      hold: false,
+      prices: { last: market.time, open: market.isOpen(), closedReason: null },
+      lab: {
+        running: lab?.running ?? false,
+        perMinute: lab?.rate ?? 0,
+        // The simulator's pairs, or the one pair of an imported file.
+        data: stats && { kind: stats.dataKind, pairs: stats.bars > 0 ? 1 : 0, provisional: stats.provisional, retest: stats.retest, lastBar: stats.lastBar },
+        error: '',
+        skipped: [],
+      },
+      autopilot: {
+        enabled: autopilot?.state.config.enabled ?? false,
+        active: trading.filter((d) => d.status === 'active').length,
+        probation: trading.filter((d) => d.status === 'probation').length,
+        benched: autopilot?.state.blacklist.length ?? 0,
+      },
+      account: { open: engine.state.positions.length, unpriced: engine.unpriced(), locked: engine.state.guard.enabled && engine.state.day.locked ? engine.state.day.lockReason : '', risk },
+      save: null,
+    });
     return {
+      health: { state: worst(items), items },
+      risk,
       time: new Date(now).toISOString(),
       uptimeSec: 0,
       feed: market.seed.label,
@@ -992,7 +1027,9 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
         data: lab?.stats?.dataLabel ?? '',
         generation: lab?.stats?.generation ?? 0,
         tested: lab?.stats?.tested ?? 0,
-        perMinute: 0,
+        perMinute: lab?.rate ?? 0,
+        ...(lab?.scoresOn() === undefined ? {} : { validated: hof.filter((e) => e.validated).length, robust: hof.filter((e) => e.robust).length }),
+        evidence: evidenceOf(hof, stats?.tested ?? 0),
         best: hof.slice(0, 12).map((e) => ({
           strategy: e.desc,
           score: Math.round(e.score * 100) / 100,
@@ -1001,6 +1038,8 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
           holdoutR: Math.round(e.hold.meanR * 1000) / 1000,
           pairsPositive: '-',
           robust: e.robust,
+          holdoutT: Math.round(tValue(e.hold) * 100) / 100,
+          why: autopilot?.whyNot(e) ?? '',
         })),
       },
       broker: null,
@@ -1189,9 +1228,10 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
     slow++;
     if (slow % 4 === 0) {
       const closed = !market.isOpen();
+      const waits = market.closedReason?.() ?? null;
       const note = $('chart-note');
       if (closed && app.chartSource === 'live') {
-        setText(note, `MARKET CLOSED · reopens in ${duration(nextFxChange(Date.now()) - Date.now())}`);
+        setText(note, waits ?? `MARKET CLOSED · reopens in ${duration(nextFxChange(Date.now()) - Date.now())}`);
         note.classList.add('neg');
       } else if (note.classList.contains('neg')) {
         note.classList.remove('neg');
@@ -1199,8 +1239,8 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
       }
       if (bot) {
         const down = !remoteMarket!.connected;
-        setText(feed, down ? 'BOT · NO CONNECTION' : `BOT · ${closed ? 'CLOSED' : market.seed.label}`);
-        const fc = down ? 'chip bad' : 'chip info';
+        setText(feed, down ? 'BOT · NO CONNECTION' : waits ? 'BOT · TRADING WAITS' : `BOT · ${closed ? 'CLOSED' : market.seed.label}`);
+        const fc = down || waits ? 'chip bad' : 'chip info';
         if (feed.className !== fc) feed.className = fc;
       } else setText(feed, `SIM · ${closed ? 'CLOSED' : market.seed.label}${market.respectHours ? '' : ' · WEEKEND PRACTICE'}`);
       const clk = $('clock');

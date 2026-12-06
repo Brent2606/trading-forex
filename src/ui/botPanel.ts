@@ -1,5 +1,8 @@
+import { PRECAUTION } from '../core/autopilot';
 import type { BotControl, BotStatus } from '../core/botTypes';
+import { EXTRA_CHECK, evidenceText } from '../core/evidence';
 import { clock, dateTime, escapeHtml, lots as fmtLots, money, moneySigned, pct } from '../core/format';
+import { currentStatus, shownChecks } from '../core/health';
 import { displaySymbol } from '../core/instruments';
 import { getLang } from '../core/i18n';
 import { load, save } from '../core/storage';
@@ -50,6 +53,8 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
   }
   let timer: ReturnType<typeof setInterval> | null = null;
   let last: BotStatus | null = null;
+  /** When it came in. */
+  let receivedAt = 0;
   let connected = false;
 
   const base = () => urlIn.value.trim().replace(/\/+$/, '');
@@ -90,6 +95,11 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
         headers: { 'x-neonfx-token': tokenIn.value.trim(), ...(init.body ? { 'content-type': 'application/json' } : {}) },
       });
       if (res.status === 401) throw new Error('Token rejected. Copy it from data/neonfx-token.txt on the bot machine');
+      if (res.status === 409) {
+        // It did not do what was asked, and says why.
+        const why = ((await res.json().catch(() => null)) as { error?: string } | null)?.error;
+        throw new Error(`The bot refused (HTTP 409)${why ? `: ${why}` : ''}`);
+      }
       if (!res.ok) throw new Error(`The bot answered HTTP ${res.status}`);
       return (await res.json()) as BotStatus;
     } catch (e) {
@@ -103,6 +113,7 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
   async function poll(): Promise<void> {
     try {
       last = await call('/api/status');
+      receivedAt = Date.now();
       connected = true;
       setText(stateEl, `Connected · updated ${clock(Date.now())}`);
       stateEl.className = 'ph-note pos';
@@ -111,6 +122,7 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
       setText(stateEl, e instanceof Error ? e.message : String(e));
       stateEl.className = 'ph-note neg';
       if (!last) view.hidden = true;
+      else render(); // the checks of the last status are not shown as those of now
     }
     setText($('cnt-bot'), connected && last ? (last.autopilot.enabled ? 'ON' : 'OFF') : '—');
   }
@@ -162,6 +174,7 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
   async function control(c: BotControl): Promise<void> {
     try {
       last = await call('/api/control', { method: 'POST', body: JSON.stringify(c) });
+      receivedAt = Date.now();
       app.log(`24/7 bot: ${c.auto !== undefined ? `autopilot ${c.auto ? 'ON' : 'OFF'}` : `lab ${c.lab ? 'ON' : 'OFF'}`}`, 'ok');
       render();
     } catch (e) {
@@ -192,9 +205,11 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
     autoIn.closest('label')?.setAttribute('title', s.summary?.autoLocked ? (getLang() === 'nl' ? 'Staat altijd aan op de server' : 'Always on (locked on the server)') : '');
     labIn.checked = s.lab.running;
     const up = s.uptimeSec >= 86400 ? `${Math.floor(s.uptimeSec / 86400)}d ${Math.floor((s.uptimeSec % 86400) / 3600)}h` : `${Math.floor(s.uptimeSec / 3600)}h ${Math.floor((s.uptimeSec % 3600) / 60)}m`;
+    const current = currentStatus(receivedAt, Date.now());
+    const market = !current ? 'no status' : s.marketOpen ? 'market open' : s.closedReason ? 'trading waits' : 'market closed';
     setText(
       $('bot-meta'),
-      link ? `${s.feed} · ${s.marketOpen ? 'market open' : 'market closed'}` : `${s.feed} · ${s.marketOpen ? 'market open' : 'market closed'} · up ${up} · ${s.autopilot.mode}, ${s.autopilot.timeframe}`,
+      link ? `${s.feed} · ${market}` : `${s.feed} · ${market} · up ${up} · ${s.autopilot.mode}, ${s.autopilot.timeframe}`,
     );
     const a = s.account;
     const sign = (v: number) => (v > 0 ? 'pos' : v < 0 ? 'neg' : '');
@@ -208,8 +223,19 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
       tile('Day P/L', moneySigned(a.dayPnl), sign(a.dayPnl), pct(a.dayPnlPct, 2, true)),
       tile('Closed trades', String(a.trades)),
       tile('Lab', `${s.lab.tested}`, '', `${s.lab.perMinute}/min · gen ${s.lab.generation}`),
-      ...(b ? [tile('Broker', b.connected ? 'OK' : 'ERROR', b.connected ? 'pos' : 'neg', escapeHtml(b.label))] : []),
+      ...(b ? [tile('Broker', !current ? '—' : b.connected ? 'OK' : 'ERROR', !current ? '' : b.connected ? 'pos' : 'neg', escapeHtml(b.label))] : []),
     ].join('');
+    // Without checks (an older bot) nothing is known, and nothing is shown as fine.
+    const word = { ok: 'OK', unknown: 'not known', warn: 'attention', fail: 'ERROR' } as const;
+    const tone = { ok: 'robust', unknown: 'pending', warn: 'probation', fail: 'benched' } as const;
+    const ap = s.autopilot;
+    const row = (label: string, badge: string, text: string) => `<tr><td><b>${escapeHtml(label)}</b></td><td>${badge}</td><td class="desc">${escapeHtml(text)}</td></tr>`;
+    $('bot-health').innerHTML = `<tbody>${
+      shownChecks(s.health?.items, receivedAt, Date.now()).map((i) => row(i.label, `<span class="badge ${tone[i.state]}">${word[i.state]}</span>`, i.text)).join('') ||
+      '<tr><td class="dim">This bot does not report its checks</td></tr>'
+    }${ap.lastSwap === undefined ? '' : row('Last swap', ap.lastSwap ? `<span class="dim">${dateTime(ap.lastSwap.at)}</span>` : '', ap.lastSwap ? ap.lastSwap.note : 'No swap yet')}${
+      ap.swapLook ? row('Last look for a swap', `<span class="dim">${dateTime(ap.swapLook.at)}</span>`, ap.swapLook.reason) : ''
+    }</tbody>`;
     drawCurve(
       $<HTMLCanvasElement>('bot-curve'),
       s.equityHistory.map((p) => p[1]),
@@ -234,27 +260,29 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
         )
         .join('') || '<tr><td colspan="7" class="dim">No closed trades yet</td></tr>') +
       '</tbody>';
+    const inR = (v: number | null | undefined) => (typeof v === 'number' ? `${v.toFixed(2)}R` : '—');
     $('bot-deps').innerHTML =
-      '<thead><tr><th>Strategy</th><th>Status</th><th class="r">Trades</th><th class="r">Avg R</th><th class="r">Net</th><th class="r">Risk</th></tr></thead><tbody>' +
+      '<thead><tr><th>Strategy</th><th>Status</th><th class="r" title="Average per trade that history promised when it was chosen">Promised</th><th class="r" title="The same from a backtest with the prices and costs of now">Backtest now</th><th class="r" title="Closed trades on the paper account">Trades</th><th class="r" title="Average per closed trade on the paper account">Avg R</th><th class="r">Net</th><th class="r">Risk</th></tr></thead><tbody>' +
       (s.autopilot.deployments
         .map(
           (d) =>
-            `<tr><td class="desc">${escapeHtml(d.strategy)}<span class="dim" style="display:block">${escapeHtml(d.note)}</span></td><td><span class="badge ${escapeHtml(d.status)}">${escapeHtml(d.status)}</span></td><td class="r">${d.liveTrades}</td><td class="r ${sign(d.avgR)}">${d.liveTrades ? d.avgR.toFixed(2) + 'R' : '—'}</td><td class="r ${sign(d.net)}">${d.liveTrades ? moneySigned(d.net) : '—'}</td><td class="r">${d.riskPct}%</td></tr>`,
+            `<tr><td class="desc">${escapeHtml(d.strategy)}<span class="dim" style="display:block">${escapeHtml(d.note)}</span></td><td><span class="badge ${escapeHtml(d.status)}">${escapeHtml(d.status)}</span></td><td class="r">${inR(d.expectedR)}</td><td class="r">${inR(d.backtestR)}</td><td class="r">${d.liveTrades}</td><td class="r ${sign(d.avgR)}">${d.liveTrades ? d.avgR.toFixed(2) + 'R' : '—'}</td><td class="r ${sign(d.net)}">${d.liveTrades ? moneySigned(d.net) : '—'}</td><td class="r">${d.riskPct}%</td></tr>`,
         )
-        .join('') || '<tr><td colspan="6" class="dim">Waiting for the lab</td></tr>') +
+        .join('') || '<tr><td colspan="8" class="dim">Waiting for the lab</td></tr>') +
       '</tbody>';
     $('bot-lessons').innerHTML =
       s.autopilot.lessons
-        .map((l) => `<li><span class="badge ${escapeHtml(l.status)}">${escapeHtml(l.status)}</span> ${escapeHtml(l.lesson)}<span class="dim">${escapeHtml(l.detail)}</span></li>`)
+        .map((l) => `<li><span class="badge ${escapeHtml(l.status)}">${escapeHtml(l.status)}</span> ${escapeHtml(l.lesson)}<span class="dim">${escapeHtml(l.detail)}</span>${l.precautionUntil ? `<span class="dim">${PRECAUTION}</span>` : ''}</li>`)
         .join('') || '<li class="dim">No lessons yet</li>';
-    $('bot-lab').innerHTML =
-      `<thead><tr><th>Strategy</th><th class="r">Train</th><th class="r">Valid</th><th class="r">Holdout</th><th class="r">Pairs +</th><th></th></tr></thead><tbody>` +
+    $('bot-board').innerHTML =
+      `<thead><tr><th>Strategy</th><th class="r">Train</th><th class="r">Valid</th><th class="r" title="${EXTRA_CHECK}">Extra check</th><th class="r" title="How far the extra check lies above zero, in standard errors">t</th><th class="r">Pairs +</th><th></th></tr></thead><tbody>` +
       (s.lab.best
         .map(
           (e) =>
-            `<tr><td class="desc">${escapeHtml(e.strategy)}</td><td class="r">${e.trainR.toFixed(2)}R</td><td class="r">${e.validR.toFixed(2)}R</td><td class="r">${e.holdoutR.toFixed(2)}R</td><td class="r">${escapeHtml(e.pairsPositive)}</td><td>${e.robust ? '<span class="badge robust">robust</span>' : ''}</td></tr>`,
+            `<tr><td class="desc">${escapeHtml(e.strategy)}${e.why ? `<span class="dim" style="display:block">${escapeHtml(e.why)}</span>` : ''}</td><td class="r">${e.trainR.toFixed(2)}R</td><td class="r">${e.validR.toFixed(2)}R</td><td class="r">${e.holdoutR.toFixed(2)}R</td><td class="r">${e.holdoutT?.toFixed(1) ?? '—'}</td><td class="r">${escapeHtml(e.pairsPositive)}</td><td>${e.robust ? '<span class="badge robust">robust</span>' : ''}</td></tr>`,
         )
-        .join('') || '<tr><td colspan="6" class="dim">No candidates yet</td></tr>') +
+        .join('') || '<tr><td colspan="7" class="dim">No candidates yet</td></tr>') +
+      (s.lab.evidence ? `<tr><td colspan="7" class="dim desc">${escapeHtml(evidenceText(s.lab.evidence))}</td></tr>` : '') +
       '</tbody>';
     const log = $('bot-log');
     const text = s.log.slice().reverse().join('\n');

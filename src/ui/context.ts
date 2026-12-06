@@ -114,6 +114,8 @@ export interface UiMarket {
   readonly mid: MidLookup;
   series(symbol: string, tf: Timeframe): Candle[];
   isOpen(): boolean;
+  /** Why trading is not possible, when the market is not simply closed. */
+  closedReason?(): string | null;
   advanceTo(now: number, onStep?: () => void): void;
   snapshotRates(): unknown;
 }
