@@ -325,6 +325,15 @@ const SAVE_ON_USR2 = `data:text/javascript,${encodeURIComponent(`${decodeURIComp
   globalThis.setInterval = (f, ms, ...a) => (ms === 30000 && String(f).includes('stateFile.save(') ? (process.on('SIGUSR2', () => f()), every(() => {}, 3600000)) : every(f, ms, ...a));
 `)}`;
 /**
+ * As the given preload, and the bot's clock (Date.now) starts on a Wednesday at noon UTC at the
+ * moment origin (a Date.now() of the test) and goes on from there: the market is open whatever day
+ * the tests run on. Bots given the same origin share one clock.
+ */
+const onWeekday = (preload: string, origin: number) => `data:text/javascript,${encodeURIComponent(`${decodeURIComponent(preload.slice('data:text/javascript,'.length))}
+  const realNow = Date.now;
+  Date.now = () => ${Date.UTC(2026, 10, 25, 12)} + realNow() - ${origin};
+`)}`;
+/**
  * A made-up cTrader demo account inside the bot's own process: nothing leaves this computer. It
  * answers as a demo account with made-up prices, and gives a new token pair each time one is
  * asked for (written to the log as CTRADER refresh n), until a file no-more-pairs is next to the
@@ -916,8 +925,10 @@ it('two bots that start at the same moment: one of them trades, the other one to
     return p;
   };
   const ports = [await free(), await free()];
+  // Both on one weekday clock: the market is open, so the bot that trades has ticks that make it save.
+  const weekday = onWeekday(NO_NETWORK, Date.now());
   const bots = ports.map((p) =>
-    spawn(process.execPath, ['--import', NO_NETWORK, join(built, 'neonfx-bot.mjs')], {
+    spawn(process.execPath, ['--import', weekday, join(built, 'neonfx-bot.mjs')], {
       cwd: dir,
       env: { PATH: process.env.PATH, NEONFX_DATA: path(''), NEONFX_PORT: String(p), NEONFX_HOST: '127.0.0.1', NEONFX_MODE: 'auto', NEONFX_LAB_DUTY: '0.1', ...SIM_ON },
     }),
@@ -1064,7 +1075,8 @@ it(`a save that came by while the data folder did not answer is made as soon as 
   // Nothing but the save of every 30 seconds can save here, and that one only comes when this test
   // asks for it: the autopilot is off, and the account has no position or order left to trade.
   // Without a broker there are no prices: nothing trades, and the open position can't be closed.
-  let s = await start({ ...prices, ...MESSAGES, NEONFX_AUTO_LOCK: 'off', NEONFX_AUTO: 'off' }, SAVE_ON_USR2);
+  // On the simulator the position must be closed, which needs an open market: a weekday clock.
+  let s = await start({ ...prices, ...MESSAGES, NEONFX_AUTO_LOCK: 'off', NEONFX_AUTO: 'off' }, where === 'on the simulator' ? onWeekday(SAVE_ON_USR2, Date.now()) : SAVE_ON_USR2);
   const priced = s.feed.startsWith('SIM · ');
   const feed = s.feed;
   expect([priced, s.marketOpen === false || priced]).toEqual([where === 'on the simulator', true]);
