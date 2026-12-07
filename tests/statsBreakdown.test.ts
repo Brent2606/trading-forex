@@ -134,6 +134,25 @@ describe('byBucket with trading sessions', () => {
       ['unknown', 2, 5],
     ]);
   });
+
+  it('puts an in-range index that hits an empty slot in names into unknown', () => {
+    // eslint-disable-next-line no-sparse-arrays
+    const sparse: readonly string[] = ['A', , 'C'] as string[];
+    const rs = byBucket(
+      [
+        { net: 4, r: 1, openTime: 0, closeTime: 1 },
+        { net: -3, r: -1, openTime: 1, closeTime: 2 },
+        { net: 2, r: 2, openTime: 2, closeTime: 3 },
+      ],
+      (t) => t,
+      sparse,
+    );
+    expect(rs).toEqual([
+      { bucket: 'A', trades: 1, winRate: 1, net: 4, profitFactor: Infinity, avgR: 1 },
+      { bucket: 'C', trades: 1, winRate: 1, net: 2, profitFactor: Infinity, avgR: 2 },
+      { bucket: 'unknown', trades: 1, winRate: 0, net: -3, profitFactor: 0, avgR: -1 },
+    ]);
+  });
 });
 
 describe('byWeekday', () => {

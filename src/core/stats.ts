@@ -177,7 +177,9 @@ export function byBucket(
       continue;
     }
     const i = bucketOf(ot);
-    if (!Number.isInteger(i) || i < 0 || i >= names.length) {
+    // `typeof … === 'string'` also rejects holes in a sparse `names` array, which
+    // `names.forEach` below would skip (losing the trade instead of reporting it).
+    if (!Number.isInteger(i) || i < 0 || i >= names.length || typeof names[i] !== 'string') {
       unknown.push(t);
       continue;
     }
