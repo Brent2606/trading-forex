@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { defaultParams, runBacktest, STRATEGIES, type BacktestConfig, type BtTrade, type Strategy } from '../src/core/backtest';
 import type { Candle } from '../src/core/candles';
@@ -102,9 +103,7 @@ function config(strategy: Strategy, params: Record<string, number>, candles: rea
   };
 }
 
-const TRADE_KEYS: readonly (keyof BtTrade)[] = ['side', 'entryIdx', 'exitIdx', 'entry', 'exit', 'units', 'pips', 'net', 'risk', 'reason'];
-
-/** Compares the closed trades with exitIdx < k - 1 of both runs; returns how many were compared. */
+/** Compares the complete closed trade records (strict deep equality) with exitIdx < k - 1 of both runs; returns how many were compared. */
 function assertTradesAgree(ctx: string, full: BtTrade[], prefix: BtTrade[], k: number): number {
   const a = full.filter((t) => t.exitIdx < k - 1);
   const b = prefix.filter((t) => t.exitIdx < k - 1);
@@ -112,7 +111,7 @@ function assertTradesAgree(ctx: string, full: BtTrade[], prefix: BtTrade[], k: n
   for (let j = 0; j < n; j++) {
     const x = a[j];
     const y = b[j];
-    const same = x !== undefined && y !== undefined && Object.keys(x).length === Object.keys(y).length && TRADE_KEYS.every((key) => x[key] === y[key]);
+    const same = x !== undefined && y !== undefined && isDeepStrictEqual(x, y);
     if (!same) {
       const exitBar = Math.min(x?.exitIdx ?? Infinity, y?.exitIdx ?? Infinity);
       throw new Error(
