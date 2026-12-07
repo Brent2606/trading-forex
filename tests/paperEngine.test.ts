@@ -254,6 +254,80 @@ describe('closing everything at the daily loss limit', () => {
     expect(s.engine.submit(buy()).ok).toBe(false); // still locked
   });
 
+  /** The guard locks and closes EURUSD; GBPUSD has no price and stays open. */
+  const lockedWithGbpUnquoted = () => {
+    const s = setup({ autoFlatten: true, dailyLossPct: 1 });
+    const eur = ok(s.engine.submit(buy({ units: 30_000, slPips: 60 })));
+    const gbp = ok(s.engine.submit(buy({ symbol: 'GBPUSD', units: 1000 })));
+    const seen: boolean[] = [];
+    s.engine.on((e) => {
+      if (e.type === 'close') seen.push(s.engine.state.flattenPending);
+    });
+    s.m.broken.set('GBPUSD', null);
+    s.m.set('EURUSD', 1.0955);
+    s.engine.onTick();
+    expect(s.engine.state.day.locked).toBe(true);
+    expect(s.engine.state.history.map((t) => [t.positionId, t.reason])).toEqual([[eur.id, 'guard']]);
+    expect(s.engine.state.positions.map((p) => p.id)).toEqual([gbp.id]);
+    expect(s.engine.state.flattenPending).toBe(true);
+    // A snapshot taken by a listener at the close keeps the intent.
+    expect(seen).toEqual([true]);
+    return { ...s, gbp };
+  };
+
+  it('goes on after a restart while a price is still missing, and closes the rest exactly once', () => {
+    const s = lockedWithGbpUnquoted();
+    const r = restart(s.engine, s.m);
+    expect(r.engine.state.flattenPending).toBe(true);
+    expect(r.engine.state.day.locked).toBe(true);
+    const copy = () => JSON.parse(JSON.stringify({ positions: r.engine.state.positions, history: r.engine.state.history }));
+    const before = copy();
+    for (let k = 0; k < 3; k++) r.engine.onTick();
+    expect(copy()).toEqual(before);
+    expect(r.engine.state.flattenPending).toBe(true);
+    expect(r.events.filter((e) => e.type === 'close')).toEqual([]);
+
+    s.m.broken.clear();
+    s.m.set('GBPUSD', 1.302); // between its stop (1.2971) and target (1.3061)
+    for (let k = 0; k < 3; k++) r.engine.onTick();
+    expect(r.engine.state.positions).toEqual([]);
+    const trades = r.engine.state.history.filter((t) => t.positionId === s.gbp.id);
+    expect(trades).toHaveLength(1);
+    expect(trades[0]).toMatchObject({ symbol: 'GBPUSD', exit: 1.302, reason: 'guard' });
+    const closes = r.events.filter((e) => e.type === 'close' && e.trade.positionId === s.gbp.id);
+    expect(closes).toHaveLength(1);
+    expect(r.events.filter((e) => e.type === 'close')).toHaveLength(1);
+    expect(r.engine.state.history).toHaveLength(2);
+    expect(r.engine.state.flattenPending).toBe(false);
+    expect(parseState(JSON.parse(JSON.stringify(r.engine.state)))?.flattenPending).toBe(false);
+  });
+
+  it('a reset clears a pending flatten', () => {
+    const s = lockedWithGbpUnquoted();
+    s.engine.reset();
+    expect(s.engine.state.flattenPending).toBe(false);
+    expect(s.engine.state.positions).toEqual([]);
+  });
+
+  it('an older snapshot without the flag loads, and the lock alone closes nothing', () => {
+    const s = lockedWithGbpUnquoted();
+    const raw = JSON.parse(JSON.stringify(s.engine.state)) as Record<string, unknown>;
+    delete raw.flattenPending;
+    expect(parseState({ ...raw, flattenPending: 'true' })?.flattenPending).toBe(false);
+    const state = parseState(raw);
+    expect(state).not.toBeNull();
+    expect(state!.flattenPending).toBe(false);
+    expect(state!.day.locked).toBe(true);
+    const r = setup({}, state!, s.m);
+    s.m.broken.clear();
+    s.m.set('GBPUSD', 1.302);
+    for (let k = 0; k < 3; k++) r.engine.onTick();
+    expect(r.engine.state.day.locked).toBe(true);
+    expect(r.engine.state.positions.map((p) => p.id)).toEqual([s.gbp.id]);
+    expect(r.engine.state.history).toHaveLength(1);
+    expect(r.events.filter((e) => e.type === 'close')).toEqual([]);
+  });
+
   it('a stop-out goes past a position that has no price now', () => {
     const s = setup({ enabled: false });
     ok(s.engine.submit(buy({ units: 150_000, slPips: null, tpPips: null })));

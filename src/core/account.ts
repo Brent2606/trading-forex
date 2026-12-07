@@ -109,6 +109,8 @@ export interface AccountState {
   settings: AccountSettings;
   guard: GuardSettings;
   day: DayState;
+  /** The daily loss guard is still closing positions that had no price yet (auto-flatten). */
+  flattenPending: boolean;
 }
 
 export interface OrderRequest {
@@ -206,6 +208,7 @@ export function freshState(settings: AccountSettings = DEFAULT_SETTINGS, guard: 
     settings: { ...settings },
     guard: { ...guard },
     day: { key: -1, startEquity: settings.startBalance, locked: false, lockReason: '', trades: 0 },
+    flattenPending: false,
   };
 }
 
@@ -256,6 +259,8 @@ export function parseState(raw: unknown): AccountState | null {
     settings: { ...DEFAULT_SETTINGS, ...s.settings },
     guard: { ...DEFAULT_GUARD, ...(s.guard ?? {}) },
     day: s.day && isNum(s.day.key) && isNum(s.day.startEquity) ? s.day : { key: -1, startEquity: s.balance, locked: false, lockReason: '', trades: 0 },
+    // Only a literal true with positions left; absent (older states) or anything else is false.
+    flattenPending: s.flattenPending === true && s.positions.length > 0,
   };
 }
 
@@ -275,7 +280,6 @@ export class TradingEngine {
   private readonly lastQuote = new Map<string, Quote>();
   private readonly lastMid = new Map<string, number>();
   /** The daily loss limit asked to close everything, and not every position could be closed yet. */
-  private flattening = false;
 
   constructor(state: AccountState, market: MarketView) {
     this.state = state;
@@ -593,8 +597,10 @@ export class TradingEngine {
       mfe: p.mfe,
       mae: p.mae,
     };
-    if (qty === p.units) this.state.positions.splice(idx, 1);
-    else {
+    if (qty === p.units) {
+      this.state.positions.splice(idx, 1);
+      if (this.state.positions.length === 0) this.state.flattenPending = false;
+    } else {
       p.units -= qty;
       p.openCommission = cents(p.openCommission - openComm);
       if (p.initialRisk !== null) p.initialRisk -= risk ?? 0;
@@ -763,7 +769,7 @@ export class TradingEngine {
       }
     }
 
-    if (this.flattening) this.flatten();
+    if (this.state.flattenPending) this.flatten();
 
     if (this.state.positions.length === 0) {
       this.marginCallActive = false;
@@ -807,6 +813,8 @@ export class TradingEngine {
     if (m.dayPnl <= -(d.startEquity * g.dailyLossPct) / 100) {
       d.locked = true;
       d.lockReason = `daily loss limit of ${g.dailyLossPct}% reached`;
+      // Set before any event, so a snapshot taken by a listener keeps the intent.
+      if (g.autoFlatten && this.state.positions.length > 0) this.state.flattenPending = true;
       for (const o of [...this.state.orders]) this.cancelOrder(o.id, 'Risk guard lock');
       if (g.autoFlatten) this.flatten();
       this.emit({ type: 'guard-lock', reason: d.lockReason });
@@ -816,14 +824,13 @@ export class TradingEngine {
   /** Closes everything. What can't be closed for lack of a price is tried again on the next ticks. */
   private flatten(): void {
     this.closeWhere(() => true, 'guard');
-    this.flattening = this.state.positions.length > 0;
+    this.state.flattenPending = this.state.positions.length > 0;
   }
 
   reset(startBalance = this.state.settings.startBalance): void {
     const settings = { ...this.state.settings, startBalance };
     this.state = freshState(settings, this.state.guard);
     this.marginCallActive = false;
-    this.flattening = false;
     this.emit({ type: 'reset' });
   }
 }
