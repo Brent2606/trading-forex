@@ -1,6 +1,10 @@
+import { tradingDayDate } from './time';
+
 export interface TradeLike {
   net: number;
   closeTime: number;
+  /** Opening time (Unix ms). Used for entry-time breakdowns. */
+  openTime?: number;
   symbol?: string;
   r?: number | null;
 }
@@ -141,4 +145,64 @@ export function bySymbol(trades: readonly TradeLike[]): SymbolBreakdown[] {
   return [...m.entries()]
     .map(([symbol, e]) => ({ symbol, trades: e.n, winRate: e.w / e.n, net: e.net }))
     .sort((a, b) => b.net - a.net);
+}
+
+export interface BucketBreakdown {
+  bucket: string;
+  trades: number;
+  winRate: number;
+  net: number;
+  profitFactor: number;
+  avgR: number;
+}
+
+export const UNKNOWN_BUCKET = 'unknown';
+
+/**
+ * Groups trades by a classifier of their opening time. `bucketOf` returns a zero-based
+ * index into `names`. Trades without a finite `openTime`, or whose index has no name,
+ * go to `unknown`. Rows follow `names` order (only populated ones), then `unknown`.
+ */
+export function byBucket(
+  trades: readonly TradeLike[],
+  bucketOf: (openTime: number) => number,
+  names: readonly string[],
+): BucketBreakdown[] {
+  const groups = new Map<number, TradeLike[]>();
+  const unknown: TradeLike[] = [];
+  for (const t of trades) {
+    const ot = t.openTime;
+    if (typeof ot !== 'number' || !Number.isFinite(ot)) {
+      unknown.push(t);
+      continue;
+    }
+    const i = bucketOf(ot);
+    // `typeof … === 'string'` also rejects holes in a sparse `names` array, which
+    // `names.forEach` below would skip (losing the trade instead of reporting it).
+    if (!Number.isInteger(i) || i < 0 || i >= names.length || typeof names[i] !== 'string') {
+      unknown.push(t);
+      continue;
+    }
+    const g = groups.get(i);
+    if (g) g.push(t);
+    else groups.set(i, [t]);
+  }
+  const row = (bucket: string, group: readonly TradeLike[]): BucketBreakdown => {
+    const s = computeStats(group, 0);
+    return { bucket, trades: s.trades, winRate: s.winRate, net: s.net, profitFactor: s.profitFactor, avgR: s.avgR };
+  };
+  const out: BucketBreakdown[] = [];
+  names.forEach((name, i) => {
+    const g = groups.get(i);
+    if (g) out.push(row(name, g));
+  });
+  if (unknown.length) out.push(row(UNKNOWN_BUCKET, unknown));
+  return out;
+}
+
+export const WEEKDAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'] as const;
+
+/** Breakdown by FX trading day of entry (17:00 New York rollover); weekend days go to `unknown`. */
+export function byWeekday(trades: readonly TradeLike[]): BucketBreakdown[] {
+  return byBucket(trades, (t) => new Date(tradingDayDate(t)).getUTCDay() - 1, WEEKDAY_NAMES);
 }
