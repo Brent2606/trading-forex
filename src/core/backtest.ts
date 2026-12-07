@@ -2,6 +2,7 @@ import { closes, type Candle } from './candles';
 import { atr, bollinger, ema, highest, lowest, macd, rsi } from './indicators';
 import { LOT_UNITS, MIN_UNITS } from './instruments';
 import { computeStats, type PerfStats } from './stats';
+import { isRollover, sessionMultiplier } from './time';
 
 export interface ParamDef {
   key: string;
@@ -270,6 +271,21 @@ export interface BacktestConfig {
   stopSlipAtr?: number;
   /** Optional extra entry filter evaluated on the signal bar (session, volatility, lessons...). */
   allowEntry?: (i: number, side: 'buy' | 'sell') => boolean;
+  /**
+   * Optional spread multiplier per bar, called with the bar's opening timestamp
+   * (`Candle.t`, UTC milliseconds). That bar's spread is `spreadPips * spreadMult(t)` pips and
+   * prices every ask-side fill, stop/target check and equity mark on the bar.
+   * Omitted = the fixed `spreadPips` spread on every bar.
+   */
+  spreadMult?: (t: number) => number;
+}
+
+/**
+ * Opt-in spread profile for backtests: exactly 4× around the 17:00 New York rollover, otherwise
+ * the reciprocal of the intraday liquidity profile (wider in quiet hours, tighter in busy ones).
+ */
+export function rolloverSessionSpreadMult(t: number): number {
+  return isRollover(t) ? 4 : 1 / sessionMultiplier(t);
 }
 
 export type BtExitReason = 'sl' | 'tp' | 'signal' | 'end';
@@ -324,7 +340,11 @@ export function runBacktest(cfg: BacktestConfig): BacktestResult {
   const sig = cfg.strategy.signals(c, cfg.params);
   const a = atr(c, 14);
   const trend = cfg.trendFilter > 0 ? ema(closes(c), cfg.trendFilter) : null;
-  const spread = cfg.spreadPips * cfg.pip;
+  const fixedSpread = cfg.spreadPips * cfg.pip;
+  const spreadMult = cfg.spreadMult;
+  const spreadAt = (t: number): number => (spreadMult ? cfg.spreadPips * spreadMult(t) * cfg.pip : fixedSpread);
+  /** The current bar's spread (set at the top of each bar; the last bar's after the loop). */
+  let spread = fixedSpread;
   const slipAtr = cfg.stopSlipAtr ?? 0;
   const commPerUnit = cfg.commissionPerLot / LOT_UNITS;
   const trades: BtTrade[] = [];
@@ -356,7 +376,7 @@ export function runBacktest(cfg: BacktestConfig): BacktestResult {
     pos = null;
   };
 
-  const open = (i: number, side: 'buy' | 'sell', slDist: number | null, tpDist: number | null) => {
+  const open = (i: number, side: 'buy' | 'sell', slDist: number | null, tpDist: number | null, spread: number) => {
     if (balance <= 0) return;
     const bid = c[i].o;
     const entry = side === 'buy' ? bid + spread : bid;
@@ -389,10 +409,11 @@ export function runBacktest(cfg: BacktestConfig): BacktestResult {
 
   for (let i = 0; i < n; i++) {
     const b = c[i];
+    spread = spreadAt(b.t);
     if (i > 0) {
       if (pos && pendingExit) close(i, pos.side === 'buy' ? b.o : b.o + spread, 'signal');
       pendingExit = false;
-      if (!pos && pendingEntry) open(i, pendingEntry.side, pendingEntry.slDist, pendingEntry.tpDist);
+      if (!pos && pendingEntry) open(i, pendingEntry.side, pendingEntry.slDist, pendingEntry.tpDist, spread);
       pendingEntry = null;
     }
 
