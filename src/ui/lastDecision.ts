@@ -63,10 +63,8 @@ export function formatLastDecision(value: unknown): LastDecisionView {
     // Array.isArray throws on a revoked proxy: inside the try.
     if (typeof value !== 'object' || Array.isArray(value)) return unknownRecord();
     const symbol = text(field(value, 'symbol'));
-    // Lengths in Unicode code points, so a character outside the BMP counts once and is never cut in half
-    // (displaySymbol slices code units, so a symbol with such a character is shown as it is).
-    const n = symbol === null ? 0 : [...symbol].length;
-    const pair = symbol === null || n > PAIR_MAX ? UNKNOWN : n === symbol.length ? displaySymbol(symbol) : symbol;
+    // Length in Unicode code points, so a character outside the BMP counts once.
+    const pair = symbol === null || [...symbol].length > PAIR_MAX ? UNKNOWN : displaySymbol(symbol);
     const s = field(value, 'side');
     const side = s === 'buy' ? 'BUY' : s === 'sell' ? 'SELL' : null;
     const at = field(value, 'at');

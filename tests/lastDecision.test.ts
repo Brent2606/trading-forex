@@ -4,8 +4,10 @@ import { Autopilot, freshAutopilotState, parseAutopilotState, type ApLogKind, ty
 import type { Candle } from '../src/core/candles';
 import { dateTime } from '../src/core/format';
 import { ALL_SESSIONS, genomeId, normalize, type Genome } from '../src/core/genome';
-import { setLang } from '../src/core/i18n';
+import { setLang, tr } from '../src/core/i18n';
+import { displaySymbol } from '../src/core/instruments';
 import { segmentStats, type Evaluation } from '../src/core/lab';
+import { lastSignalHtml } from '../src/ui/botPanel';
 import { formatLastDecision } from '../src/ui/lastDecision';
 import { FakeMarket } from './helpers';
 
@@ -302,8 +304,41 @@ describe('formatLastDecision', () => {
     expect(formatLastDecision({ ...full, reason: 'a'.repeat(299) + e + 'b' })).toEqual(rec({ reason: 'a'.repeat(299) + e + '…' }));
     expect(formatLastDecision({ ...full, symbol: e.repeat(20) })).toEqual(rec({ pair: e.repeat(20) }));
     expect(formatLastDecision({ ...full, symbol: e.repeat(21) })).toEqual(rec({ pair: 'unknown' }));
-    expect(formatLastDecision({ ...full, symbol: `EU${e}SD` })).toEqual(rec({ pair: `EU${e}SD` })); // six code units, not split
+    // Every accepted symbol goes through displaySymbol, as everywhere else in the app.
+    expect(formatLastDecision({ ...full, symbol: `EU${e}SD` })).toEqual(rec({ pair: displaySymbol(`EU${e}SD`) }));
+    expect(formatLastDecision({ ...full, symbol: `${e}ABCD` })).toEqual(rec({ pair: displaySymbol(`${e}ABCD`) }));
+    expect(formatLastDecision({ ...full, symbol: `${e}ABCD` })).toEqual(rec({ pair: `${e}A/BCD` }));
     expect(formatLastDecision({ ...full, reason: '<img src=x onerror=alert(1)>' })).toEqual(rec({ reason: '<img src=x onerror=alert(1)>' }));
+  });
+
+  it('renders a pair from the bot as literal text and translates a reason with `$` itself (24/7 Bot tab)', () => {
+    const at = Date.UTC(2026, 10, 23, 9, 30);
+    const lesson = 'lesson "a $& b"';
+    const v = { at, symbol: 'BUY', side: 'buy', outcome: 'skipped', reason: lesson };
+    setLang('en');
+    let time = dateTime(at);
+    expect(lastSignalHtml(v)).toBe(
+      `<span>Last signal:</span> <span class="no-tr">BUY</span> <span>BUY</span> · <span>${time}</span> · <span>No trade</span> · <span>lesson &quot;a $&amp; b&quot;</span>`,
+    );
+    setLang('nl');
+    time = dateTime(at); // the date follows the language
+    expect(tr(lesson)).toBe('les "a $& b"');
+    expect(lastSignalHtml(v)).toBe(
+      `<span>Last signal:</span> <span class="no-tr">BUY</span> <span>BUY</span> · <span>${time}</span> · <span>No trade</span> · <span class="no-tr">les &quot;a $&amp; b&quot;</span>`,
+    );
+    // An ordinary reason and the 'unknown' fallbacks stay on the DOM translation path.
+    expect(lastSignalHtml({ ...v, symbol: 'EURUSD', reason: 'BUY signal; no check stopped it', outcome: 'opened', positionId: 7 })).toBe(
+      `<span>Last signal:</span> <span class="no-tr">EUR/USD</span> <span>BUY</span> · <span>${time}</span> · <span>Trade opened</span><span> #7</span> · <span>BUY signal; no check stopped it</span>`,
+    );
+    expect(lastSignalHtml({})).toBe(
+      '<span>Last signal:</span> <span>unknown</span> · <span>unknown</span> · <span>unknown</span> · <span>unknown</span>',
+    );
+    expect(lastSignalHtml(undefined)).toBe('<span>Last signal:</span> <span>unknown</span>');
+    expect(lastSignalHtml(null)).toBe('<span>No signal judged since the bot started</span>');
+    expect(lastSignalHtml({ ...v, symbol: '<b>x</b>', reason: '<img src=x onerror=alert(1)>' })).toBe(
+      `<span>Last signal:</span> <span class="no-tr">&lt;b&gt;x&lt;/b&gt;</span> <span>BUY</span> · <span>${time}</span> · <span>No trade</span> · <span>&lt;img src=x onerror=alert(1)&gt;</span>`,
+    );
+    setLang('en');
   });
 
   it('never throws on malformed input', () => {
