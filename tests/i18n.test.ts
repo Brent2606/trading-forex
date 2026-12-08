@@ -232,6 +232,12 @@ describe('Dutch translation', () => {
     expect(tr('0.25% risk is below 0.01 lots with a 12.5-pip stop')).toBe('0.25% risico is minder dan 0,01 lot met een stop van 12.5 pips');
     expect(tr('0.25% risk is less than 0.01 lots with a 12.5-pip stop')).toBe('0.25% risico is minder dan 0,01 lot met een stop van 12.5 pips');
     expect(tr('AUTOPILOT skipped EURUSD: 0.25% risk is below 0.01 lots with a 12.5-pip stop')).toBe('AUTOPILOT slaat over: EURUSD: 0.25% risico is minder dan 0,01 lot met een stop van 12.5 pips');
+    // The order ticket's warning and the REJECTED log of the same error keep their translation as on main.
+    expect(tr('✕ 0.25% risk is less than 0.01 lots with a 12.5-pip stop')).toBe('✕ 0.25% risico is minder dan 0,01 lot met een stop van 12.5 pips');
+    expect(tr('REJECTED: 0.25% risk is less than 0.01 lots with a 12.5-pip stop')).toBe('REJECTED: 0.25% risico is minder dan 0,01 lot met een stop van 12.5 pips');
+    // A pair or reason from the bot that names an inherited property stays literal text.
+    for (const s of ['valueOf', 'toString', 'constructor', '__proto__', 'hasOwnProperty']) expect(tr(s)).toBe(s);
+    expect(hasTranslation('valueOf')).toBe(false);
     expect(tr('The FX market is closed for the weekend. It reopens Sunday 17:00 New York time')).toBe('De forexmarkt is dicht voor het weekend. Hij gaat zondag 17:00 New Yorkse tijd weer open');
     expect(tr('Risk guard: max 10 open positions/orders')).toBe('Risk guard: max 10 open posities/orders');
     setLang('en');

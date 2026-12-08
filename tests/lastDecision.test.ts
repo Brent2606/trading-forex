@@ -83,6 +83,8 @@ function ready(s: ReturnType<typeof setup>, rules: Genome[] = [donchian]) {
 const ZERO = { signals: 0, orders: 0, rejected: 0, skipped: 0, vetoed: 0 };
 const A = genomeId(donchian);
 const B = genomeId(overlapOnly);
+/** The market request of the Donchian rule on the breakout bar of `series(401, true)`, fixed by the candle fixture. */
+const BREAKOUT_REQUEST = { symbol: 'EURUSD', side: 'buy', units: 11_000, type: 'market', slPips: 21.2, tpPips: 42.4 };
 
 describe('last judged signal per deployment (autopilot)', () => {
   it('records a paper opening with the clock of now, the position and the fixed reason', () => {
@@ -95,8 +97,9 @@ describe('last judged signal per deployment (autopilot)', () => {
     expect(s.engine.state.positions).toHaveLength(1);
     const p = s.engine.state.positions[0];
     const note = s.ap.state.notes[String(p.id)];
-    expect(submit.mock.calls).toEqual([[{ symbol: 'EURUSD', side: 'buy', units: p.units, type: 'market', slPips: note.slPips, tpPips: note.tpPips }]]);
-    expect(p).toMatchObject({ symbol: 'EURUSD', side: 'buy' });
+    expect(submit.mock.calls).toEqual([[BREAKOUT_REQUEST]]);
+    expect(p).toMatchObject({ symbol: 'EURUSD', side: 'buy', units: BREAKOUT_REQUEST.units });
+    expect(note).toMatchObject({ slPips: BREAKOUT_REQUEST.slPips, tpPips: BREAKOUT_REQUEST.tpPips });
     expect(s.engine.state.orders).toEqual([]);
     expect(s.ap.state.owned[String(p.id)].dep).toBe(A);
     expect(s.ap.state.counters).toEqual({ ...ZERO, signals: 1, orders: 1 });
@@ -147,9 +150,7 @@ describe('last judged signal per deployment (autopilot)', () => {
     s.m.open = false; // the quotes stay valid, the market is closed
     s.setData({ EURUSD: series(401, true) });
     s.ap.onTick();
-    expect(submit).toHaveBeenCalledTimes(1);
-    const req = submit.mock.calls[0][0];
-    expect(req).toMatchObject({ symbol: 'EURUSD', side: 'buy', type: 'market' });
+    expect(submit.mock.calls).toEqual([[BREAKOUT_REQUEST]]);
     expect(submit.mock.results[0].value).toEqual({ ok: false, error: MARKET_CLOSED });
     expect(s.engine.state.positions).toEqual([]);
     expect(s.engine.state.orders).toEqual([]);
@@ -294,6 +295,14 @@ describe('formatLastDecision', () => {
   it('cuts a long reason after 300 characters', () => {
     expect(formatLastDecision({ ...full, reason: 'a'.repeat(300) })).toEqual(rec({ reason: 'a'.repeat(300) }));
     expect(formatLastDecision({ ...full, reason: 'a'.repeat(300) + 'b' })).toEqual(rec({ reason: 'a'.repeat(300) + '…' }));
+    // Counted in code points: an emoji (two UTF-16 units) counts once and is never cut in half.
+    const e = '😀';
+    expect(formatLastDecision({ ...full, reason: e.repeat(300) })).toEqual(rec({ reason: e.repeat(300) }));
+    expect(formatLastDecision({ ...full, reason: e.repeat(301) })).toEqual(rec({ reason: e.repeat(300) + '…' }));
+    expect(formatLastDecision({ ...full, reason: 'a'.repeat(299) + e + 'b' })).toEqual(rec({ reason: 'a'.repeat(299) + e + '…' }));
+    expect(formatLastDecision({ ...full, symbol: e.repeat(20) })).toEqual(rec({ pair: e.repeat(20) }));
+    expect(formatLastDecision({ ...full, symbol: e.repeat(21) })).toEqual(rec({ pair: 'unknown' }));
+    expect(formatLastDecision({ ...full, symbol: `EU${e}SD` })).toEqual(rec({ pair: `EU${e}SD` })); // six code units, not split
     expect(formatLastDecision({ ...full, reason: '<img src=x onerror=alert(1)>' })).toEqual(rec({ reason: '<img src=x onerror=alert(1)>' }));
   });
 
@@ -301,8 +310,15 @@ describe('formatLastDecision', () => {
     for (const v of [[], [full], 'opened', 0, 1, true, NaN, () => full, Symbol('x')]) expect(formatLastDecision(v)).toEqual(allUnknown);
     const throwing = new Proxy({}, { get: () => { throw new Error('boom'); } });
     expect(formatLastDecision(throwing)).toEqual(allUnknown);
+    // A field that throws when read is unknown on its own; the other fields still show.
     const getter = Object.defineProperty({ ...full }, 'reason', { get: () => { throw new Error('boom'); } });
-    expect(formatLastDecision(getter)).toEqual(allUnknown);
+    expect(formatLastDecision(getter)).toEqual(rec({ reason: 'unknown' }));
+    const badSymbol = Object.defineProperty({ ...full }, 'symbol', { get: () => { throw new Error('boom'); } });
+    expect(formatLastDecision(badSymbol)).toEqual(rec({ pair: 'unknown' }));
+    // positionId is only read for an opening: a throwing one cannot spoil a skip.
+    const badId = Object.defineProperty({ ...full, outcome: 'skipped', reason: 'x' }, 'positionId', { get: () => { throw new Error('boom'); } });
+    expect(formatLastDecision(badId)).toEqual(rec({ outcome: 'No trade', position: null, reason: 'x' }));
+    expect(formatLastDecision(Object.defineProperty({ ...full }, 'positionId', { get: () => { throw new Error('boom'); } }))).toEqual(rec({ position: null }));
     const { proxy, revoke } = Proxy.revocable({}, {});
     revoke();
     expect(formatLastDecision(proxy)).toEqual(allUnknown);

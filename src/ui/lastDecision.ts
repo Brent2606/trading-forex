@@ -42,6 +42,15 @@ const unknownRecord = (): LastDecisionView => ({
 
 const text = (v: unknown): string | null => (typeof v === 'string' && v.trim() !== '' ? v : null);
 
+/** Reads one field; a field that throws when read counts as missing, so the other fields still show. */
+const field = (r: object, key: string): unknown => {
+  try {
+    return (r as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+};
+
 /**
  * Turns the `lastDecision` of a deployment in /api/status into display parts. Takes the raw
  * value as it came in: each part is checked on its own, and what is missing or not valid shows
@@ -53,18 +62,22 @@ export function formatLastDecision(value: unknown): LastDecisionView {
   try {
     // Array.isArray throws on a revoked proxy: inside the try.
     if (typeof value !== 'object' || Array.isArray(value)) return unknownRecord();
-    const r = value as Record<string, unknown>;
-    const symbol = text(r.symbol);
-    const pair = symbol !== null && symbol.length <= PAIR_MAX ? displaySymbol(symbol) : UNKNOWN;
-    const side = r.side === 'buy' ? 'BUY' : r.side === 'sell' ? 'SELL' : null;
-    const at = r.at;
+    const symbol = text(field(value, 'symbol'));
+    // Lengths in Unicode code points, so a character outside the BMP counts once and is never cut in half
+    // (displaySymbol slices code units, so a symbol with such a character is shown as it is).
+    const n = symbol === null ? 0 : [...symbol].length;
+    const pair = symbol === null || n > PAIR_MAX ? UNKNOWN : n === symbol.length ? displaySymbol(symbol) : symbol;
+    const s = field(value, 'side');
+    const side = s === 'buy' ? 'BUY' : s === 'sell' ? 'SELL' : null;
+    const at = field(value, 'at');
     const time = typeof at === 'number' && Number.isFinite(at) && at >= FROM && at < UNTIL ? dateTime(at) : UNKNOWN;
-    const o = r.outcome;
+    const o = field(value, 'outcome');
     const outcome = o === 'opened' || o === 'skipped' || o === 'rejected' ? OUTCOMES[o] : UNKNOWN;
-    const id = r.positionId;
-    const position = o === 'opened' && typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? ` #${id}` : null;
-    const why = text(r.reason);
-    const reason = why === null ? UNKNOWN : why.length > REASON_MAX ? `${why.slice(0, REASON_MAX)}…` : why;
+    const id = o === 'opened' ? field(value, 'positionId') : undefined;
+    const position = typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? ` #${id}` : null;
+    const why = text(field(value, 'reason'));
+    const chars = why === null ? [] : [...why];
+    const reason = why === null ? UNKNOWN : chars.length > REASON_MAX ? `${chars.slice(0, REASON_MAX).join('')}…` : why;
     return { kind: 'record', prefix: 'Last signal:', pair, side, time, outcome, position, reason };
   } catch {
     return unknownRecord();

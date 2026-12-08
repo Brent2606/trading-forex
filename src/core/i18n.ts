@@ -591,7 +591,7 @@ function desc(s: string): string {
   return s
     .split(' · ')
     .map((part) => {
-      if (NL[part]) return NL[part];
+      if (Object.hasOwn(NL, part) && NL[part]) return NL[part];
       return part
         .replace(/ cross$/, '-kruising')
         .replace(/ reversion$/, '-terugkeer')
@@ -661,7 +661,8 @@ const RULES: Rule[] = [
   [/^Take profit must be (below|above) the (bid|ask) \((.+)\)$/, (d, r, p) => `De take profit moet ${d === 'below' ? 'onder' : 'boven'} de ${r === 'bid' ? 'biedprijs' : 'laatprijs'} liggen (${p})`],
   [/^A (buy|sell) (limit|stop) must be (below|above) the (?:current )?(bid|ask)$/, (s, t, d, r) => `Een ${s === 'buy' ? 'koop' : 'verkoop'}-${t} moet ${d === 'below' ? 'onder' : 'boven'} de ${r === 'bid' ? 'biedprijs' : 'laatprijs'} liggen`],
   [/^(.+) must be a positive number of pips$/, (n) => `${tr(n)} moet een positief aantal pips zijn`],
-  [/^(\S+)% risk is (?:less than|below) 0\.01 lots with a (.+)-pip stop$/, (r, p) => `${r}% risico is minder dan 0,01 lot met een stop van ${p} pips`],
+  [/^(.+)% risk is less than 0\.01 lots with a (.+)-pip stop$/, (r, p) => `${r}% risico is minder dan 0,01 lot met een stop van ${p} pips`],
+  [/^(\S+)% risk is below 0\.01 lots with a (.+)-pip stop$/, (r, p) => `${r}% risico is minder dan 0,01 lot met een stop van ${p} pips`],
   [/^#(\d+) must be in profit to move the stop to break-even$/, (id) => `#${id} moet in de winst staan om de stop naar break-even te zetten`],
   [/^#(\d+) is too small to split$/, (id) => `#${id} is te klein om te splitsen`],
   [/^No open position #(\d+)$/, (id) => `Geen open positie #${id}`],
@@ -974,15 +975,14 @@ const RULES: Rule[] = [
 
 /** True when Dutch has an entry or pattern for this English string. */
 export function hasTranslation(text: string): boolean {
-  if (NL[text] !== undefined) return true;
+  if (Object.hasOwn(NL, text)) return true;
   return RULES.some(([re]) => re.test(text)) || looksLikeDesc(text);
 }
 
 /** Translates one displayed string (no-op in English). */
 export function tr(text: string): string {
   if (lang === 'en' || !text) return text;
-  const exact = NL[text];
-  if (exact !== undefined) return exact;
+  if (Object.hasOwn(NL, text)) return NL[text];
   if (!/[A-Za-z]{2}/.test(text)) return text;
   for (const [re, fn] of RULES) {
     const m = text.match(re);
