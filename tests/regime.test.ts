@@ -111,6 +111,19 @@ describe('regimes — hand-made fixtures', () => {
     expect(regimes(falling(40), { atrWindow: 8, adxThreshold: 100 })[35]).toBe('range-normal');
   });
 
+  it('infinite ADX thresholds follow the strict comparison; empty input never throws', () => {
+    const tail = (r: Regime[]) => r.slice(28);
+    const opts = (adxThreshold: number) => ({ atrWindow: 8, adxThreshold });
+    expect(tail(regimes(rising(40), opts(Infinity)))).toEqual(Array(12).fill('range-normal'));
+    expect(tail(regimes(falling(40), opts(Infinity)))).toEqual(Array(12).fill('range-normal'));
+    expect(tail(regimes(rising(40), opts(-Infinity)))).toEqual(Array(12).fill('up-normal'));
+    expect(tail(regimes(falling(40), opts(-Infinity)))).toEqual(Array(12).fill('down-normal'));
+    expect(regimes(rising(40), opts(-Infinity)).slice(0, 28)).toEqual(Array(28).fill('unknown'));
+    for (const t of [Infinity, -Infinity, Number.NaN]) expect(regimes([], { adxThreshold: t })).toEqual([]);
+    expect(regimes([], { atrWindow: 0 })).toEqual([]);
+    expect(() => regimes(rising(5), { adxThreshold: Number.NaN })).toThrow(RangeError);
+  });
+
   it('a sustained threefold range increase becomes high, a decrease becomes low', () => {
     const base = 600;
     const after = 60;
@@ -143,13 +156,14 @@ function trade(entryIdx: number, exitIdx: number, net: number, risk: number): Bt
 
 describe('byRegime', () => {
   const labels: Regime[] = ['up-normal', 'down-high', 'range-low', 'unknown', 'up-normal', 'down-high', 'range-low', 'up-normal'];
+  labels[9] = 'down-high'; // index 8 stays a gap: a missing entry label followed by a known exit label
   const trades: BtTrade[] = [
     trade(0, 1, 30, 10), // up-normal, R 3
     trade(1, 2, 15, 0), // down-high, zero risk
     trade(2, 3, 0, 5), // range-low, break-even, R 0
     trade(3, 4, 8, 4), // explicit unknown, R 2
     trade(4, 5, -10, 20), // up-normal, R -0.5
-    trade(12, 12, -2, 8), // missing label → unknown, R -0.25
+    trade(8, 9, -2, 8), // missing entry label (exit down-high) → unknown, R -0.25
     trade(5, 6, -5, 0), // down-high, zero risk
     trade(6, 7, 12, 6), // range-low, R 2
     trade(7, 2, 0, 0), // up-normal, break-even and zero risk
@@ -175,7 +189,7 @@ describe('byRegime', () => {
   });
 
   it('grouped counts and net reconcile to the input totals; inputs are not mutated', () => {
-    const fl = Object.freeze([...labels]);
+    const fl = Object.freeze(labels.slice());
     const ft = Object.freeze(trades.map((t) => Object.freeze({ ...t })));
     const rows = byRegime(ft, fl);
     expect(rows.reduce((s, r) => s + r.trades, 0)).toBe(trades.length);
@@ -186,6 +200,8 @@ describe('byRegime', () => {
   it('empty inputs return an empty array', () => {
     expect(byRegime([], labels)).toEqual([]);
     expect(byRegime([], [])).toEqual([]);
-    expect(byRegime([trade(0, 0, 1, 1)], [])).toEqual([{ regime: 'unknown', trades: 1, winRate: 1, avgR: 1, net: 1 }]);
+    const gap: Regime[] = [];
+    gap[1] = 'up-high'; // entry index 0 is missing, the exit bar at index 1 has a known label
+    expect(byRegime([trade(0, 1, 1, 1)], gap)).toEqual([{ regime: 'unknown', trades: 1, winRate: 1, avgR: 1, net: 1 }]);
   });
 });

@@ -212,7 +212,11 @@ export type Regime =
   | 'range-high';
 
 export interface RegimeOptions {
-  /** Trend needs ADX(14) strictly above this finite number (default 25). */
+  /**
+   * Trend needs ADX(14) strictly above this number (default 25). `Infinity` labels every
+   * classifiable bar `range`; `-Infinity` leaves the trend to the DI comparison alone. NaN throws.
+   * Empty input always returns `[]` without checking options.
+   */
   adxThreshold?: number;
   /** Number of trailing ATR(14) values for the median baseline, current bar included (default 500). */
   atrWindow?: number;
@@ -248,11 +252,11 @@ function median(values: readonly number[]): number {
 export function regimes(candles: readonly Candle[], opts: RegimeOptions = {}): Regime[] {
   const threshold = opts.adxThreshold ?? 25;
   const window = opts.atrWindow ?? 500;
-  if (!Number.isFinite(threshold)) throw new RangeError('adxThreshold must be a finite number');
-  if (!Number.isInteger(window) || window < 1) throw new RangeError('atrWindow must be a positive integer');
   const n = candles.length;
+  if (n === 0) return [];
+  if (Number.isNaN(threshold)) throw new RangeError('adxThreshold must be a number, not NaN');
+  if (!Number.isInteger(window) || window < 1) throw new RangeError('atrWindow must be a positive integer');
   const out: Regime[] = new Array<Regime>(n).fill('unknown');
-  if (n === 0) return out;
   const a = atr(candles, REGIME_PERIOD);
   const d = adx(candles, REGIME_PERIOD);
   for (let i = REGIME_FIRST_ADX + 1; i < n; i++) {
