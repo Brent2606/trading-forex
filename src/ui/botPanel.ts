@@ -4,12 +4,13 @@ import { EXTRA_CHECK, evidenceText } from '../core/evidence';
 import { clock, dateTime, escapeHtml, lots as fmtLots, money, moneySigned, pct } from '../core/format';
 import { currentStatus, shownChecks } from '../core/health';
 import { displaySymbol } from '../core/instruments';
-import { getLang } from '../core/i18n';
+import { getLang, tr } from '../core/i18n';
 import { load, save } from '../core/storage';
 import { $, setText } from './dom';
 import type { App } from './context';
 import { drawCurve } from './minicharts';
 import type { BotLink } from './remote';
+import { formatLastDecision } from './lastDecision';
 
 interface Saved {
   url: string;
@@ -18,6 +19,27 @@ interface Saved {
 }
 
 const POLL_MS = 5000;
+
+const part = (t: string) => `<span>${escapeHtml(t)}</span>`;
+// Already final text: the Dutch translation (i18nDom) leaves it alone.
+const literal = (t: string) => `<span class="no-tr">${escapeHtml(t)}</span>`;
+
+/**
+ * A strategy's last judged signal as HTML. Each fixed part sits in its own span, so the Dutch
+ * translation (i18nDom) sees each one alone. A pair from the bot is shown as it is. A reason
+ * whose translation holds a `$` is translated here, because i18nDom puts a translation in with
+ * String.replace, where `$&` and the like would be read as replacement patterns.
+ */
+export function lastSignalHtml(value: unknown): string {
+  const v = formatLastDecision(value);
+  if (v.kind === 'none') return part(v.text);
+  if (v.kind === 'absent') return `${part(v.prefix)} ${part(v.value)}`;
+  const pair = v.pair === 'unknown' ? part(v.pair) : literal(v.pair);
+  const r = v.reason.trim();
+  const t = tr(r);
+  const reason = t !== r && t.includes('$') ? literal(t) : part(v.reason);
+  return `${part(v.prefix)} ${pair}${v.side ? ` ${part(v.side)}` : ''} · ${part(v.time)} · ${part(v.outcome)}${v.position ? part(v.position) : ''} · ${reason}`;
+}
 
 /**
  * The "24/7 Bot" tab: a remote view of the headless bot through its token-protected API.
@@ -266,7 +288,7 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
       (s.autopilot.deployments
         .map(
           (d) =>
-            `<tr><td class="desc">${escapeHtml(d.strategy)}<span class="dim" style="display:block">${escapeHtml(d.note)}</span></td><td><span class="badge ${escapeHtml(d.status)}">${escapeHtml(d.status)}</span></td><td class="r">${inR(d.expectedR)}</td><td class="r">${inR(d.backtestR)}</td><td class="r">${d.liveTrades}</td><td class="r ${sign(d.avgR)}">${d.liveTrades ? d.avgR.toFixed(2) + 'R' : '—'}</td><td class="r ${sign(d.net)}">${d.liveTrades ? moneySigned(d.net) : '—'}</td><td class="r">${d.riskPct}%</td></tr>`,
+            `<tr><td class="desc">${escapeHtml(d.strategy)}<span class="dim" style="display:block">${escapeHtml(d.note)}</span><span class="dim" style="display:block">${lastSignalHtml(d.lastDecision)}</span></td><td><span class="badge ${escapeHtml(d.status)}">${escapeHtml(d.status)}</span></td><td class="r">${inR(d.expectedR)}</td><td class="r">${inR(d.backtestR)}</td><td class="r">${d.liveTrades}</td><td class="r ${sign(d.avgR)}">${d.liveTrades ? d.avgR.toFixed(2) + 'R' : '—'}</td><td class="r ${sign(d.net)}">${d.liveTrades ? moneySigned(d.net) : '—'}</td><td class="r">${d.riskPct}%</td></tr>`,
         )
         .join('') || '<tr><td colspan="8" class="dim">Waiting for the lab</td></tr>') +
       '</tbody>';

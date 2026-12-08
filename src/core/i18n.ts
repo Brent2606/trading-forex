@@ -393,6 +393,12 @@ const NL: Record<string, string> = {
   'Order placed': 'Order geplaatst',
   'Order cancelled': 'Order geannuleerd',
   'Order rejected': 'Order geweigerd',
+  // last judged signal of a strategy (24/7 Bot tab)
+  'Last signal:': 'Laatste signaal:',
+  'No signal judged since the bot started': 'Nog geen signaal beoordeeld sinds de bot startte',
+  'Trade opened': 'Trade geopend',
+  'No trade': 'Geen trade',
+  unknown: 'onbekend',
   'Margin call': 'Margin call',
   'Trading locked': 'Handel geblokkeerd',
   'Account reset': 'Rekening gereset',
@@ -585,7 +591,7 @@ function desc(s: string): string {
   return s
     .split(' · ')
     .map((part) => {
-      if (NL[part]) return NL[part];
+      if (Object.hasOwn(NL, part) && NL[part]) return NL[part];
       return part
         .replace(/ cross$/, '-kruising')
         .replace(/ reversion$/, '-terugkeer')
@@ -656,6 +662,7 @@ const RULES: Rule[] = [
   [/^A (buy|sell) (limit|stop) must be (below|above) the (?:current )?(bid|ask)$/, (s, t, d, r) => `Een ${s === 'buy' ? 'koop' : 'verkoop'}-${t} moet ${d === 'below' ? 'onder' : 'boven'} de ${r === 'bid' ? 'biedprijs' : 'laatprijs'} liggen`],
   [/^(.+) must be a positive number of pips$/, (n) => `${tr(n)} moet een positief aantal pips zijn`],
   [/^(.+)% risk is less than 0\.01 lots with a (.+)-pip stop$/, (r, p) => `${r}% risico is minder dan 0,01 lot met een stop van ${p} pips`],
+  [/^(\S+)% risk is below 0\.01 lots with a (.+)-pip stop$/, (r, p) => `${r}% risico is minder dan 0,01 lot met een stop van ${p} pips`],
   [/^#(\d+) must be in profit to move the stop to break-even$/, (id) => `#${id} moet in de winst staan om de stop naar break-even te zetten`],
   [/^#(\d+) is too small to split$/, (id) => `#${id} is te klein om te splitsen`],
   [/^No open position #(\d+)$/, (id) => `Geen open positie #${id}`],
@@ -912,6 +919,7 @@ const RULES: Rule[] = [
   [/^(After \d+ rules, luck alone gives the best one a t of about [\d.]+)\. The highest here is (.+): no different from luck$/, (a, b) => `${tr(a)}. De hoogste hier is ${b}: niet te onderscheiden van geluk`],
   [/^(After \d+ rules, luck alone gives the best one a t of about [\d.]+)\. The highest here is (.+): (\d+) above it, which is a hint and no proof$/, (a, b, n) => `${tr(a)}. De hoogste hier is ${b}: ${n} erboven, en dat is een aanwijzing en geen bewijs`],
   [/^After (\d+) rules, luck alone gives the best one a t of about ([\d.]+)$/, (n, b) => `Na ${n} geteste regels haalt de beste door geluk alleen al een t van ongeveer ${b}`],
+  [/^(BUY|SELL) signal; no check stopped it$/, (s) => `${side(s)}-signaal; geen controle hield het tegen`],
   [/^the moment to enter was (\d+) minutes ago$/, (n) => `het instapmoment was ${n} minuten geleden`],
   [/^No valid price for (.+): the account can't be valued, so no new orders$/, (s) => `Geen geldige koers voor ${s}: de rekening is niet te waarderen, dus geen nieuwe orders`],
   [/^No price to convert (.+) with$/, (s) => `Geen koers om ${s} mee om te rekenen`],
@@ -967,15 +975,14 @@ const RULES: Rule[] = [
 
 /** True when Dutch has an entry or pattern for this English string. */
 export function hasTranslation(text: string): boolean {
-  if (NL[text] !== undefined) return true;
+  if (Object.hasOwn(NL, text)) return true;
   return RULES.some(([re]) => re.test(text)) || looksLikeDesc(text);
 }
 
 /** Translates one displayed string (no-op in English). */
 export function tr(text: string): string {
   if (lang === 'en' || !text) return text;
-  const exact = NL[text];
-  if (exact !== undefined) return exact;
+  if (Object.hasOwn(NL, text)) return NL[text];
   if (!/[A-Za-z]{2}/.test(text)) return text;
   for (const [re, fn] of RULES) {
     const m = text.match(re);

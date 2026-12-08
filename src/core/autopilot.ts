@@ -194,6 +194,21 @@ export interface AutopilotDeps {
   punctual?: boolean;
 }
 
+/**
+ * The last signal of a deployment that was judged for an entry, and what came of it. Kept in
+ * memory only (for the dashboard): it is never saved and starts empty with every run.
+ */
+export interface LastDecision {
+  /** When the outcome was reached (deps.now()). */
+  at: number;
+  symbol: string;
+  side: 'buy' | 'sell';
+  outcome: 'opened' | 'skipped' | 'rejected';
+  reason: string;
+  /** The position that was opened (only for 'opened'). */
+  positionId?: number;
+}
+
 export const DEFAULT_AUTOPILOT: AutopilotConfig = {
   enabled: false,
   lab: true,
@@ -402,10 +417,22 @@ export class Autopilot {
   private recheckAfter = 0;
   private learning: Promise<void> | null = null;
   private rerun = false;
+  /** The last judged signal per deployment id, in this run only (see LastDecision). */
+  private readonly lastDecisions = new Map<string, LastDecision>();
 
   constructor(state: AutopilotState, deps: AutopilotDeps) {
     this.state = state;
     this.deps = deps;
+  }
+
+  /** The last signal judged for an entry for a deployment in this run, or null when there is none. */
+  lastDecisionFor(id: string): LastDecision | null {
+    const r = this.lastDecisions.get(id);
+    return r ? { ...r } : null;
+  }
+
+  private decide(d: Deployment, symbol: string, side: 'buy' | 'sell', outcome: LastDecision['outcome'], reason: string, positionId?: number): void {
+    this.lastDecisions.set(d.id, { at: this.deps.now(), symbol, side, outcome, reason, ...(positionId === undefined ? {} : { positionId }) });
   }
 
   get config(): AutopilotConfig {
@@ -494,6 +521,7 @@ export class Autopilot {
       if (d.status !== 'benched') continue;
       if (Object.values(st.owned).some((o) => o.dep === d.id)) continue;
       st.deployments.splice(st.deployments.indexOf(d), 1);
+      this.lastDecisions.delete(d.id);
       st.retired.unshift(d);
       st.retired.length = Math.min(st.retired.length, 12);
     }
@@ -698,7 +726,9 @@ export class Autopilot {
       this.state.counters.signals++;
       if (late) {
         this.state.counters.skipped++;
-        this.deps.log(`AUTOPILOT skipped ${side.toUpperCase()} ${symbol}: the moment to enter was ${Math.round(late / 60_000)} minutes ago`, 'info');
+        const reason = `the moment to enter was ${Math.round(late / 60_000)} minutes ago`;
+        this.deps.log(`AUTOPILOT skipped ${side.toUpperCase()} ${symbol}: ${reason}`, 'info');
+        this.decide(d, symbol, side, 'skipped', reason);
         continue;
       }
       const ctx = contextAt(f, slice, i, side, q.spread > inst.spread * 1.5);
@@ -707,13 +737,16 @@ export class Autopilot {
         // Only a lesson that history confirms now counts as one that was applied.
         const sure = this.precautionUntil(veto) === null;
         this.state.counters[sure ? 'vetoed' : 'skipped']++;
-        this.deps.log(`AUTOPILOT skipped ${side.toUpperCase()} ${symbol}: lesson "${veto.label}"${sure ? '' : ', as a precaution until it is checked on the prices and costs of now'}`, 'info');
+        const reason = `lesson "${veto.label}"${sure ? '' : ', as a precaution until it is checked on the prices and costs of now'}`;
+        this.deps.log(`AUTOPILOT skipped ${side.toUpperCase()} ${symbol}: ${reason}`, 'info');
+        this.decide(d, symbol, side, 'skipped', reason);
         continue;
       }
       const why = this.blockReason(d, symbol, side);
       if (why) {
         this.state.counters.skipped++;
         this.deps.log(`AUTOPILOT skipped ${side.toUpperCase()} ${symbol}: ${why}`, 'info');
+        this.decide(d, symbol, side, 'skipped', why);
         continue;
       }
       const slPips = Math.round(((d.genome.slAtr * a) / inst.pip) * 10) / 10;
@@ -728,13 +761,17 @@ export class Autopilot {
       });
       if (lots <= 0) {
         this.state.counters.skipped++;
-        this.deps.log(`AUTOPILOT skipped ${symbol}: ${risk}% risk is below 0.01 lots with a ${slPips}-pip stop`, 'warn');
+        const reason = `${risk}% risk is below 0.01 lots with a ${slPips}-pip stop`;
+        this.deps.log(`AUTOPILOT skipped ${symbol}: ${reason}`, 'warn');
+        this.decide(d, symbol, side, 'skipped', reason);
         continue;
       }
       const r = this.deps.engine.submit({ symbol, side, units: lotsToUnits(lots), type: 'market', slPips, tpPips });
       if (!r.ok) {
         this.state.counters.rejected++;
-        this.deps.log(`AUTOPILOT order rejected (${symbol}): ${r.error}`, 'warn');
+        const reason = r.error;
+        this.deps.log(`AUTOPILOT order rejected (${symbol}): ${reason}`, 'warn');
+        this.decide(d, symbol, side, 'rejected', reason);
         continue;
       }
       this.state.counters.orders++;
@@ -748,6 +785,7 @@ export class Autopilot {
         tpPips,
         riskPct: risk,
       });
+      this.decide(d, symbol, side, 'opened', `${side.toUpperCase()} signal; no check stopped it`, r.value.id);
     }
   }
 

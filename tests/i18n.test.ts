@@ -210,6 +210,41 @@ describe('Dutch translation', () => {
     );
   });
 
+  it("translates each part of a strategy's last judged signal (24/7 Bot tab)", () => {
+    setLang('nl');
+    // The text nodes of the dim block below a strategy's note, one span each.
+    expect(tr('Last signal:')).toBe('Laatste signaal:');
+    expect(tr('unknown')).toBe('onbekend');
+    expect(tr('No signal judged since the bot started')).toBe('Nog geen signaal beoordeeld sinds de bot startte');
+    expect(tr('Trade opened')).toBe('Trade geopend');
+    expect(tr('No trade')).toBe('Geen trade');
+    expect(tr('Order rejected')).toBe('Order geweigerd');
+    expect(tr('BUY')).toBe('KOOP');
+    expect(tr('SELL')).toBe('VERKOOP');
+    expect(tr('BUY signal; no check stopped it')).toBe('KOOP-signaal; geen controle hield het tegen');
+    expect(tr('SELL signal; no check stopped it')).toBe('VERKOOP-signaal; geen controle hield het tegen');
+    expect(tr('BUY signal; no check stopped it, really')).toBe('BUY signal; no check stopped it, really');
+    // Skip and engine reasons, as the autopilot logs them after "AUTOPILOT skipped ...: " or "order rejected (...): ".
+    expect(tr('max 0 autopilot positions open')).toBe('max 0 autopilot-posities open');
+    expect(tr('already in a trade on this pair')).toBe('zit al in een trade op dit paar');
+    expect(tr('the moment to enter was 30 minutes ago')).toBe('het instapmoment was 30 minuten geleden');
+    expect(tr('lesson "Avoid entries in the Asia session"')).toBe('les "Vermijd instappen in de Azië-sessie"');
+    expect(tr('0.25% risk is below 0.01 lots with a 12.5-pip stop')).toBe('0.25% risico is minder dan 0,01 lot met een stop van 12.5 pips');
+    expect(tr('0.25% risk is less than 0.01 lots with a 12.5-pip stop')).toBe('0.25% risico is minder dan 0,01 lot met een stop van 12.5 pips');
+    expect(tr('AUTOPILOT skipped EURUSD: 0.25% risk is below 0.01 lots with a 12.5-pip stop')).toBe('AUTOPILOT slaat over: EURUSD: 0.25% risico is minder dan 0,01 lot met een stop van 12.5 pips');
+    // The order ticket's warning and the REJECTED log of the same error keep their translation as on main.
+    expect(tr('✕ 0.25% risk is less than 0.01 lots with a 12.5-pip stop')).toBe('✕ 0.25% risico is minder dan 0,01 lot met een stop van 12.5 pips');
+    expect(tr('REJECTED: 0.25% risk is less than 0.01 lots with a 12.5-pip stop')).toBe('REJECTED: 0.25% risico is minder dan 0,01 lot met een stop van 12.5 pips');
+    // A pair or reason from the bot that names an inherited property stays literal text.
+    for (const s of ['valueOf', 'toString', 'constructor', '__proto__', 'hasOwnProperty']) expect(tr(s)).toBe(s);
+    expect(hasTranslation('valueOf')).toBe(false);
+    expect(tr('The FX market is closed for the weekend. It reopens Sunday 17:00 New York time')).toBe('De forexmarkt is dicht voor het weekend. Hij gaat zondag 17:00 New Yorkse tijd weer open');
+    expect(tr('Risk guard: max 10 open positions/orders')).toBe('Risk guard: max 10 open posities/orders');
+    setLang('en');
+    expect(tr('unknown')).toBe('unknown');
+    expect(tr('BUY signal; no check stopped it')).toBe('BUY signal; no check stopped it');
+  });
+
   it('translates multi-line bot messages, keeping indentation', () => {
     setLang('nl');
     expect(trLines('NEONFX daily report (paper trading)\nStrategies:\n  none deployed')).toBe('NEONFX dagrapport (papierhandel)\nStrategieën:\n  geen ingezet');
