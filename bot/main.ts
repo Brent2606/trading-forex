@@ -880,6 +880,7 @@ async function main(): Promise<void> {
           riskPct: d.status === 'benched' ? 0 : autopilot.riskFor(d),
           expectedR: round(d.expected.valMeanR),
           backtestR: ((e) => (e ? round(e.val.meanR) : null))(autopilot.current(d)),
+          lastDecision: autopilot.lastDecisionFor(d.id),
         })),
         lessons: apState.lessons.map((l) => ({
           lesson: l.label,

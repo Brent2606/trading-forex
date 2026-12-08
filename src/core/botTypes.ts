@@ -1,4 +1,5 @@
 import type { AccountState, GuardSettings, OpenRisk, OrderRequest } from './account';
+import type { LastDecision } from './autopilot';
 import type { Evidence } from './evidence';
 import type { TradeNote } from './explain';
 import type { HealthItem, HealthState } from './health';
@@ -104,6 +105,8 @@ export interface BotStatus {
       /** ... what a backtest with the prices and costs of now says (null while there is none), ... */
       backtestR?: number | null;
       /** ... and, above, what the paper trades show: `avgR` over `liveTrades`. */
+      /** The last signal judged for an entry in this run (null: none yet; missing: a bot from before this field). */
+      lastDecision?: LastDecision | null;
     }[];
     /**
      * `check`: the last check against history (missing when there was none on known data).
