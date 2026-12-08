@@ -1,5 +1,6 @@
 import type { BtExitReason, BtTrade } from './backtest';
 import type { Candle } from './candles';
+import { adx, atr } from './indicators';
 import { CURRENCIES, type Ccy, type Instrument } from './instruments';
 
 /**
@@ -195,4 +196,126 @@ export function tradeProfile(
     );
   };
   return { trades: rows, winners: pick((t) => t.net > 0), losers: pick((t) => t.net < 0) };
+}
+
+/** Market regime of one completed bar: trend direction combined with volatility level. */
+export type Regime =
+  | 'unknown'
+  | 'up-low'
+  | 'up-normal'
+  | 'up-high'
+  | 'down-low'
+  | 'down-normal'
+  | 'down-high'
+  | 'range-low'
+  | 'range-normal'
+  | 'range-high';
+
+export interface RegimeOptions {
+  /** Trend needs ADX(14) strictly above this finite number (default 25). */
+  adxThreshold?: number;
+  /** Number of trailing ATR(14) values for the median baseline, current bar included (default 500). */
+  atrWindow?: number;
+}
+
+const REGIME_PERIOD = 14;
+/** `adx` writes its first value at index 2n-1 only when the input is longer than 2n bars. */
+const REGIME_FIRST_ADX = 2 * REGIME_PERIOD - 1;
+
+function median(values: readonly number[]): number {
+  const s = [...values].sort((a, b) => a - b);
+  const mid = s.length >> 1;
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+/**
+ * One regime label per candle, in input order. Each label describes the completed bar and uses
+ * only data up to and including that bar, so a prefix of the input yields the same prefix of
+ * labels.
+ *
+ * - Trend from ADX(14): `up`/`down` when ADX is strictly above `adxThreshold` and the matching
+ *   DI is strictly larger than the other; otherwise (ADX at or below the threshold, or a DI tie)
+ *   `range`.
+ * - Volatility from ATR(14) against the median of the trailing `atrWindow` ATR values ending at
+ *   the bar: below 0.75× the median `low`, above 1.25× `high`, otherwise (bounds included)
+ *   `normal`.
+ * - `unknown` until the ATR window is full of finite values and ADX and both DIs are finite.
+ *   Indices 0 through 27 are always `unknown`, because `adx` only produces its first value
+ *   (index 27) on inputs longer than 28 bars.
+ *
+ * With the defaults, the first classifiable bar of an ordinary finite series is index 512.
+ */
+export function regimes(candles: readonly Candle[], opts: RegimeOptions = {}): Regime[] {
+  const threshold = opts.adxThreshold ?? 25;
+  const window = opts.atrWindow ?? 500;
+  if (!Number.isFinite(threshold)) throw new RangeError('adxThreshold must be a finite number');
+  if (!Number.isInteger(window) || window < 1) throw new RangeError('atrWindow must be a positive integer');
+  const n = candles.length;
+  const out: Regime[] = new Array<Regime>(n).fill('unknown');
+  if (n === 0) return out;
+  const a = atr(candles, REGIME_PERIOD);
+  const d = adx(candles, REGIME_PERIOD);
+  for (let i = REGIME_FIRST_ADX + 1; i < n; i++) {
+    const x = d.adx[i];
+    const p = d.plusDI[i];
+    const m = d.minusDI[i];
+    if (!Number.isFinite(x) || !Number.isFinite(p) || !Number.isFinite(m)) continue;
+    if (i + 1 < window) continue;
+    const win: number[] = [];
+    let ok = true;
+    for (let j = i - window + 1; j <= i; j++) {
+      if (!Number.isFinite(a[j])) {
+        ok = false;
+        break;
+      }
+      win.push(a[j]);
+    }
+    if (!ok) continue;
+    const base = median(win);
+    const cur = a[i];
+    const vol = cur < 0.75 * base ? 'low' : cur > 1.25 * base ? 'high' : 'normal';
+    const trend = x > threshold && p > m ? 'up' : x > threshold && m > p ? 'down' : 'range';
+    out[i] = `${trend}-${vol}`;
+  }
+  return out;
+}
+
+export interface RegimeSummary {
+  regime: Regime;
+  trades: number;
+  /** Share of trades with `net > 0`; break-even trades count in the denominator. */
+  winRate: number;
+  /** Mean of `net / risk` over trades with `risk > 0`; null when there are none. */
+  avgR: number | null;
+  net: number;
+}
+
+/**
+ * Trades grouped by the regime label of their entry bar (`unknown` when the label is missing),
+ * one row per populated regime in first-seen order. Inputs are not modified.
+ */
+export function byRegime(trades: readonly BtTrade[], labels: readonly Regime[]): RegimeSummary[] {
+  const groups = new Map<Regime, { trades: number; wins: number; net: number; rSum: number; rCount: number }>();
+  for (const t of trades) {
+    const regime = labels[t.entryIdx] ?? 'unknown';
+    let g = groups.get(regime);
+    if (!g) {
+      g = { trades: 0, wins: 0, net: 0, rSum: 0, rCount: 0 };
+      groups.set(regime, g);
+    }
+    g.trades++;
+    if (t.net > 0) g.wins++;
+    g.net += t.net;
+    if (t.risk > 0) {
+      g.rSum += t.net / t.risk;
+      g.rCount++;
+    }
+  }
+  return [...groups].map(([regime, g]) => ({
+    regime,
+    trades: g.trades,
+    winRate: g.wins / g.trades,
+    avgR: g.rCount ? g.rSum / g.rCount : null,
+    net: g.net,
+  }));
 }
