@@ -4,6 +4,7 @@ import type { Evidence } from './evidence';
 import type { TradeNote } from './explain';
 import type { HealthItem, HealthState } from './health';
 import type { Quote } from './rates';
+import type { RecentResults } from './recentResults';
 
 /** A candle as a compact array: [time, open, high, low, close, volume]. */
 export type CandleRow = [number, number, number, number, number, number];
@@ -107,6 +108,8 @@ export interface BotStatus {
       /** ... and, above, what the paper trades show: `avgR` over `liveTrades`. */
       /** The last signal judged for an entry in this run (null: none yet; missing: a bot from before this field). */
       lastDecision?: LastDecision | null;
+      /** Closed paper trades of the last seven days, from the journal (missing: a bot from before this field). */
+      last7d?: RecentResults;
     }[];
     /**
      * `check`: the last check against history (missing when there was none on known data).

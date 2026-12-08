@@ -11,6 +11,7 @@ import type { App } from './context';
 import { drawCurve } from './minicharts';
 import type { BotLink } from './remote';
 import { formatLastDecision } from './lastDecision';
+import { formatLast7d, last7dParts } from './last7d';
 
 interface Saved {
   url: string;
@@ -39,6 +40,12 @@ export function lastSignalHtml(value: unknown): string {
   const t = tr(r);
   const reason = t !== r && t.includes('$') ? literal(t) : part(v.reason);
   return `${part(v.prefix)} ${pair}${v.side ? ` ${part(v.side)}` : ''} · ${part(v.time)} · ${part(v.outcome)}${v.position ? part(v.position) : ''} · ${reason}`;
+}
+
+/** A strategy's paper results of the last seven days as HTML, each part in its own span (see lastSignalHtml). */
+export function last7dHtml(value: unknown): string {
+  const { prefix, rest } = last7dParts(formatLast7d(value));
+  return `${part(prefix)} ${rest.map(part).join(' · ')}`;
 }
 
 /**
@@ -288,7 +295,7 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
       (s.autopilot.deployments
         .map(
           (d) =>
-            `<tr><td class="desc">${escapeHtml(d.strategy)}<span class="dim" style="display:block">${escapeHtml(d.note)}</span><span class="dim" style="display:block">${lastSignalHtml(d.lastDecision)}</span></td><td><span class="badge ${escapeHtml(d.status)}">${escapeHtml(d.status)}</span></td><td class="r">${inR(d.expectedR)}</td><td class="r">${inR(d.backtestR)}</td><td class="r">${d.liveTrades}</td><td class="r ${sign(d.avgR)}">${d.liveTrades ? d.avgR.toFixed(2) + 'R' : '—'}</td><td class="r ${sign(d.net)}">${d.liveTrades ? moneySigned(d.net) : '—'}</td><td class="r">${d.riskPct}%</td></tr>`,
+            `<tr><td class="desc">${escapeHtml(d.strategy)}<span class="dim" style="display:block">${escapeHtml(d.note)}</span><span class="dim" style="display:block">${lastSignalHtml(d.lastDecision)}</span><span class="dim" style="display:block">${last7dHtml(d.last7d)}</span></td><td><span class="badge ${escapeHtml(d.status)}">${escapeHtml(d.status)}</span></td><td class="r">${inR(d.expectedR)}</td><td class="r">${inR(d.backtestR)}</td><td class="r">${d.liveTrades}</td><td class="r ${sign(d.avgR)}">${d.liveTrades ? d.avgR.toFixed(2) + 'R' : '—'}</td><td class="r ${sign(d.net)}">${d.liveTrades ? moneySigned(d.net) : '—'}</td><td class="r">${d.riskPct}%</td></tr>`,
         )
         .join('') || '<tr><td colspan="8" class="dim">Waiting for the lab</td></tr>') +
       '</tbody>';
