@@ -40,6 +40,7 @@ import { scoreId, usableBoard, type Dataset, type Evaluation, type LabStats, typ
 import { createLabHost, type LabOut } from '../src/core/labHost';
 import { isValidSnapshot, MarketSim, sanitizeRates, type MarketSeed, type MarketSnapshot } from '../src/core/market';
 import { randomSeed } from '../src/core/rng';
+import { summarizeRecentResults } from '../src/core/recentResults';
 import { DAY, isFxOpen, nextFxChange, tradingDayKey } from '../src/core/time';
 import { bucketStart, TF_MS } from '../src/core/candles';
 import { channelsFromEnv, createNotifier } from './notify';
@@ -840,8 +841,9 @@ async function main(): Promise<void> {
     const board = usableBoard(hof, labStats);
     const checkedOn = scoreId(labStats);
     const round = (x: number, d = 1000) => Math.round(x * d) / d;
+    const nowMs = Date.now();
     return {
-      time: new Date().toISOString(),
+      time: new Date(nowMs).toISOString(),
       uptimeSec: Math.round(process.uptime()),
       feed: feed.label,
       marketOpen: feed.isOpen(),
@@ -881,6 +883,7 @@ async function main(): Promise<void> {
           expectedR: round(d.expected.valMeanR),
           backtestR: ((e) => (e ? round(e.val.meanR) : null))(autopilot.current(d)),
           lastDecision: autopilot.lastDecisionFor(d.id),
+          last7d: summarizeRecentResults(apState.journal, d.id, nowMs, 7 * DAY),
         })),
         lessons: apState.lessons.map((l) => ({
           lesson: l.label,

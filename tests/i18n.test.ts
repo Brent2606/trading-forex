@@ -210,6 +210,27 @@ describe('Dutch translation', () => {
     );
   });
 
+  it("translates each part of a strategy's last seven days (24/7 Bot tab)", () => {
+    setLang('nl');
+    // The text nodes of the dim block below the last judged signal, one span each.
+    expect(tr('Last 7 days:')).toBe('Laatste 7 dagen:');
+    expect(tr('no closed trades')).toBe('geen gesloten trades');
+    expect(tr('unknown')).toBe('onbekend');
+    expect(tr('incomplete')).toBe('onvolledig');
+    expect(tr('67% wins')).toBe('67% winst');
+    expect(tr('0% wins')).toBe('0% winst');
+    expect(tr('100% wins')).toBe('100% winst');
+    expect(tr('1 trade')).toBe('1 trade');
+    expect(tr('3 trades')).toBe('3 trades');
+    expect(tr('+$12.40')).toBe('+$12.40');
+    // Anchored: only the whole part is translated.
+    expect(tr('67% wins today')).toBe('67% wins today');
+    expect(tr('about 67% wins')).toBe('about 67% wins');
+    setLang('en');
+    expect(tr('Last 7 days:')).toBe('Last 7 days:');
+    expect(tr('67% wins')).toBe('67% wins');
+  });
+
   it("translates each part of a strategy's last judged signal (24/7 Bot tab)", () => {
     setLang('nl');
     // The text nodes of the dim block below a strategy's note, one span each.

@@ -399,6 +399,10 @@ const NL: Record<string, string> = {
   'Trade opened': 'Trade geopend',
   'No trade': 'Geen trade',
   unknown: 'onbekend',
+  // paper results of a strategy's last seven days (24/7 Bot tab)
+  'Last 7 days:': 'Laatste 7 dagen:',
+  'no closed trades': 'geen gesloten trades',
+  incomplete: 'onvolledig',
   'Margin call': 'Margin call',
   'Trading locked': 'Handel geblokkeerd',
   'Account reset': 'Rekening gereset',
@@ -619,6 +623,7 @@ const RULES: Rule[] = [
   [/^AUTO ON · (\d+)$/, (n) => `AUTO AAN · ${n}`],
   [/^(ON|OFF) (\d+)$/, (o, n) => `${o === 'ON' ? 'AAN' : 'UIT'} ${n}`],
   [/^ON$/, () => 'AAN'],
+  [/^(\d{1,3})% wins$/, (n) => `${n}% winst`],
   [/^([\d,]+) bars$/, (n) => `${n} candles`],
   [/^Prices come from a simulator anchored to (.+?)\.? It is not a live market feed\.$/, (src) =>
     `Koersen komen uit een simulator, verankerd aan ${({ 'European Central Bank reference rates': 'de referentiekoersen van de Europese Centrale Bank', 'your last session': 'je vorige sessie', 'built-in reference rates': 'ingebouwde referentiekoersen' } as Record<string, string>)[src] ?? src}. Het is geen live marktfeed.`],
