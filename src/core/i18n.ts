@@ -409,6 +409,23 @@ const NL: Record<string, string> = {
   'Closed by hand:': 'Handmatig gesloten:',
   'Total:': 'Totaal:',
   'History incomplete: trades of these seven days may be missing': 'Historie onvolledig: er kunnen trades van deze zeven dagen ontbreken',
+  // every judged signal, per strategy (24/7 Bot tab)
+  'Signal log': 'Signaallogboek',
+  'Signal log:': 'Signaallogboek:',
+  'no signals recorded yet': 'nog geen signalen vastgelegd',
+  'Signals recorded since': 'Signalen vastgelegd sinds',
+  'Signal log incomplete: earlier signals are missing': 'Signaallogboek onvolledig: eerdere signalen ontbreken',
+  Signals: 'Signalen',
+  'Why no trade': 'Waarom geen trade',
+  'All strategies': 'Alle strategieën',
+  replaced: 'vervangen',
+  'currency exposure limit': 'grens per valuta',
+  'maximum of open positions': 'maximum aantal open posities',
+  'too late to enter': 'te laat om in te stappen',
+  lesson: 'les',
+  'lesson, as a precaution': 'les, uit voorzorg',
+  'position too small': 'positie te klein',
+  'other reason': 'andere reden',
   'Margin call': 'Margin call',
   'Trading locked': 'Handel geblokkeerd',
   'Account reset': 'Rekening gereset',
@@ -982,6 +999,7 @@ const RULES: Rule[] = [
   [/^Price feed: (.+)\.$/, (l) => `Koersbron: ${l}.`],
   [/^The bot trades automatically with (\d+) strategies$/, (n) => `De bot handelt automatisch met ${n} strategieën`],
   [/^Can't reach the bot: (.+)$/, (m) => `Kan de bot niet bereiken: ${m}`],
+  [/^Other replaced strategies \((\d+)\)$/, (n) => `Andere vervangen strategieën (${n})`],
 ];
 
 /** True when Dutch has an entry or pattern for this English string. */

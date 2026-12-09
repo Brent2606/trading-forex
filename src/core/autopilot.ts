@@ -8,6 +8,7 @@ import { dataOf, gateMisses, type Evaluation, type LessonCheck } from './lab';
 import { pipValuePerLot, type MidLookup, type Quote } from './rates';
 import { isNum, isRecord } from './record';
 import { lotsForRisk } from './risk';
+import { readSignalLog, recordSignal, type SignalLog } from './signalLog';
 
 /**
  * AUTOPILOT
@@ -163,6 +164,12 @@ export interface AutopilotState {
   lastSwap: number;
   /** What that swap was. Missing when it was made before this was recorded. */
   swapped?: SwapRecord;
+  /**
+   * Every signal judged for an entry and what came of it, per deployment, kept over restarts
+   * (newest SIGNAL_LOG_CAP). Only a record for the dashboard: no decision reads it. Missing
+   * until the first decision of a version that keeps it.
+   */
+  signalLog?: SignalLog;
 }
 
 export type ApLogKind = 'ok' | 'warn' | 'err' | 'info';
@@ -326,11 +333,33 @@ export function parseAutopilotState(raw: unknown): AutopilotState | null {
   for (const d of deployments) {
     if (!d.stage) d.stage = { ...d.live };
   }
+  // The signal log never makes the rest unusable: it is copied apart from the other fields, and
+  // read with care (a log that can't be read becomes an empty one that says records are missing).
+  let hasLog = false;
+  let log: SignalLog | undefined;
+  try {
+    hasLog = Object.prototype.hasOwnProperty.call(raw, 'signalLog');
+  } catch {
+    hasLog = true;
+  }
+  if (hasLog) {
+    try {
+      log = readSignalLog(raw.signalLog);
+    } catch {
+      log = { entries: [], dropped: 1 };
+    }
+  }
+  const rest = Object.fromEntries(
+    Reflect.ownKeys(raw)
+      .filter((k) => k !== 'signalLog' && Object.prototype.propertyIsEnumerable.call(raw, k))
+      .map((k) => [k, (raw as Record<PropertyKey, unknown>)[k]]),
+  ) as unknown as AutopilotState;
   return {
     ...fresh,
-    ...s,
+    ...rest,
     config: { ...fresh.config, ...s.config, universe: universe.length ? universe : fresh.config.universe },
     counters: { ...fresh.counters, ...s.counters },
+    ...(hasLog ? { signalLog: log } : {}),
   };
 }
 
@@ -432,7 +461,10 @@ export class Autopilot {
   }
 
   private decide(d: Deployment, symbol: string, side: 'buy' | 'sell', outcome: LastDecision['outcome'], reason: string, positionId?: number): void {
-    this.lastDecisions.set(d.id, { at: this.deps.now(), symbol, side, outcome, reason, ...(positionId === undefined ? {} : { positionId }) });
+    const decision: LastDecision = { at: this.deps.now(), symbol, side, outcome, reason, ...(positionId === undefined ? {} : { positionId }) };
+    this.lastDecisions.set(d.id, decision);
+    // Only a record: recordSignal never throws, and nothing that decides reads the log.
+    recordSignal(this.state, { ...decision, dep: d.id, desc: d.desc, strategy: d.genome.strategy });
   }
 
   get config(): AutopilotConfig {
