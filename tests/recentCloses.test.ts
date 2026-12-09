@@ -434,12 +434,52 @@ describe('formatCloses7d', () => {
   });
 
   it('accepts the bounds of count and net', () => {
-    const big = { auto: { trades: 100_000, net: 1e9 }, manual: { trades: 0, net: -1e9 }, total: { trades: 100_000, net: 0 } };
+    const big = { auto: { trades: 99_999, net: 1e9 }, manual: { trades: 1, net: -1e9 }, total: { trades: 100_000, net: 0 } };
     expect(text({ ...big, complete: true })).toEqual([
       'Last 7 days, paper account:',
-      'Closed automatically: 100000 trades · +$1,000,000,000.00',
-      'Closed by hand: 0 trades · -$1,000,000,000.00',
+      'Closed automatically: 99999 trades · +$1,000,000,000.00',
+      'Closed by hand: 1 trade · -$1,000,000,000.00',
       'Total: 100000 trades · $0.00',
+    ]);
+    const low = { auto: { trades: 1, net: -1e9 }, manual: { trades: 1, net: 0 }, total: { trades: 2, net: -1e9 } };
+    expect(text({ ...low, complete: true })).toEqual([
+      'Last 7 days, paper account:',
+      'Closed automatically: 1 trade · -$1,000,000,000.00',
+      'Closed by hand: 1 trade · $0.00',
+      'Total: 2 trades · -$1,000,000,000.00',
+    ]);
+  });
+
+  it('shows only unknown for a group without trades whose net is not zero cents', () => {
+    for (const net of [0.01, -0.01, 0.005, 1, -1, 1e9, -1e9]) {
+      expect(text(valid({ auto: { trades: 4, net: 0 }, manual: { trades: 0, net }, total: { trades: 4, net } }))).toEqual(UNKNOWN);
+      expect(text(valid({ auto: { trades: 0, net }, manual: { trades: 4, net: 0 }, total: { trades: 4, net } }))).toEqual(UNKNOWN);
+      expect(text(valid({ auto: { trades: 0, net }, manual: { trades: 0, net: 0 }, total: { trades: 0, net } }))).toEqual(UNKNOWN);
+      expect(text(valid({ auto: { trades: 0, net }, manual: { trades: 0, net: -net }, total: { trades: 0, net: 0 } }))).toEqual(UNKNOWN);
+    }
+    // Below half a cent an empty group rounds to zero cents and shows $0.00.
+    expect(text(valid({ auto: { trades: 1, net: 2 }, manual: { trades: 0, net: -0.004 }, total: { trades: 1, net: 2 } }))).toEqual([
+      'Last 7 days, paper account:',
+      'Closed automatically: 1 trade · +$2.00',
+      'Closed by hand: 0 trades · $0.00',
+      'Total: 1 trade · +$2.00',
+    ]);
+  });
+
+  it('shows the same rounded cents it checked, so the shown amounts add up', () => {
+    // -0.005, 0.005 and 0.01 round to 0, 1 and 1 cent.
+    expect(text(valid({ auto: { trades: 1, net: -0.005 }, manual: { trades: 1, net: 0.005 }, total: { trades: 2, net: 0.01 } }))).toEqual([
+      'Last 7 days, paper account:',
+      'Closed automatically: 1 trade · $0.00',
+      'Closed by hand: 1 trade · +$0.01',
+      'Total: 2 trades · +$0.01',
+    ]);
+    // 1.006 and 2.004 round to 101 and 200 cents, together the 301 of 3.01.
+    expect(text(valid({ auto: { trades: 2, net: 1.006 }, manual: { trades: 1, net: 2.004 }, total: { trades: 3, net: 3.01 } }))).toEqual([
+      'Last 7 days, paper account:',
+      'Closed automatically: 2 trades · +$1.01',
+      'Closed by hand: 1 trade · +$2.00',
+      'Total: 3 trades · +$3.01',
     ]);
   });
 

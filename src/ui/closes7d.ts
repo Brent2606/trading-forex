@@ -17,9 +17,13 @@ const MAX_NET = 1e9;
 
 const unknown = (): Closes7dLine[] => [{ label: HEADING, rest: ['unknown'] }];
 
-type Group = { trades: number; net: number };
+/** A group's count and its net in whole cents, which are used both to check the total and to display. */
+type Group = { trades: number; cents: number };
 
-/** A group as it came in, or null when it is not valid. Reads each property once; may throw (caught by the caller). */
+/**
+ * A group as it came in, or null when it is not valid (also when it has no trades but its net
+ * rounds to a nonzero amount). Reads each property once; may throw (caught by the caller).
+ */
 function group(v: unknown): Group | null {
   if (typeof v !== 'object' || v === null || Array.isArray(v)) return null;
   const r = v as Record<string, unknown>;
@@ -27,7 +31,9 @@ function group(v: unknown): Group | null {
   const net = r.net;
   if (typeof trades !== 'number' || !Number.isSafeInteger(trades) || trades < 0 || trades > MAX_TRADES) return null;
   if (typeof net !== 'number' || !Number.isFinite(net) || Math.abs(net) > MAX_NET) return null;
-  return { trades, net };
+  const cents = Math.round(net * 100) + 0; // + 0 turns -0 into 0
+  if (trades === 0 && cents !== 0) return null;
+  return { trades, cents };
 }
 
 const plain = (v: unknown): boolean => {
@@ -57,15 +63,15 @@ export function formatCloses7d(value: unknown): Closes7dLine[] {
   }
   if (!auto || !manual || !total || typeof complete !== 'boolean') return unknown();
   if (auto.trades + manual.trades !== total.trades) return unknown();
-  if (Math.round(auto.net * 100) + Math.round(manual.net * 100) !== Math.round(total.net * 100)) return unknown();
+  if (auto.cents + manual.cents !== total.cents) return unknown();
   const lines: Closes7dLine[] =
     total.trades === 0
       ? [{ label: HEADING, rest: ['no closed trades'] }]
       : [
           { label: HEADING, rest: [] },
-          { label: 'Closed automatically:', rest: [countText(auto.trades), moneySigned(auto.net)] },
-          { label: 'Closed by hand:', rest: [countText(manual.trades), moneySigned(manual.net)] },
-          { label: 'Total:', rest: [countText(total.trades), moneySigned(total.net)] },
+          { label: 'Closed automatically:', rest: [countText(auto.trades), moneySigned(auto.cents / 100)] },
+          { label: 'Closed by hand:', rest: [countText(manual.trades), moneySigned(manual.cents / 100)] },
+          { label: 'Total:', rest: [countText(total.trades), moneySigned(total.cents / 100)] },
         ];
   if (!complete) lines.push({ label: WARNING, rest: [] });
   return lines;
