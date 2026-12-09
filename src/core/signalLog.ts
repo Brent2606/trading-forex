@@ -77,6 +77,16 @@ const TEXT_FIELDS = Object.keys(LIMITS) as TextField[];
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const goodId = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
 const add = (a: number, b: number) => Math.min(Number.MAX_SAFE_INTEGER, a + b);
+/**
+ * The length an array reports, when it is one a real array can have (an integer 0 to 2^32 - 1),
+ * else -1. Read once; may throw on a throwing proxy (the callers catch that).
+ */
+const lengthOf = (a: unknown[]): number => {
+  const n: unknown = a.length;
+  return typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 2 ** 32 - 1 ? n : -1;
+};
+/** At most this many saved records are looked at (the newest); older ones count as dropped. */
+const SCAN_MAX = 10 * SIGNAL_LOG_CAP;
 
 /**
  * The record rebuilt from only its named fields, or null when it is not valid. Reads each field
@@ -127,10 +137,11 @@ export function readSignalLog(raw: unknown): SignalLog | undefined {
     if (!Array.isArray(entries)) return lost();
     const saved = raw.dropped;
     let dropped = typeof saved === 'number' && Number.isSafeInteger(saved) && saved >= 0 ? saved : 1;
-    const n = entries.length;
+    const n = lengthOf(entries);
+    if (n < 0) return lost();
     // From the newest back: only the newest valid records are kept, and all the others count as dropped.
     const kept: SignalRecord[] = [];
-    for (let i = n - 1; i >= 0 && kept.length < SIGNAL_LOG_CAP; i--) {
+    for (let i = n - 1; i >= 0 && i >= n - SCAN_MAX && kept.length < SIGNAL_LOG_CAP; i--) {
       let r: SignalRecord | null = null;
       try {
         r = cleanRecord(entries[i]);
@@ -262,25 +273,37 @@ const counts = (a: Acc): SignalCounts => ({
   reasons: a.reasons.flatMap((n, i) => (n > 0 ? [{ group: SIGNAL_REASON_GROUPS[i], n }] : [])),
 });
 
-/** The deployed strategies as given: first occurrence of each string id, in order. Never throws. */
+/**
+ * The deployed strategies as given: first occurrence of each string id, in order (of the first
+ * SIGNAL_LOG_CAP items; an array with an impossible length counts as none). Never throws.
+ */
 function deployedList(deployed: unknown): { id: string; desc: string }[] {
   const out: { id: string; desc: string }[] = [];
   const seen = new Set<string>();
   try {
     if (!Array.isArray(deployed)) return out;
-    const n = deployed.length;
+    const n = Math.min(lengthOf(deployed), SIGNAL_LOG_CAP);
     for (let i = 0; i < n; i++) {
+      let d: Record<string, unknown>;
+      let id: unknown;
       try {
-        const d: unknown = deployed[i];
-        if (!isObj(d)) continue;
-        const id = d.id;
-        if (typeof id !== 'string' || seen.has(id)) continue;
-        const desc = d.desc;
-        seen.add(id);
-        out.push({ id, desc: typeof desc === 'string' ? desc : '' });
+        const v: unknown = deployed[i];
+        if (!isObj(v)) continue;
+        d = v;
+        id = d.id;
       } catch {
-        // An entry that can't be read is left out.
+        // An entry without a readable id is left out.
+        continue;
       }
+      if (typeof id !== 'string' || seen.has(id)) continue;
+      seen.add(id);
+      let desc: unknown;
+      try {
+        desc = d.desc;
+      } catch {
+        desc = undefined;
+      }
+      out.push({ id, desc: typeof desc === 'string' ? desc : '' });
     }
   } catch {
     // What was read so far counts.

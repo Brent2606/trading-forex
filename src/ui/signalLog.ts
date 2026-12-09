@@ -44,11 +44,14 @@ function counts(v: unknown): Counts | null {
   const reasons = v.reasons;
   if (!count(signals) || !count(opened) || !count(skipped) || !count(rejected)) return null;
   if (signals !== opened + skipped + rejected) return null;
-  if (!Array.isArray(reasons) || reasons.length > SIGNAL_REASON_GROUPS.length) return null;
+  if (!Array.isArray(reasons)) return null;
+  const len: unknown = reasons.length;
+  if (!count(len) || len > SIGNAL_REASON_GROUPS.length) return null;
   const out: Counts['reasons'] = [];
   const seen = new Set<string>();
   let sum = 0;
-  for (const x of reasons as unknown[]) {
+  for (let i = 0; i < len; i++) {
+    const x: unknown = reasons[i];
     if (!plain(x)) return null;
     const group = x.group;
     const n = x.n;
@@ -71,9 +74,12 @@ function read(value: unknown): { since: number | null; complete: boolean; total:
   const total = counts(value.total);
   if (!total) return null;
   const rawRows = value.rows;
-  if (!Array.isArray(rawRows) || rawRows.length > MAX_ROWS) return null;
+  if (!Array.isArray(rawRows)) return null;
+  const len: unknown = rawRows.length;
+  if (!count(len) || len > MAX_ROWS) return null;
   const rows: Row[] = [];
-  for (const r of rawRows as unknown[]) {
+  for (let i = 0; i < len; i++) {
+    const r: unknown = rawRows[i];
     if (!plain(r)) return null;
     const c = counts(r);
     const dep = r.dep;
@@ -117,8 +123,7 @@ export function formatSignalLog(value: unknown): SignalLogHtml {
   const incomplete = s.complete ? '' : block(part('Signal log incomplete: earlier signals are missing'));
   if (s.since === null) return { noteHtml: `${part('Signal log:')} ${part('no signals recorded yet')}${incomplete}`, tableHtml: '' };
   const noteHtml = `${part('Signals recorded since')} ${part(dateTime(s.since))}${incomplete}`;
-  const head =
-    '<thead><tr><th>Strategy</th><th class="r">Signals</th><th class="r">Trade opened</th><th class="r">No trade</th><th class="r">Order rejected</th><th>Why no trade</th></tr></thead>';
+  const head = `<thead><tr><th>${part('Strategy')}</th><th class="r">${part('Signals')}</th><th class="r">${part('Trade opened')}</th><th class="r">${part('No trade')}</th><th class="r">${part('Order rejected')}</th><th>${part('Why no trade')}</th></tr></thead>`;
   const rows = [
     cells(`<b>${part('All strategies')}</b>`, s.total),
     ...s.rows.map((r) => cells(`${r.desc ? escapeHtml(r.desc) : part('unknown')}${r.deployed ? '' : block(part('replaced'), 'dim')}`, r)),

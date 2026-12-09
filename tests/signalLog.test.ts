@@ -358,6 +358,24 @@ describe('readSignalLog', () => {
     expect(readSignalLog(log([rec(), 'bad'], Number.MAX_SAFE_INTEGER))).toEqual(log([rec()], Number.MAX_SAFE_INTEGER));
     expect(readSignalLog(log(['bad', 'bad'], Number.MAX_SAFE_INTEGER - 1))).toEqual(log([], Number.MAX_SAFE_INTEGER));
   });
+
+  it('treats an array that reports an impossible length as a loss, and appends a valid log after it', () => {
+    const lying = (length: unknown) => new Proxy([rec()], { get: (t, k) => (k === 'length' ? length : Reflect.get(t, k)) });
+    for (const length of [-1, 1.5, NaN, Infinity, -Infinity, '1', 2 ** 32, Number.MAX_SAFE_INTEGER, undefined]) {
+      expect(readSignalLog(log(lying(length), 0))).toEqual(LOST);
+      const state = { signalLog: log(lying(length), 0) as never as SignalLog };
+      recordSignal(state, rec({ at: 9 }));
+      expect(state.signalLog).toEqual({ entries: [rec({ at: 9 })], dropped: 1 });
+      expect(readSignalLog(JSON.parse(JSON.stringify(state.signalLog)))).toEqual(state.signalLog);
+    }
+  });
+
+  it('looks at no more than the newest ten times the cap of a huge sparse array', () => {
+    const sparse: unknown[] = [];
+    sparse.length = 2 ** 32 - 1;
+    sparse[2 ** 32 - 2] = rec({ at: 7 });
+    expect(readSignalLog(log(sparse, 0))).toEqual({ entries: [rec({ at: 7 })], dropped: 2 ** 32 - 2 });
+  });
 });
 
 describe('recordSignal', () => {
@@ -631,6 +649,18 @@ describe('summarizeSignalLog', () => {
     reconciles(s);
   });
 
+  it('keeps a deployed strategy whose description cannot be read, with an empty description', () => {
+    const badDesc = (id: string) => Object.defineProperty({ id }, 'desc', { get: () => { throw new Error('boom'); }, enumerable: true });
+    const log = { entries: [rec({ dep: 'a', desc: 'logged a' }), rec({ dep: 'b', desc: 'logged b' })], dropped: 0 };
+    const s = summarizeSignalLog(log, [badDesc('a'), { id: 'a', desc: 'later duplicate' }, badDesc('c')]);
+    expect(s.rows.map((r) => [r.dep, r.desc, r.deployed, r.signals])).toEqual([
+      ['a', '', true, 1],
+      ['c', '', true, 0],
+      ['b', 'logged b', false, 1],
+    ]);
+    reconciles(s);
+  });
+
   it('never throws on malformed values and says when records are missing', () => {
     const empty = { since: null, total: { signals: 0, opened: 0, skipped: 0, rejected: 0, reasons: [] }, rows: [], rest: { signals: 0, opened: 0, skipped: 0, rejected: 0, reasons: [], strategies: 0 } };
     expect(summarizeSignalLog(undefined, undefined)).toEqual({ ...empty, complete: true });
@@ -639,6 +669,9 @@ describe('summarizeSignalLog', () => {
       expect(summarizeSignalLog({ entries: [], dropped: 0 }, d)).toEqual({ ...empty, complete: true });
     const getter = Object.defineProperty({}, 'id', { get: () => { throw new Error('boom'); }, enumerable: true });
     expect(summarizeSignalLog({ entries: [], dropped: 0 }, [getter, { id: 'b' }]).rows.map((r) => r.dep)).toEqual(['b']);
+    // A list that reports an impossible length counts as no deployments.
+    for (const length of [-1, 1.5, NaN, Infinity, '1', 2 ** 32])
+      expect(summarizeSignalLog({ entries: [], dropped: 0 }, new Proxy([{ id: 'a' }], { get: (t, k) => (k === 'length' ? length : Reflect.get(t, k)) }))).toEqual({ ...empty, complete: true });
     const s = summarizeSignalLog({ entries: [rec(), 'bad'], dropped: 0 }, []);
     expect(s.complete).toBe(false);
     expect(s.total.signals).toBe(1);
@@ -665,7 +698,9 @@ type Sample = ReturnType<typeof sample>;
 const zeroSample = () => ({ since: null as number | null, complete: true, total: zeros(), rows: [{ dep: 'a', desc: 'A', deployed: true, last: null, ...zeros() }], rest: { ...zeros(), strategies: 0 } });
 const UNKNOWN = { noteHtml: '<span>Signal log:</span> <span>unknown</span>', tableHtml: '' };
 const INCOMPLETE = '<span style="display:block"><span>Signal log incomplete: earlier signals are missing</span></span>';
-const HEAD = '<thead><tr><th>Strategy</th><th class="r">Signals</th><th class="r">Trade opened</th><th class="r">No trade</th><th class="r">Order rejected</th><th>Why no trade</th></tr></thead>';
+const HEAD =
+  '<thead><tr><th><span>Strategy</span></th><th class="r"><span>Signals</span></th><th class="r"><span>Trade opened</span></th>' +
+  '<th class="r"><span>No trade</span></th><th class="r"><span>Order rejected</span></th><th><span>Why no trade</span></th></tr></thead>';
 const why = (n: number, g: string) => `<span style="display:block">${n} × <span>${g}</span></span>`;
 const tr = (label: string, c: number[], reasons = '') => `<tr><td class="desc">${label}</td>${c.map((n) => `<td class="r">${n}</td>`).join('')}<td>${reasons}</td></tr>`;
 
@@ -799,6 +834,15 @@ describe('formatSignalLog (24/7 Bot tab)', () => {
     bad((s) => (s.rest = null as never));
     expect(formatSignalLog({ ...zeroSample(), rest: { ...zeros(), strategies: 3 } }).noteHtml).toContain('no signals recorded yet');
     bad((s) => (s.total = undefined as never));
+    // Arrays whose reported length is impossible, or disagrees with their iterator: read by index up to the checked length.
+    const lying = <T extends object>(a: T[], length: unknown) => new Proxy(a, { get: (t, k) => (k === 'length' ? length : Reflect.get(t, k)) });
+    for (const length of [-1, 1.5, NaN, Infinity, '3', 101]) bad((s) => (s.rows = lying(s.rows, length)));
+    for (const length of [-1, 1.5, NaN, Infinity, '1', 10]) bad((s) => (s.rows[0].reasons = lying(s.rows[0].reasons, length)));
+    bad((s) => (s.rows = lying([...s.rows, ...Array.from({ length: 98 }, () => ({ ...zeroRow }))], 0))); // only the first 0 are read: totals off
+    bad((s) => (s.rows[0].reasons = lying(s.rows[0].reasons, 0)));
+    const many = sample();
+    many.rows = lying([...many.rows, ...Array.from({ length: 101 }, () => ({ ...zeroRow }))], 3);
+    expect((formatSignalLog(many).tableHtml.match(/<tr>/g) ?? []).length).toBe(1 + 1 + 3 + 1); // head, total, 3 rows, rest
   });
 
   it('shows markup in a description as text and translates fixed labels on their own', () => {
