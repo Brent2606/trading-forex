@@ -12,6 +12,7 @@ import { drawCurve } from './minicharts';
 import type { BotLink } from './remote';
 import { formatLastDecision } from './lastDecision';
 import { formatLast7d, last7dParts } from './last7d';
+import { formatCloses7d } from './closes7d';
 
 interface Saved {
   url: string;
@@ -46,6 +47,13 @@ export function lastSignalHtml(value: unknown): string {
 export function last7dHtml(value: unknown): string {
   const { prefix, rest } = last7dParts(formatLast7d(value));
   return `${part(prefix)} ${rest.map(part).join(' · ')}`;
+}
+
+/** The paper account's closed trades of the last seven days as HTML: one wrapping block per line, each part in its own span (see lastSignalHtml). */
+export function closes7dHtml(value: unknown): string {
+  return formatCloses7d(value)
+    .map((l) => `<span style="display:block">${part(l.label)}${l.rest.length ? ` ${l.rest.map(part).join(' · ')}` : ''}</span>`)
+    .join('');
 }
 
 /**
@@ -290,6 +298,7 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
         .join('') || '<tr><td colspan="7" class="dim">No closed trades yet</td></tr>') +
       '</tbody>';
     const inR = (v: number | null | undefined) => (typeof v === 'number' ? `${v.toFixed(2)}R` : '—');
+    $('bot-week').innerHTML = closes7dHtml(s.closes7d);
     $('bot-deps').innerHTML =
       '<thead><tr><th>Strategy</th><th>Status</th><th class="r" title="Average per trade that history promised when it was chosen">Promised</th><th class="r" title="The same from a backtest with the prices and costs of now">Backtest now</th><th class="r" title="Closed trades on the paper account">Trades</th><th class="r" title="Average per closed trade on the paper account">Avg R</th><th class="r">Net</th><th class="r">Risk</th></tr></thead><tbody>' +
       (s.autopilot.deployments

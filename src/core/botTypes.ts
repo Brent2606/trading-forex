@@ -5,6 +5,7 @@ import type { TradeNote } from './explain';
 import type { HealthItem, HealthState } from './health';
 import type { Quote } from './rates';
 import type { RecentResults } from './recentResults';
+import type { RecentCloses } from './recentCloses';
 
 /** A candle as a compact array: [time, open, high, low, close, volume]. */
 export type CandleRow = [number, number, number, number, number, number];
@@ -89,6 +90,8 @@ export interface BotStatus {
   };
   positions: { id: number; symbol: string; side: 'buy' | 'sell'; lots: number; entry: number; sl: number | null; tp: number | null; pl: number; autopilot: boolean }[];
   recentTrades: { closeTime: number; symbol: string; side: 'buy' | 'sell'; lots: number; net: number; r: number | null; reason: string }[];
+  /** Closed trades of the whole paper account in the last seven days; missing from an older bot. */
+  closes7d?: RecentCloses;
   autopilot: {
     enabled: boolean;
     mode: string;

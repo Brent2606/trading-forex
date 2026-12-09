@@ -41,6 +41,7 @@ import { createLabHost, type LabOut } from '../src/core/labHost';
 import { isValidSnapshot, MarketSim, sanitizeRates, type MarketSeed, type MarketSnapshot } from '../src/core/market';
 import { randomSeed } from '../src/core/rng';
 import { summarizeRecentResults } from '../src/core/recentResults';
+import { summarizeRecentCloses } from '../src/core/recentCloses';
 import { DAY, isFxOpen, nextFxChange, tradingDayKey } from '../src/core/time';
 import { bucketStart, TF_MS } from '../src/core/candles';
 import { channelsFromEnv, createNotifier } from './notify';
@@ -868,6 +869,7 @@ async function main(): Promise<void> {
         .slice(-20)
         .reverse()
         .map((t) => ({ closeTime: t.closeTime, symbol: t.symbol, side: t.side, lots: unitsToLots(t.units), net: t.net, r: t.r, reason: t.reason })),
+      closes7d: summarizeRecentCloses(engine.state.history, nowMs, 7 * DAY),
       autopilot: {
         enabled: apState.config.enabled,
         mode: apState.config.mode,

@@ -231,6 +231,27 @@ describe('Dutch translation', () => {
     expect(tr('67% wins')).toBe('67% wins');
   });
 
+  it("translates each part of the paper account's last seven days (24/7 Bot tab)", () => {
+    setLang('nl');
+    // The text nodes of #bot-week, one span each.
+    expect(tr('Last 7 days, paper account:')).toBe('Laatste 7 dagen, papieren rekening:');
+    expect(tr('Closed automatically:')).toBe('Automatisch gesloten:');
+    expect(tr('Closed by hand:')).toBe('Handmatig gesloten:');
+    expect(tr('Total:')).toBe('Totaal:');
+    expect(tr('History incomplete: trades of these seven days may be missing')).toBe('Historie onvolledig: er kunnen trades van deze zeven dagen ontbreken');
+    expect(tr('unknown')).toBe('onbekend');
+    expect(tr('no closed trades')).toBe('geen gesloten trades');
+    expect(tr('1 trade')).toBe('1 trade');
+    expect(tr('10 trades')).toBe('10 trades');
+    expect(tr('0 trades')).toBe('0 trades');
+    expect(tr('+$37.17')).toBe('+$37.17');
+    expect(tr('-$12.40')).toBe('-$12.40');
+    expect(tr('$0.00')).toBe('$0.00');
+    setLang('en');
+    expect(tr('Last 7 days, paper account:')).toBe('Last 7 days, paper account:');
+    expect(tr('Total:')).toBe('Total:');
+  });
+
   it("translates each part of a strategy's last judged signal (24/7 Bot tab)", () => {
     setLang('nl');
     // The text nodes of the dim block below a strategy's note, one span each.

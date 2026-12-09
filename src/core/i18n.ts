@@ -403,6 +403,12 @@ const NL: Record<string, string> = {
   'Last 7 days:': 'Laatste 7 dagen:',
   'no closed trades': 'geen gesloten trades',
   incomplete: 'onvolledig',
+  // closed trades of the whole paper account in the last seven days (24/7 Bot tab)
+  'Last 7 days, paper account:': 'Laatste 7 dagen, papieren rekening:',
+  'Closed automatically:': 'Automatisch gesloten:',
+  'Closed by hand:': 'Handmatig gesloten:',
+  'Total:': 'Totaal:',
+  'History incomplete: trades of these seven days may be missing': 'Historie onvolledig: er kunnen trades van deze zeven dagen ontbreken',
   'Margin call': 'Margin call',
   'Trading locked': 'Handel geblokkeerd',
   'Account reset': 'Rekening gereset',
