@@ -85,8 +85,6 @@ const lengthOf = (a: unknown[]): number => {
   const n: unknown = a.length;
   return typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 2 ** 32 - 1 ? n : -1;
 };
-/** At most this many saved records are looked at (the newest); older ones count as dropped. */
-const SCAN_MAX = 10 * SIGNAL_LOG_CAP;
 
 /**
  * The record rebuilt from only its named fields, or null when it is not valid. Reads each field
@@ -135,13 +133,20 @@ export function readSignalLog(raw: unknown): SignalLog | undefined {
     if (!isObj(raw)) return lost();
     const entries = raw.entries;
     if (!Array.isArray(entries)) return lost();
-    const saved = raw.dropped;
-    let dropped = typeof saved === 'number' && Number.isSafeInteger(saved) && saved >= 0 ? saved : 1;
+    // A saved count that can't be read or isn't valid starts from 1; the records are still read.
+    let dropped = 1;
+    try {
+      const saved = raw.dropped;
+      if (typeof saved === 'number' && Number.isSafeInteger(saved) && saved >= 0) dropped = saved;
+    } catch {
+      dropped = 1;
+    }
     const n = lengthOf(entries);
     if (n < 0) return lost();
-    // From the newest back: only the newest valid records are kept, and all the others count as dropped.
+    // From the newest back until the cap is full or the array is done: only the newest valid
+    // records are kept, and all the others count as dropped.
     const kept: SignalRecord[] = [];
-    for (let i = n - 1; i >= 0 && i >= n - SCAN_MAX && kept.length < SIGNAL_LOG_CAP; i--) {
+    for (let i = n - 1; i >= 0 && kept.length < SIGNAL_LOG_CAP; i--) {
       let r: SignalRecord | null = null;
       try {
         r = cleanRecord(entries[i]);
@@ -274,15 +279,15 @@ const counts = (a: Acc): SignalCounts => ({
 });
 
 /**
- * The deployed strategies as given: first occurrence of each string id, in order (of the first
- * SIGNAL_LOG_CAP items; an array with an impossible length counts as none). Never throws.
+ * The deployed strategies as given: first occurrence of each string id, in order, over the whole
+ * list (an array with an impossible length counts as none). Never throws.
  */
 function deployedList(deployed: unknown): { id: string; desc: string }[] {
   const out: { id: string; desc: string }[] = [];
   const seen = new Set<string>();
   try {
     if (!Array.isArray(deployed)) return out;
-    const n = Math.min(lengthOf(deployed), SIGNAL_LOG_CAP);
+    const n = lengthOf(deployed);
     for (let i = 0; i < n; i++) {
       let d: Record<string, unknown>;
       let id: unknown;

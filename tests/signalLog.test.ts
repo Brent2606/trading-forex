@@ -370,11 +370,20 @@ describe('readSignalLog', () => {
     }
   });
 
-  it('looks at no more than the newest ten times the cap of a huge sparse array', () => {
-    const sparse: unknown[] = [];
-    sparse.length = 2 ** 32 - 1;
-    sparse[2 ** 32 - 2] = rec({ at: 7 });
-    expect(readSignalLog(log(sparse, 0))).toEqual({ entries: [rec({ at: 7 })], dropped: 2 ** 32 - 2 });
+  it('reads back until the cap is full or the array is done, past any number of bad entries', () => {
+    const nulls = Array.from({ length: 10_000 }, () => null);
+    expect(readSignalLog(log([rec({ at: 1 }), ...nulls], 0))).toEqual(log([rec({ at: 1 })], 10_000));
+    const state = { signalLog: log([rec({ at: 1 }), ...nulls], 0) as never as SignalLog };
+    recordSignal(state, rec({ at: 2 }));
+    expect(state.signalLog).toEqual(log([rec({ at: 1 }), rec({ at: 2 })], 10_000));
+  });
+
+  it('keeps readable records when the saved count cannot be read', () => {
+    const withBadCount = () => Object.defineProperty({ entries: [rec({ at: 1 })] }, 'dropped', { get: () => { throw new Error('boom'); }, enumerable: true });
+    expect(readSignalLog(withBadCount())).toEqual(log([rec({ at: 1 })], 1));
+    const state = { signalLog: withBadCount() as never as SignalLog };
+    recordSignal(state, rec({ at: 2 }));
+    expect(state.signalLog).toEqual(log([rec({ at: 1 }), rec({ at: 2 })], 1));
   });
 });
 
@@ -661,6 +670,19 @@ describe('summarizeSignalLog', () => {
     reconciles(s);
   });
 
+  it('reads the whole deployed list, also after many duplicates', () => {
+    const log = { entries: [rec({ dep: 'b', desc: 'logged b' })], dropped: 0 };
+    const deployed = [...Array.from({ length: 1000 }, () => ({ id: 'a', desc: 'A' })), { id: 'b', desc: 'B' }, { id: 'c', desc: 'C' }];
+    const s = summarizeSignalLog(log, deployed);
+    expect(s.rows.map((r) => [r.dep, r.desc, r.deployed, r.signals, r.last])).toEqual([
+      ['a', 'A', true, 0, null],
+      ['b', 'B', true, 1, REC.at],
+      ['c', 'C', true, 0, null],
+    ]);
+    expect(s.rest.strategies).toBe(0);
+    reconciles(s);
+  });
+
   it('never throws on malformed values and says when records are missing', () => {
     const empty = { since: null, total: { signals: 0, opened: 0, skipped: 0, rejected: 0, reasons: [] }, rows: [], rest: { signals: 0, opened: 0, skipped: 0, rejected: 0, reasons: [], strategies: 0 } };
     expect(summarizeSignalLog(undefined, undefined)).toEqual({ ...empty, complete: true });
@@ -925,6 +947,15 @@ describe('saved state with a signal log', () => {
     const { signalLog: _g, ...gRest } = g;
     expect(gRest).toEqual(expectedBase);
     expect(stateProblem(saved(getter))).toBe('');
+    // A valid record behind many bad entries, and a saved count that can't be read, keep their records.
+    const behindNulls = parseAutopilotState({ ...withoutLog(), signalLog: { entries: [sound.entries[0], ...Array.from({ length: 10_000 }, () => null)], dropped: 0 } })!;
+    expect(behindNulls.signalLog).toEqual({ entries: [sound.entries[0]], dropped: 10_000 });
+    const badCount = { ...withoutLog(), signalLog: Object.defineProperty({ entries: [sound.entries[0]] }, 'dropped', { get: () => { throw new Error('boom'); }, enumerable: true }) };
+    const bc = parseAutopilotState(badCount)!;
+    expect(bc.signalLog).toEqual({ entries: [sound.entries[0]], dropped: 1 });
+    const { signalLog: _bc, ...bcRest } = bc;
+    expect(bcRest).toEqual(expectedBase);
+    expect(stateProblem(saved(badCount))).toBe('');
     // A state that is not valid for another reason stays not valid.
     const broken = { ...withoutLog(), journal: {}, signalLog: sound };
     expect(parseAutopilotState(broken)).toBeNull();
