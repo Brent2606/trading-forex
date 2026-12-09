@@ -42,6 +42,7 @@ import { isValidSnapshot, MarketSim, sanitizeRates, type MarketSeed, type Market
 import { randomSeed } from '../src/core/rng';
 import { summarizeRecentResults } from '../src/core/recentResults';
 import { summarizeRecentCloses } from '../src/core/recentCloses';
+import { summarizeSignalLog } from '../src/core/signalLog';
 import { DAY, isFxOpen, nextFxChange, tradingDayKey } from '../src/core/time';
 import { bucketStart, TF_MS } from '../src/core/candles';
 import { channelsFromEnv, createNotifier } from './notify';
@@ -898,6 +899,7 @@ async function main(): Promise<void> {
         benched: apState.blacklist.length,
         lastSwap: apState.swapped ?? null,
         swapLook: autopilot.swapLook,
+        signalLog: summarizeSignalLog(apState.signalLog, apState.deployments.map((d) => ({ id: d.id, desc: d.desc }))),
       },
       lab: {
         running: apState.config.lab,

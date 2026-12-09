@@ -13,6 +13,7 @@ import type { BotLink } from './remote';
 import { formatLastDecision } from './lastDecision';
 import { formatLast7d, last7dParts } from './last7d';
 import { formatCloses7d } from './closes7d';
+import { formatSignalLog } from './signalLog';
 
 interface Saved {
   url: string;
@@ -308,6 +309,9 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
         )
         .join('') || '<tr><td colspan="8" class="dim">Waiting for the lab</td></tr>') +
       '</tbody>';
+    const signals = formatSignalLog(s.autopilot.signalLog);
+    $('bot-signals-note').innerHTML = signals.noteHtml;
+    $('bot-signals').innerHTML = signals.tableHtml;
     $('bot-lessons').innerHTML =
       s.autopilot.lessons
         .map((l) => `<li><span class="badge ${escapeHtml(l.status)}">${escapeHtml(l.status)}</span> ${escapeHtml(l.lesson)}<span class="dim">${escapeHtml(l.detail)}</span>${l.precautionUntil ? `<span class="dim">${PRECAUTION}</span>` : ''}</li>`)

@@ -287,6 +287,45 @@ describe('Dutch translation', () => {
     expect(tr('BUY signal; no check stopped it')).toBe('BUY signal; no check stopped it');
   });
 
+  it('translates the signal log of the 24/7 Bot tab', () => {
+    setLang('nl');
+    const nl: [string, string][] = [
+      ['Signal log', 'Signaallogboek'],
+      ['Signal log:', 'Signaallogboek:'],
+      ['no signals recorded yet', 'nog geen signalen vastgelegd'],
+      ['Signals recorded since', 'Signalen vastgelegd sinds'],
+      ['Signal log incomplete: earlier signals are missing', 'Signaallogboek onvolledig: eerdere signalen ontbreken'],
+      ['Signals', 'Signalen'],
+      ['Why no trade', 'Waarom geen trade'],
+      ['All strategies', 'Alle strategieën'],
+      ['replaced', 'vervangen'],
+      ['currency exposure limit', 'grens per valuta'],
+      ['maximum of open positions', 'maximum aantal open posities'],
+      ['too late to enter', 'te laat om in te stappen'],
+      ['lesson', 'les'],
+      ['lesson, as a precaution', 'les, uit voorzorg'],
+      ['position too small', 'positie te klein'],
+      ['other reason', 'andere reden'],
+      // reused
+      ['Strategy', 'Strategie'],
+      ['Trade opened', 'Trade geopend'],
+      ['No trade', 'Geen trade'],
+      ['Order rejected', 'Order geweigerd'],
+      ['unknown', 'onbekend'],
+      ['already in a trade on this pair', 'zit al in een trade op dit paar'],
+      ['another strategy holds the opposite side', 'een andere strategie zit aan de andere kant'],
+    ];
+    for (const [en, t] of nl) {
+      expect(hasTranslation(en)).toBe(true);
+      expect(tr(en)).toBe(t);
+    }
+    for (const n of [0, 1, 7, 12, 30, 1234]) expect(tr(`Other replaced strategies (${n})`)).toBe(`Andere vervangen strategieën (${n})`);
+    for (const s of ['Other replaced strategies (x)', 'Other replaced strategies ()', 'Other replaced strategies (3) more', 'Other replaced strategies (-3)']) expect(tr(s)).toBe(s);
+    setLang('en');
+    expect(tr('Other replaced strategies (3)')).toBe('Other replaced strategies (3)');
+    expect(tr('Signal log')).toBe('Signal log');
+  });
+
   it('translates multi-line bot messages, keeping indentation', () => {
     setLang('nl');
     expect(trLines('NEONFX daily report (paper trading)\nStrategies:\n  none deployed')).toBe('NEONFX dagrapport (papierhandel)\nStrategieën:\n  geen ingezet');

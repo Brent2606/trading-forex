@@ -6,6 +6,7 @@ import type { HealthItem, HealthState } from './health';
 import type { Quote } from './rates';
 import type { RecentResults } from './recentResults';
 import type { RecentCloses } from './recentCloses';
+import type { SignalLogSummary } from './signalLog';
 
 /** A candle as a compact array: [time, open, high, low, close, volume]. */
 export type CandleRow = [number, number, number, number, number, number];
@@ -125,6 +126,8 @@ export interface BotStatus {
     lastSwap?: { at: number; out: string; in: string; note: string } | null;
     /** The last time the autopilot looked for a swap, and what came of it. */
     swapLook?: { at: number; swapped: boolean; reason: string } | null;
+    /** Every judged signal kept per strategy, summarized (missing: a bot from before this field). */
+    signalLog?: SignalLogSummary;
   };
   lab: {
     running: boolean;

@@ -248,7 +248,11 @@ describe('last judged signal per deployment (autopilot)', () => {
     const p = s.engine.state.positions[0];
     expect(s.ap.lastDecisionFor(A)).not.toBeNull();
     const saved = JSON.parse(JSON.stringify(s.ap.state));
-    expect(JSON.stringify(saved)).not.toContain('no check stopped it');
+    expect(saved.signalLog.entries).toEqual([
+      { at: inBarAfter(401), dep: A, desc: s.ap.state.deployments[0].desc, strategy: 'donchian', symbol: 'EURUSD', side: 'buy', outcome: 'opened', reason: 'BUY signal; no check stopped it', positionId: p.id },
+    ]);
+    const { signalLog: _signalLog, ...withoutSignalLog } = saved;
+    expect(JSON.stringify(withoutSignalLog)).not.toContain('no check stopped it');
     const restored = parseAutopilotState(saved)!;
     expect(restored.notes[String(p.id)]).toBeDefined();
     const again = new Autopilot(restored, s.deps);
