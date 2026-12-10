@@ -1,7 +1,9 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_GUARD } from '../src/core/account';
 import { DEFAULT_AUTOPILOT } from '../src/core/autopilot';
@@ -9,7 +11,7 @@ import type { Candle } from '../src/core/candles';
 import { parseCsv } from '../src/core/csv';
 import { Rng } from '../src/core/rng';
 import { sha256Hex } from '../src/core/sha256';
-import { main, parseArgs, readPrices, type CliIo } from '../src/replay/cli';
+import { isEntryPoint, main, parseArgs, readPrices, type CliIo } from '../src/replay/cli';
 import { caseResult, summarize } from '../src/replay/compare';
 import { PROTOCOL, resolveSettings } from '../src/replay/protocol';
 import { replaySeriesProblem, runReplay, type ReplayResult } from '../src/replay/replay';
@@ -578,4 +580,50 @@ describe('the replay command', () => {
     expect(rows[0]).toContain(`| ${first.out.desc} | ${first.in.desc} |`);
     for (const row of rows) expect(row).toContain('| incomplete: too little evidence (the prices end before the window does) |');
   }, 300_000);
+
+  it('runs the replay when the built cli.js is started through a link to its folder, a link to itself or its real path', () => {
+    const build = join(root, 'build');
+    const built = spawnSync(process.execPath, [join(process.cwd(), 'node_modules', 'vite', 'bin', 'vite.js'), 'build', '--ssr', 'src/replay/cli.ts', '--outDir', build], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      timeout: 180_000,
+    });
+    expect(built.status, built.stderr).toBe(0);
+    symlinkSync(build, join(root, 'build-link'));
+    mkdirSync(join(root, 'file-link'));
+    symlinkSync(join(build, 'cli.js'), join(root, 'file-link', 'replay.js'));
+    const prices = folder('built-prices', three(310, 40));
+    const starts = { folderLink: join(root, 'build-link', 'cli.js'), fileLink: join(root, 'file-link', 'replay.js'), realPath: join(build, 'cli.js') };
+    for (const [name, script] of Object.entries(starts)) {
+      const out = join(root, `built-out-${name}`);
+      const r = spawnSync(process.execPath, [script, prices, out, ...LAB_ARGS], { encoding: 'utf8', timeout: 120_000 });
+      expect(r.status, name).toBe(0);
+      expect(r.stdout, name).toMatch(/^\d+ swaps, verdict \w+\. Wrote result\.json and report\.md to the output folder$/m);
+      expect(r.stderr, name).not.toMatch(/^Error:/m);
+      expect(readdirSync(out).sort(), name).toEqual(['report.md', 'result.json']);
+      const json = JSON.parse(readFileSync(join(out, 'result.json'), 'utf8'));
+      expect(json.period.clocks, name).toBeGreaterThan(0);
+      expect(Date.parse(json.period.to) - Date.parse(json.period.from), name).toBeGreaterThan(0);
+      expect(readFileSync(join(out, 'report.md'), 'utf8'), name).toContain(`## Protocol version ${PROTOCOL.version}`);
+    }
+  }, 600_000);
+
+  it('knows its own module behind links and with the .js left off, and never throws', () => {
+    const dir = join(root, 'entry');
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'mod.js'), '');
+    writeFileSync(join(dir, 'other.js'), '');
+    symlinkSync(dir, join(root, 'entry-link'));
+    symlinkSync(join(dir, 'mod.js'), join(root, 'mod-link.js'));
+    const url = pathToFileURL(join(dir, 'mod.js')).href;
+    expect(isEntryPoint(undefined, url, join(root, 'entry-link', 'mod.js'))).toBe(true);
+    expect(isEntryPoint(undefined, url, join(root, 'mod-link.js'))).toBe(true);
+    expect(isEntryPoint(undefined, url, join(dir, 'mod'))).toBe(true);
+    expect(isEntryPoint(undefined, url, join(dir, 'other.js'))).toBe(false);
+    expect(isEntryPoint(undefined, url, join(dir, 'missing.js'))).toBe(false);
+    expect(isEntryPoint(undefined, url, undefined)).toBe(false);
+    expect(isEntryPoint(undefined, 'not a url', join(dir, 'mod.js'))).toBe(false);
+    expect(isEntryPoint(true, url, join(dir, 'missing.js'))).toBe(true);
+    expect(isEntryPoint(false, url, join(dir, 'mod.js'))).toBe(false);
+  });
 });

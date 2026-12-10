@@ -1,6 +1,6 @@
-import { lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getSystemErrorMap } from 'node:util';
 import type { Candle } from '../core/candles';
 import { parseCsv, symbolFromFilename } from '../core/csv';
@@ -301,5 +301,22 @@ export async function main(argv: readonly string[], io: CliIo = {}): Promise<num
   }
 }
 
-const entry = process.argv[1];
-if (entry && import.meta.url === pathToFileURL(resolve(entry)).href) void main(process.argv.slice(2)).then((code) => (process.exitCode = code));
+/**
+ * Whether the module at `url` is the program Node started. A boolean `main` (import.meta.main, Node 22.18+) is the
+ * answer by itself; otherwise the real path of the file `argv1` names (as given, or with `.js` when that does not
+ * exist) must equal the real path of the module file, every link resolved. Never throws; any failure means no.
+ */
+export function isEntryPoint(main: unknown, url: string, argv1: unknown): boolean {
+  if (typeof main === 'boolean') return main;
+  if (typeof argv1 !== 'string' || argv1 === '') return false;
+  try {
+    const started = existsSync(argv1) ? argv1 : `${argv1}.js`;
+    return realpathSync(started) === realpathSync(fileURLToPath(url));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint((import.meta as { main?: unknown }).main, import.meta.url, process.argv[1])) {
+  void main(process.argv.slice(2)).then((code) => (process.exitCode = code));
+}
