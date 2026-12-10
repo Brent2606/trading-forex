@@ -78,14 +78,26 @@ export type ReplayResult = Awaited<ReturnType<typeof runReplay>>;
 
 export type PriceSeries = Readonly<Record<string, readonly Candle[]>>;
 
-/** The first reason one pair's bars cannot be replayed, or undefined. Only the pair and a bar time come from the input. */
+/** The text for a bar's time in a message: the number itself, or a fixed text with the bar's position (from 1). */
+function barTime(t: unknown, index: number): string {
+  return typeof t === 'number' ? String(t) : `[no number, bar ${index + 1}]`;
+}
+
+/**
+ * The first reason one pair's bars cannot be replayed, or undefined. Of the input only a pair name, a bar time that is
+ * a number and a counted position reach the message. Plain data (what a JSON or CSV reader makes) never makes it throw;
+ * objects with getters, proxies and own toString methods are not covered: each bar field is read once, never as text.
+ */
 export function replaySeriesProblem(symbol: string, candles: readonly Candle[]): string | undefined {
+  if (typeof symbol !== 'string') return 'Unknown pair (malformed name)';
   const inst = findInstrument(symbol);
   if (!inst) {
     // Echo the key only when it looks like a pair, so no other input text reaches the message.
     const name = /^[A-Z]{6}$/.test(symbol) ? `Unknown pair ${symbol}` : 'Unknown pair (malformed name)';
-    return candles.length ? `${name} (bar at ${candles[0].t})` : name;
+    const first: unknown = Array.isArray(candles) ? candles[0] : undefined;
+    return typeof first === 'object' && first !== null ? `${name} (bar at ${barTime((first as { t?: unknown }).t, 0)})` : name;
   }
+  if (!Array.isArray(candles)) return `${symbol}: the bars are not a list`;
   // As gridQuote with a bid: a positive integer bid and a larger integer ask, both safe, for every price.
   const f = 10 ** inst.digits;
   const s = Math.round(inst.spread * 10);
@@ -95,15 +107,19 @@ export function replaySeriesProblem(symbol: string, candles: readonly Candle[]):
     return Number.isSafeInteger(bid) && Number.isSafeInteger(ask) && bid > 0 && ask > bid;
   };
   let prev = -Infinity;
-  for (const c of candles) {
-    const ok = [c.o, c.h, c.l, c.c].every((x) => Number.isFinite(x) && x > 0) && c.h >= Math.max(c.o, c.c, c.l) && c.l <= Math.min(c.o, c.c, c.h);
-    if (!ok) return `${symbol}: bar at ${c.t} has no valid positive OHLC prices`;
-    if (![c.o, c.h, c.l, c.c].every(onGrid)) return `${symbol}: bar at ${c.t} has a price the quote grid cannot hold`;
-    if (!Number.isSafeInteger(c.t) || c.t % HOUR !== 0) return `${symbol}: bar time ${c.t} is not a whole UTC hour`;
-    if (c.t < EARLIEST) return `${symbol}: bars before 1970-01-01 UTC cannot be replayed (bar at ${c.t})`;
-    if (c.t > LATEST) return `${symbol}: bars after the JavaScript Date range cannot be replayed (bar at ${c.t})`;
-    if (!(c.t > prev)) return `${symbol}: bar times must strictly increase (at ${c.t})`;
-    prev = c.t;
+  for (let i = 0; i < candles.length; i++) {
+    const bar: unknown = candles[i];
+    if (typeof bar !== 'object' || bar === null) return `${symbol}: bar ${i + 1} is not an object`;
+    const { t, o, h, l, c } = bar as Candle;
+    const at = barTime(t, i);
+    const ok = [o, h, l, c].every((x) => Number.isFinite(x) && x > 0) && h >= Math.max(o, c, l) && l <= Math.min(o, c, h);
+    if (!ok) return `${symbol}: bar at ${at} has no valid positive OHLC prices`;
+    if (![o, h, l, c].every(onGrid)) return `${symbol}: bar at ${at} has a price the quote grid cannot hold`;
+    if (!Number.isSafeInteger(t) || t % HOUR !== 0) return `${symbol}: bar time ${at} is not a whole UTC hour`;
+    if (t < EARLIEST) return `${symbol}: bars before 1970-01-01 UTC cannot be replayed (bar at ${at})`;
+    if (t > LATEST) return `${symbol}: bars after the JavaScript Date range cannot be replayed (bar at ${at})`;
+    if (!(t > prev)) return `${symbol}: bar times must strictly increase (at ${at})`;
+    prev = t;
   }
   return undefined;
 }

@@ -415,6 +415,61 @@ describe('the clock', () => {
     await expect(replay({ EURUSD: bars, [bad]: bars })).rejects.toHaveProperty('message', reason);
     await expect(replay({ [bad]: [] })).rejects.toHaveProperty('message', 'Unknown pair (malformed name)');
   });
+
+  // Plain data a JSON or CSV reader can make, in place of a number: never echoed, never turned into text.
+  const MARK = 'SECRET-abc123';
+  const ODD_TIMES: [string, unknown][] = [
+    ['a text with a marker', MARK],
+    ['a text of digits', '3600000'],
+    ['null', null],
+    ['undefined', undefined],
+    ['a boolean', true],
+    ['an object', { secret: MARK }],
+    ['an array', [MARK]],
+  ];
+  /** Bars as a reader may hand them over, typed as the API expects. */
+  const asBars = (x: unknown) => x as Candle[];
+  const leaks = (reason: string) => ['SECRET', 'abc123', '3600000', '[object'].filter((p) => reason.includes(p));
+  // [what, series, pair, exact reason]
+  const ODD: [string, () => PriceSeries, string, string][] = [
+    ...ODD_TIMES.flatMap(([what, t]): [string, () => PriceSeries, string, string][] => [
+      [`a known pair with a time that is ${what}`, () => at5(() => asBars([{ t }])[0]), 'EURUSD', 'EURUSD: bar time [no number, bar 6] is not a whole UTC hour'],
+      [
+        `an unknown pair with a first time that is ${what}`,
+        () => ({ ABCDEF: gen(['EURUSD'], 310, 1).EURUSD.map((c, i) => (i ? c : asBars([{ ...c, t }])[0])) }),
+        'ABCDEF',
+        'Unknown pair ABCDEF (bar at [no number, bar 1])',
+      ],
+    ]),
+    ['a known pair with an open that is a text', () => at5(() => asBars([{ o: MARK }])[0]), 'EURUSD', `EURUSD: bar at ${T5} has no valid positive OHLC prices`],
+    ['a known pair whose bars are not a list', () => ({ EURUSD: asBars({ t: MARK }) }), 'EURUSD', 'EURUSD: the bars are not a list'],
+    ['a known pair whose bars are a text', () => ({ EURUSD: asBars(MARK) }), 'EURUSD', 'EURUSD: the bars are not a list'],
+    ['an unknown pair whose bars are not a list', () => ({ ABCDEF: asBars(null) }), 'ABCDEF', 'Unknown pair ABCDEF'],
+    ['a known pair with a null bar', () => ({ EURUSD: gen(['EURUSD'], 310, 1).EURUSD.map((c, i) => (i === 5 ? asBars([null])[0] : c)) }), 'EURUSD', 'EURUSD: bar 6 is not an object'],
+    ['a known pair with a bar that is a text', () => ({ EURUSD: gen(['EURUSD'], 310, 1).EURUSD.map((c, i) => (i === 5 ? asBars([MARK])[0] : c)) }), 'EURUSD', 'EURUSD: bar 6 is not an object'],
+    ['an unknown pair with a null first bar', () => ({ ABCDEF: asBars([null]) }), 'ABCDEF', 'Unknown pair ABCDEF'],
+  ];
+
+  it.each(ODD)('refuses %s with a fixed reason that holds none of the value', async (_, make, symbol, expected) => {
+    const series = make();
+    let reason: string | undefined;
+    expect(() => (reason = replaySeriesProblem(symbol, series[symbol]))).not.toThrow();
+    expect(reason).toBe(expected);
+    expect(leaks(reason!)).toEqual([]);
+    await expect(replay(series)).rejects.toHaveProperty('message', reason);
+    await expect(replay(series)).rejects.toBeInstanceOf(Error);
+  });
+
+  it('gives a fixed reason for a pair name that is not a text', () => {
+    expect(replaySeriesProblem(asBars(null) as unknown as string, [])).toBe('Unknown pair (malformed name)');
+    expect(replaySeriesProblem(asBars([MARK]) as unknown as string, asBars(null))).toBe('Unknown pair (malformed name)');
+  });
+
+  it('still names a time that is a number, word for word as before', () => {
+    expect(replaySeriesProblem('EURUSD', at5(() => ({ t: T5 + 60_000 })).EURUSD)).toBe(`EURUSD: bar time ${T5 + 60_000} is not a whole UTC hour`);
+    const first = gen(['EURUSD'], 310, 1).EURUSD;
+    expect(replaySeriesProblem('ABCDEF', first)).toBe(`Unknown pair ABCDEF (bar at ${START})`);
+  });
 });
 
 describe('the real lab on generated prices', async () => {
