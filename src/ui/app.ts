@@ -25,6 +25,7 @@ import { isFxOpen } from '../core/time';
 import { initDeck, type Deck, type ResearchDump } from './deck';
 import { botGet, readBotLink, RemoteEngine, RemoteMarket, type BotLink } from './remote';
 import { initDesk } from './desk';
+import { modeChip, modeStatusOf, type ModeStatus } from './modeChip';
 import { $, pressSeg, priceHtml, setSigned, setText } from './dom';
 import { sizeOrder } from './orders';
 import { initTicket } from './ticket';
@@ -390,6 +391,77 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
       (market.seed.source === 'ecb' ? 'European Central Bank reference rates.' : market.seed.source === 'resumed' ? 'your last session.' : 'built-in reference rates.') +
       ' It is not a live market feed.';
 
+  // ---- mode chip: display only. In bot mode it shows what the last status that came in proves,
+  // and only while that status is current (STATUS_AGE): an old one proves nothing about now.
+  const modeEl = $('mode-chip');
+  const modeText = $('mode-text');
+  const modeDetail = $('mode-detail');
+  const topEl = modeEl.parentElement ?? modeEl;
+  let modeSnap: ModeStatus | null = null;
+  let modeAt = 0;
+  /** Status requests sent, and the newest of them whose answer the chip uses: an older one that comes in later is not. */
+  let modeAsked = 0;
+  let modeTaken = 0;
+  /** The header's wrapped height and that of its last row (the chip), for the pinned row and scroll clearance (styles.css). */
+  function pinHeader(): void {
+    const h = topEl.getBoundingClientRect();
+    const c = modeEl.getBoundingClientRect();
+    if (!(h.height > 0)) return;
+    const root = document.documentElement.style;
+    const topH = `${Math.ceil(h.height)}px`;
+    // The chip, the header's padding below it, and a little room above it.
+    const pin = `${Math.min(Math.ceil(h.height), Math.max(0, Math.ceil(h.bottom - c.top) + 4))}px`;
+    if (root.getPropertyValue('--top-h') !== topH) root.setProperty('--top-h', topH);
+    if (root.getPropertyValue('--mode-pin') !== pin) root.setProperty('--mode-pin', pin);
+    // Visible toasts (fixed, top right): the chip keeps clear of them, below (scrolling layout) or
+    // left (desktop). Their box does not depend on the header, so this settles in one step.
+    const t = toastsEl.children.length ? toastsEl.getBoundingClientRect() : null;
+    const shown = !!t && t.height > 0 && t.width > 0;
+    const toastsH = shown ? `${Math.max(0, Math.ceil(t.bottom) + 6)}px` : '0px';
+    const toastsW = shown ? `${Math.max(0, Math.ceil(document.documentElement.clientWidth - t.left) + 6)}px` : '0px';
+    if (root.getPropertyValue('--toasts-h') !== toastsH) root.setProperty('--toasts-h', toastsH);
+    if (root.getPropertyValue('--toasts-w') !== toastsW) root.setProperty('--toasts-w', toastsW);
+  }
+  function renderMode(): void {
+    const m = modeChip(bot ? { kind: 'remote', status: modeSnap, receivedAt: modeAt, now: Date.now() } : { kind: 'local' });
+    setText(modeText, m.text);
+    setText(modeDetail, m.detail);
+    if (modeDetail.hidden !== !m.detail) modeDetail.hidden = !m.detail;
+    if (modeEl.dataset.state !== m.state) modeEl.dataset.state = m.state;
+    pinHeader();
+  }
+  /** Passes the bot's status on unchanged (also a failure), and keeps what the chip needs of it. */
+  function tapStatus(p: Promise<BotStatus>): Promise<BotStatus> {
+    const seq = ++modeAsked;
+    return p.then((s) => {
+      if (seq > modeTaken) {
+        modeTaken = seq;
+        modeSnap = modeStatusOf(s);
+        modeAt = Date.now();
+        try {
+          renderMode();
+        } catch {
+          // The chip is drawn again within a second; the status still goes to the views.
+        }
+      }
+      return s;
+    });
+  }
+  renderMode();
+  if (typeof ResizeObserver === 'function') new ResizeObserver(() => pinHeader()).observe(topEl);
+  new MutationObserver(() => pinHeader()).observe(toastsEl, { childList: true });
+  // The pinned header sits above the viewport except for the chip, so the browser cannot scroll a
+  // focused header control into view itself: scroll to where that control is in the page's flow.
+  topEl.addEventListener('focusin', (e) => {
+    const el = e.target;
+    if (!(el instanceof Element) || el.getBoundingClientRect().top >= 0) return;
+    topEl.style.position = 'static';
+    const y = el.getBoundingClientRect().top;
+    topEl.style.position = '';
+    if (Number.isFinite(y) && y < 0) window.scrollBy(0, y - 8);
+  });
+  window.addEventListener('resize', pinHeader);
+
   // The views and the 3D world are set up further down; the toggles above them only use it once it exists.
   let deck: Deck | null = null;
 
@@ -405,6 +477,7 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
     save('lang', getLang());
     applyLang();
     syncLangBtn();
+    renderMode();
     chart.refresh();
     analysis.renderTech();
     desk.render();
@@ -1060,7 +1133,7 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
     };
   };
   deck = initDeck({
-    status: bot ? () => botGet<BotStatus>(bot.link, '/api/status', 8000) : async () => localStatus(),
+    status: bot ? () => tapStatus(botGet<BotStatus>(bot.link, '/api/status', 8000)) : async () => localStatus(),
     quotes: () =>
       INSTRUMENTS.map((i) => {
         const q = market.quote(i.symbol);
@@ -1246,6 +1319,8 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
       const clk = $('clock');
       const html = `${clock(Date.now())}<small>UTC ${new Date().toISOString().slice(11, 16)}</small>`;
       if (clk.innerHTML !== html) clk.innerHTML = html;
+      // Also while the status polls fail: a status older than STATUS_AGE turns the chip to unknown.
+      renderMode();
       renderTape();
       analysis.renderSessions();
     }
