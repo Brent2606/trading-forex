@@ -318,6 +318,19 @@ describe('the clock', () => {
 
     expect((await replay(series, { from: start + 5 * H, to: start + 20 * H })).period).toEqual({ from: start + 5 * H, to: start + 20 * H, clocks: 16 });
     await expect(replay(series, { to: start - H })).rejects.toThrow(/No usable period/);
+    // Neither the warm-up setting nor a lab's re-test count is echoed in the message.
+    const tooShort = runReplay(series, { lab: { labBars: 987 } }, { lab });
+    await expect(tooShort).rejects.toThrow('No usable period: every pair needs its lab warm-up of closed hourly bars before the first clock time, within the bounds');
+    await expect(tooShort).rejects.not.toThrow(/987/);
+    class StuckLab extends ScriptLab {
+      override step() {
+        this.stats = { ...this.stats, retest: 987654 };
+        return null;
+      }
+    }
+    const stuck = runReplay(series, { lab: { labBars: 300 } }, { lab: () => new StuckLab(() => []) });
+    await expect(stuck).rejects.toThrow('The lab still has rules to re-test after 10000 steps');
+    await expect(stuck).rejects.not.toThrow(/987/);
   });
 
   it('refuses bars before 1970 and replays swaps in 1970', async () => {

@@ -184,7 +184,7 @@ export async function runReplay(input: PriceSeries, overrides: ReplayOverrides =
   const ready = (T: number) => pairs.every((s) => closedCount(input[s], T) >= L.labBars);
   const clocks = union.filter((T) => (settings.from === null || T >= settings.from) && (settings.to === null || T <= settings.to));
   const first = clocks.findIndex(ready);
-  if (first < 0) throw new Error(`No usable period: every pair needs ${L.labBars} closed hourly bars before the first clock time, within the bounds`);
+  if (first < 0) throw new Error('No usable period: every pair needs its lab warm-up of closed hourly bars before the first clock time, within the bounds');
   const times = clocks.slice(first);
   // Conversion must work on the starting prefix before anything is stepped; margin needs the base currency in USD.
   datasetsAt(input, pairs, times[0], L.labBars);
@@ -215,7 +215,7 @@ export async function runReplay(input: PriceSeries, overrides: ReplayOverrides =
 
   const drain = () => {
     for (let n = 0; lab.stats.retest > 0; n++) {
-      if (n >= MAX_DRAIN) throw new Error(`The lab still has ${lab.stats.retest} rules to re-test after ${MAX_DRAIN} steps`);
+      if (n >= MAX_DRAIN) throw new Error(`The lab still has rules to re-test after ${MAX_DRAIN} steps`);
       lab.step();
     }
   };
