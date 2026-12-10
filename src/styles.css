@@ -447,6 +447,71 @@ body::before {
     box-shadow: 0 0 14px rgb(255 47 125 / 0.6);
   }
 }
+/* The mode chip: display only, the last row of the header, and the part of it that stays in view. */
+#mode-chip {
+  pointer-events: none;
+  user-select: none;
+  order: 99;
+  flex: 1 1 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#mode-chip[data-state='sim'] {
+  border-color: rgb(45 226 255 / 0.45);
+  color: var(--cyan);
+}
+#mode-chip[data-state='demo'] {
+  border-color: rgb(0 240 181 / 0.5);
+  color: var(--up);
+}
+#mode-chip[data-state='warn'] {
+  border-color: rgb(255 47 125 / 0.6);
+  color: var(--down);
+}
+#mode-chip .mode-text {
+  white-space: normal;
+}
+#mode-chip .mode-detail {
+  flex: 1 1 16em;
+  min-width: 0;
+  font: 500 11px/1.35 var(--font-data);
+  letter-spacing: 0.01em;
+  text-transform: none;
+  color: var(--text);
+  white-space: normal;
+}
+@media (min-width: 1280px) and (min-height: 720px) {
+  /* Nothing scrolls here: the chip sits in the header's flow next to the other chips when there is room. */
+  #mode-chip {
+    flex: 0 1 auto;
+  }
+}
+@media not all and (min-width: 1280px) and (min-height: 720px) {
+  /*
+   * The document scrolls: the header scrolls up until only its last row, the mode chip, is left,
+   * and that row stays pinned. --top-h and --mode-pin are measured by src/ui/app.ts (the real,
+   * wrapped heights); scrolling into view keeps clear of the pinned row.
+   */
+  html {
+    scroll-padding-top: calc(env(safe-area-inset-top, 0px) + var(--mode-pin, 0px) + 8px);
+  }
+  .top {
+    position: sticky;
+    top: calc(env(safe-area-inset-top, 0px) + var(--mode-pin, 0px) - var(--top-h, 0px));
+    z-index: 9;
+    background: var(--void);
+    /* The background also covers the page's side margins, and nothing below the header. */
+    box-shadow: 0 0 0 100vmax var(--void);
+    clip-path: inset(-100vmax -100vmax 0 -100vmax);
+  }
+}
 .clock {
   display: flex;
   flex-direction: column;

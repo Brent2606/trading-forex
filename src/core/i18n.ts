@@ -33,6 +33,13 @@ const NL: Record<string, string> = {
   'AUTO OFF': 'AUTO UIT',
   'click to skip': 'klik om over te slaan',
   'SIM FEED': 'SIM-FEED',
+  // mode chip (src/ui/modeChip.ts)
+  PAPER: 'PAPER',
+  'PAPER · SIMULATOR': 'PAPER · SIMULATOR',
+  'PAPER · BOT · SIMULATOR': 'PAPER · BOT · SIMULATOR',
+  'PAPER · BOT · SOURCE UNKNOWN': 'PAPER · BOT · BRON ONBEKEND',
+  'PAPER · BOT · NOT CONFIRMED AS DEMO': 'PAPER · BOT · NIET BEVESTIGD ALS DEMO',
+  'The bot does not confirm that the broker account is a demo account': 'De bot bevestigt niet dat de brokerrekening een demorekening is',
   // panels
   'Market watch': 'Marktoverzicht',
   'bid · ask · spread · day': 'bied · laat · spread · dag',
@@ -643,6 +650,8 @@ type Rule = [RegExp, (...g: string[]) => string];
 const STATE_PARTS_NL: Record<string, string> = { account: 'rekening', market: 'koersen', equity: 'vermogensverloop', report: 'dagrapport', mirror: 'koppelingen met oefentrades' };
 
 const RULES: Rule[] = [
+  // The broker's name stays as it is.
+  [/^PAPER · BOT · DEMO ([A-Za-z][A-Za-z0-9.+-]*)$/, (b) => `PAPER · BOT · DEMO ${b}`],
   [/^AUTO ON · (\d+)$/, (n) => `AUTO AAN · ${n}`],
   [/^(ON|OFF) (\d+)$/, (o, n) => `${o === 'ON' ? 'AAN' : 'UIT'} ${n}`],
   [/^ON$/, () => 'AAN'],
