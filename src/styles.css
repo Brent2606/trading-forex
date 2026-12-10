@@ -491,20 +491,26 @@ body::before {
   /* Nothing scrolls here: the chip sits in the header's flow next to the other chips when there is room. */
   #mode-chip {
     flex: 0 1 auto;
+    /* Keeps left of visible toasts (--toasts-w, measured by src/ui/app.ts). */
+    margin-right: var(--toasts-w, 0px);
   }
 }
 @media not all and (min-width: 1280px) and (min-height: 720px) {
   /*
    * The document scrolls: the header scrolls up until only its last row, the mode chip, is left,
    * and that row stays pinned. --top-h and --mode-pin are measured by src/ui/app.ts (the real,
-   * wrapped heights); scrolling into view keeps clear of the pinned row.
+   * wrapped heights); scrolling into view keeps clear of the pinned row. While toasts show, the chip
+   * moves below them (--toasts-h, their bottom edge) and the pinned part grows by that much.
    */
   html {
-    scroll-padding-top: calc(env(safe-area-inset-top, 0px) + var(--mode-pin, 0px) + 8px);
+    scroll-padding-top: calc(env(safe-area-inset-top, 0px) + var(--mode-pin, 0px) + var(--toasts-h, 0px) + 8px);
+  }
+  #mode-chip {
+    margin-top: var(--toasts-h, 0px);
   }
   .top {
     position: sticky;
-    top: calc(env(safe-area-inset-top, 0px) + var(--mode-pin, 0px) - var(--top-h, 0px));
+    top: calc(env(safe-area-inset-top, 0px) + var(--mode-pin, 0px) + var(--toasts-h, 0px) - var(--top-h, 0px));
     z-index: 9;
     background: var(--void);
     /* The background also covers the page's side margins, and nothing below the header. */

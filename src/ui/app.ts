@@ -413,6 +413,14 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
     const pin = `${Math.min(Math.ceil(h.height), Math.max(0, Math.ceil(h.bottom - c.top) + 4))}px`;
     if (root.getPropertyValue('--top-h') !== topH) root.setProperty('--top-h', topH);
     if (root.getPropertyValue('--mode-pin') !== pin) root.setProperty('--mode-pin', pin);
+    // Visible toasts (fixed, top right): the chip keeps clear of them, below (scrolling layout) or
+    // left (desktop). Their box does not depend on the header, so this settles in one step.
+    const t = toastsEl.children.length ? toastsEl.getBoundingClientRect() : null;
+    const shown = !!t && t.height > 0 && t.width > 0;
+    const toastsH = shown ? `${Math.max(0, Math.ceil(t.bottom) + 6)}px` : '0px';
+    const toastsW = shown ? `${Math.max(0, Math.ceil(document.documentElement.clientWidth - t.left) + 6)}px` : '0px';
+    if (root.getPropertyValue('--toasts-h') !== toastsH) root.setProperty('--toasts-h', toastsH);
+    if (root.getPropertyValue('--toasts-w') !== toastsW) root.setProperty('--toasts-w', toastsW);
   }
   function renderMode(): void {
     const m = modeChip(bot ? { kind: 'remote', status: modeSnap, receivedAt: modeAt, now: Date.now() } : { kind: 'local' });
@@ -441,6 +449,17 @@ function start(market: UiMarket, state: ReturnType<typeof freshState>, bot: { li
   }
   renderMode();
   if (typeof ResizeObserver === 'function') new ResizeObserver(() => pinHeader()).observe(topEl);
+  new MutationObserver(() => pinHeader()).observe(toastsEl, { childList: true });
+  // The pinned header sits above the viewport except for the chip, so the browser cannot scroll a
+  // focused header control into view itself: scroll to where that control is in the page's flow.
+  topEl.addEventListener('focusin', (e) => {
+    const el = e.target;
+    if (!(el instanceof Element) || el.getBoundingClientRect().top >= 0) return;
+    topEl.style.position = 'static';
+    const y = el.getBoundingClientRect().top;
+    topEl.style.position = '';
+    if (Number.isFinite(y) && y < 0) window.scrollBy(0, y - 8);
+  });
   window.addEventListener('resize', pinHeader);
 
   // The views and the 3D world are set up further down; the toggles above them only use it once it exists.
