@@ -226,16 +226,21 @@ export function summarize(cases: readonly CaseResult[], protocol: Protocol = PRO
     if (!b) buckets.set(week, (b = { active: 0, r: [] }));
     return b;
   };
+  // Every input of the week numbers is checked here, once: a finite, non-negative follow-up time, and swap, close and
+  // window end within the date range (so each week index is a safe integer and the loop below ends). A counted close
+  // before its swap, which a replay never makes, is refused: it would add a week before the window.
+  const inRange = (time: number) => Number.isFinite(time) && Math.abs(time) <= 8.64e15;
+  if (!Number.isFinite(protocol.followMs) || protocol.followMs < 0) throw new Error('The follow-up time must be a finite number, not below zero');
   const windows = ok.map((c) => {
     const lists = counted.get(c);
     if (!lists) throw new Error('A comparable swap moment must be a result of caseResult');
     const closes: [number, number][] = [...lists.shadow.map((t): [number, number] => [t.closeTime, t.r]), ...lists.current.map((t): [number, number] => [t.closeTime, -t.r])];
-    if (!Number.isFinite(c.at) || !closes.every(([time]) => Number.isFinite(time))) throw new Error('A swap or trade close time must be a finite number');
-    // A counted close after the nominal end extends the window through its week (a close before the swap, which a
-    // replay never makes, would likewise extend it backwards, so every row stays an active week).
+    if (!inRange(c.at) || !closes.every(([time]) => inRange(time))) throw new Error('A swap or trade close time must be a finite number within the date range');
+    if (closes.some(([time]) => time < c.at)) throw new Error('A counted trade cannot close before its swap');
+    // A counted close after the nominal end extends the window through its week.
     const end = closes.reduce((e, [time]) => Math.max(e, time), c.at + protocol.followMs);
-    const first = closes.reduce((s, [time]) => Math.min(s, time), c.at);
-    for (let w = weekOf(first); w <= weekOf(end); w++) bucket(w).active++;
+    if (!inRange(end)) throw new Error('A follow-up window must end within the date range');
+    for (let w = weekOf(c.at); w <= weekOf(end); w++) bucket(w).active++;
     for (const [time, r] of closes) bucket(weekOf(time)).r.push(r);
     return { at: c.at, end };
   });

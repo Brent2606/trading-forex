@@ -323,6 +323,29 @@ describe('the summary', () => {
     }
   });
 
+  it('refuses a counted close before its swap, which would add a week ahead of the window', () => {
+    // 30 cases over 25 active weeks; one has an incumbent trade closing on the Sunday before its Monday swap.
+    const cases = spread(25, 30);
+    expect(summarize(cases).reasons).toEqual(['26 weeks are needed, 25 were found']);
+    const early = tr(-12 * H, -11 * H, 3); // closed Sunday 4 January 2026 23:00, before the swap of Monday 5 January 10:00
+    const out = [early, ...[1, 2, 3, 4].map((k) => tr(0, k * H, 1))];
+    const pre = caseResult(swap, run(out), run(hourly(5)));
+    expect(pre.status).toBe('ok');
+    expect(weekOf(early.closeTime)).toBe(weekOf(AT) - 1);
+    expect(() => summarize([...cases.slice(1), pre])).toThrow(/before its swap/);
+  });
+
+  it('refuses a follow-up time or window end that is not a usable date, at once', () => {
+    const one = [fake(MON + H, 1)];
+    for (const followMs of [NaN, Infinity, -Infinity, -1]) expect(() => summarize(one, { ...PROTOCOL, followMs })).toThrow(/follow-up time/);
+    expect(() => summarize(one, { ...PROTOCOL, followMs: Number.MAX_VALUE })).toThrow(/date range/);
+    expect(() => summarize(one, { ...PROTOCOL, followMs: 8.64e15 })).toThrow(/date range/);
+    expect(() => summarize([fake(Number.MAX_SAFE_INTEGER, 1)])).toThrow(/date range/);
+    // Also with no comparable case, an invalid follow-up time is refused.
+    expect(() => summarize([], { ...PROTOCOL, followMs: NaN })).toThrow(/follow-up time/);
+    expect(summarize(one, { ...PROTOCOL, followMs: 0 }).weeks).toEqual([{ week: weekOf(MON), start: MON, active: 1, sumR: 1 }]);
+  });
+
   it('handles empty input', () => {
     const s = summarize([]);
     expect(s.counts).toEqual({ all: 0, ok: 0, thin: 0, incomplete: 0, thinCurrent: 0, thinShadow: 0, thinBoth: 0 });
