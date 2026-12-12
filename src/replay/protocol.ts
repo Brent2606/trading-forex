@@ -3,7 +3,9 @@ import { DEFAULT_AUTOPILOT, type AutopilotConfig } from '../core/autopilot';
 
 /** PAPER research: fixed rules comparing the bot's immediate swap with "shadow first". Any change needs a new `version`. */
 export const PROTOCOL = Object.freeze({
-  version: 1,
+  version: 2,
+  /** Weekly evidence: each trade's R counts in the calendar week (Monday 00:00 UTC) in which it closed. */
+  evidenceWeek: 'trade close',
   followMs: 28 * 86_400_000,
   shadowTrades: 5,
   shadowMaxMs: 14 * 86_400_000,
@@ -15,7 +17,7 @@ export const PROTOCOL = Object.freeze({
   powerZ: 0.84,
 });
 
-export type Protocol = { readonly [K in keyof typeof PROTOCOL]: number };
+export type Protocol = { readonly [K in Exclude<keyof typeof PROTOCOL, 'evidenceWeek'>]: number } & { readonly evidenceWeek: 'trade close' };
 
 /** The replay's own lab budget and clock. */
 export const REPLAY_DEFAULTS = Object.freeze({

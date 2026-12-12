@@ -36,12 +36,60 @@ Verschillen zijn schaduw min huidig, exact berekend; alleen het rapport rondt af
 einde van het venster (er worden geen trades verzonnen), *thin* als een variant minder dan vijf
 trades heeft. Alleen *ok* telt voor het oordeel; ok en thin samen staan er ter informatie bij.
 
-**Over alles**: het oordeel kijkt naar het R-verschil per week, met elke wissel in de week van zijn
-wisseldatum (maandag 00:00 UTC) en lege weken daartussen als nul. Minder dan 30 vergelijkbare
-wissels of 26 weken geeft `insufficient` met elke tekortkoming; anders `shadow_better` bij
-t ≥ 2,06, `current_better` bij t ≤ −2,06, en anders `no_difference`.
+**Uitvalredenen.** Het rapport telt elke afgevallen wissel onder precies één oorzaak:
 
-## De getallen van het protocol (versie 1)
+1. de huidige variant heeft minder dan vijf trades (`the current variant has fewer than 5 trades`);
+2. de schaduwvariant heeft minder dan vijf trades (`the shadow variant has fewer than 5 trades`);
+3. beide varianten hebben minder dan vijf trades (`both variants have fewer than 5 trades`);
+4. de koersen houden op vóór het einde van het venster (`the prices end before the window does`);
+   zo'n wissel telt alleen hier, hoeveel trades hij ook heeft.
+
+De eerste drie samen zijn de *thin* wissels. Dunne wissels weglaten is niet vanzelf neutraal: valt
+de ene variant veel vaker af dan de andere (bijvoorbeeld de huidige omdat een nieuwe kandidaat
+weinig handelt), dan bestaat de vergelijking alleen nog uit wissels waarin die variant wel genoeg
+handelde, en dat kan een variant bevoordelen. Door de aantallen per oorzaak te tonen, ook als ze
+nul zijn, zie je of dat speelt. Daarna volgt `comparable: N of M swap moments`.
+
+**Over alles**: het oordeel kijkt naar het R-verschil per actieve week (zie hieronder): elke trade
+telt in de week waarin hij sloot (maandag 00:00 UTC), schaduw positief en huidig negatief. Minder
+dan 30 vergelijkbare wissels of 26 actieve weken geeft `insufficient` met elke tekortkoming; anders
+`shadow_better` bij t ≥ 2,06, `current_better` bij t ≤ −2,06, en anders `no_difference`. De
+oordeelregel noemt ook het aantal weken in de reeks.
+
+## Overlap tussen de volgperiodes
+
+Elke wissel wordt 28 dagen gevolgd. Liggen twee wissels minder dan 28 dagen uit elkaar, dan
+overlappen hun volgperiodes: ze handelen op dezelfde koersdagen, dus hun uitkomsten zijn niet
+onafhankelijk. Versie 1 boekte de hele uitkomst van een wissel in de week van de wisseldatum; zo
+kwamen resultaten van dezelfde koersdagen in verschillende waarnemingen terecht, en telden weken
+zonder actief venster mee voor het minimum. Versie 2 doet het zo:
+
+- Elke getelde trade wordt geboekt in de kalenderweek (vanaf maandag 00:00 UTC) waarin hij
+  sloot: de schaduwvariant positief, de huidige negatief. Een trade die na promotie in beide
+  varianten telt, valt in zijn sluitweek tegen zichzelf weg.
+- Een wissel is actief van de week van de wissel tot en met de week van het einde van zijn venster;
+  sluit een getelde trade later (bijvoorbeeld op de eindtijd van het venster), dan loopt het venster
+  door tot en met die sluitweek.
+- Per actieve week is er één waarneming, hoeveel wissels er ook tegelijk actief zijn. Een actieve
+  week zonder gesloten trade telt als nul. Weken zonder actief venster worden weggelaten, ook
+  gaten tussen twee periodes; de weken aan weerszijden van een gat zijn dan opeenvolgende
+  waarnemingen.
+- Het minimum van 26 weken geldt voor deze reeks actieve weken; dertig wissels in dezelfde vijf
+  weken geven vijf waarnemingen en dus `insufficient`.
+- De Newey-West-correctie met lag 4 weken blijft: een venster loopt over vier tot vijf weken, dus
+  opeenvolgende weken hangen nog steeds samen, en die afhankelijkheid zit in de standaardfout.
+
+Alleen *ok*-wissels tellen mee; dunne en onvolledige wissels zitten niet in de weken. Het rapport
+toont ook hoeveel vergelijkbare wissels een andere overlappen (vensters die alleen precies op
+elkaar aansluiten tellen niet) en hoeveel er hoogstens in één week actief zijn; `result.json`
+bevat de weekrijen (`weeks`: week, maandag in UTC-milliseconden, aantal actieve wissels, som R) en
+de overlap (`overlap`).
+
+## De getallen van het protocol (versie 2)
+
+Het protocol is versie 2 (`PROTOCOL.version`, met `evidenceWeek: 'trade close'`). Met versie 1 is
+nooit een replay gedraaid; de getallen hieronder zijn ongewijzigd, alleen de weektoewijzing is
+nieuw.
 
 | Getal | Waarde | Waarom |
 |---|---|---|
@@ -49,7 +97,8 @@ t ≥ 2,06, `current_better` bij t ≤ −2,06, en anders `no_difference`.
 | Schaduwtrades | 5 | De proeftelling van de bot (na vijf live trades wordt niet meer gewisseld). |
 | Uiterste beslissing | 14 dagen | Houdt de schaduwperiode binnen het venster. |
 | Trades per variant | 5 | Ondergrens aan bewijs per variant in één wissel. |
-| Wissels / weken | 30 / 26 | Globale ondergrenzen voor een oordeel. |
+| Wissels / weken | 30 / 26 | Globale ondergrenzen voor een oordeel: 30 vergelijkbare wissels en 26 actieve weken. |
+| Week van een resultaat | sluitweek | Elke trade telt in de kalenderweek (maandag 00:00 UTC) waarin hij sloot; alleen actieve weken. |
 | Kritieke t | 2,06 | Tweezijdige 5%-grens van Student t bij 25 vrijheidsgraden; vast, ook bij meer weken. |
 | Newey-West lag | 4 weken | De vensters van vier weken overlappen, dus opeenvolgende weken hangen samen. |
 | Power z | 0,84 | 80% onderscheidend vermogen: kleinste aantoonbare verschil = (2,06 + 0,84) × standaardfout. |
@@ -66,7 +115,8 @@ t ≥ 2,06, `current_better` bij t ≤ −2,06, en anders `no_difference`.
 - Onafhankelijke vensters: een venster verandert niets aan latere wissels.
 - Losse accounts met één strategie: geen gedeelde portefeuille-effecten.
 - Na promotie komen de trades van de kandidaat uit zijn eigen schaduwaccount.
-- Weektoewijzing per wisseldatum; vaste kritieke waarde 2,06.
+- Weektoewijzing per sluitdatum van elke trade (maandag 00:00 UTC), alleen actieve weken; vaste
+  kritieke waarde 2,06.
 - Lessen worden meteen tegen de historie gecontroleerd; de bot wacht op zijn lab.
 - Einde venster: het eerste klokuur op of na 28 dagen; een paar zonder bar sluit op zijn laatst
   gepubliceerde koers.
