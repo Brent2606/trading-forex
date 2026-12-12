@@ -14,7 +14,8 @@ import { sha256Hex } from '../src/core/sha256';
 import { isEntryPoint, main, parseArgs, readPrices, type CliIo } from '../src/replay/cli';
 import { caseResult, summarize } from '../src/replay/compare';
 import { PROTOCOL, resolveSettings } from '../src/replay/protocol';
-import { replaySeriesProblem, runReplay, type ReplayResult } from '../src/replay/replay';
+import type { RunTrade } from '../src/replay/paperRun';
+import { replaySeriesProblem, runReplay, type FollowRun, type ReplayResult, type StrategySwap } from '../src/replay/replay';
 import { buildPayload, renderReport } from '../src/replay/report';
 
 /** Lets a test make a write of the command fail, as a full disk would, or act just before it or a folder creation; `seen` lists the paths read. */
@@ -505,7 +506,7 @@ describe('the replay command', () => {
       expect(odd).toEqual([]);
     }
     for (const s of [
-      '## Protocol version 1',
+      '## Protocol version 2',
       'Follow window: 28 days',
       'at the 5th closed shadow trade, at most 14 days after the swap',
       'Trades per variant for a comparable swap: 5',
@@ -526,7 +527,7 @@ describe('the replay command', () => {
       /does not alter later swaps/,
       /single-strategy paper account: no shared portfolio/,
       /promotion, the candidate's fills come from its own shadow account/,
-      /assigned by swap date/,
+      /assigned by trade close: each trade counts in the calendar week in which it closed \(weeks start Monday 00:00 UTC\)/,
       /fixed critical value of 2\.06/,
       /Lessons are checked against history at once/,
       /without a bar is closed at its last published quote/,
@@ -580,6 +581,129 @@ describe('the replay command', () => {
     expect(rows[0]).toContain(`| ${first.out.desc} | ${first.in.desc} |`);
     for (const row of rows) expect(row).toContain('| incomplete: too little evidence (the prices end before the window does) |');
   }, 300_000);
+
+  it('publishes the trade-close weeks, the overlap and the dropouts by cause in both files, with the counts before the summary', async () => {
+    const D = 24 * H;
+    const dir = folder('weeks', three(40, 60));
+    const genome = {} as StrategySwap['out']['genome'];
+    let ids = 0;
+    /** `k` trades opened at the swap and closed hourly from it, each with R `r`. */
+    const hourly = (at: number, k: number, r: number): RunTrade[] =>
+      Array.from({ length: k }, (_, i) => ({ positionId: ++ids, symbol: 'EURUSD', side: 'buy', openTime: at, closeTime: at + (i + 1) * H, net: r * 10, r, reason: 'sl', atEnd: false }));
+    const follow = (role: 'out' | 'in', at: number, trades: RunTrade[], complete: boolean): FollowRun => ({
+      role,
+      id: `${role}-${at}`,
+      desc: `${role} rule`,
+      deadline: complete ? at + PROTOCOL.followMs : null,
+      complete,
+      lastSeen: at + (complete ? 28 : 20) * D,
+      trades,
+    });
+    /** [swap time, incumbent trades and R, candidate trades and R, prices complete]. */
+    const replayOf = (spec: [number, number, number, number, number, boolean][]): ReplayResult => {
+      const swaps: StrategySwap[] = spec.map(([at], i) => ({ at, out: { id: `o${i}`, desc: `Old ${i}`, genome, trades: 3 }, in: { id: `n${i}`, desc: `New ${i}`, genome }, outScore: null, inScore: null, note: '' }));
+      const followUps = spec.map(([at, ok, oR, ik, iR, complete]) => ({ out: follow('out', at, hourly(at, ok, oR), complete), in: follow('in', at, hourly(at, ik, iR), complete) }));
+      const last = Math.max(...spec.map(([at]) => at)) + 28 * D;
+      return {
+        protocolVersion: PROTOCOL.version,
+        settings: resolveSettings(['EURUSD', 'GBPUSD', 'USDJPY']),
+        pairs: ['EURUSD', 'GBPUSD', 'USDJPY'],
+        period: { from: spec[0][0] - D, to: last, clocks: Math.round((last - spec[0][0] + D) / H) + 1 },
+        main: { trades: [], swaps, tested: 7, lastSeen: last },
+        followUps,
+      };
+    };
+    const SENTENCE = 'Results are counted in the calendar week in which each trade closed, so overlapping follow-up windows do not count twice.';
+    const OLD_LIMIT = '- Weeks are assigned by swap date (Monday 00:00 UTC), not by trade dates.';
+    const NEW_LIMIT = '- Weeks are assigned by trade close: each trade counts in the calendar week in which it closed (weeks start Monday 00:00 UTC).';
+    const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x));
+    /** Runs main on a controlled replay; checks both files against summarize and the base report, and returns them. */
+    const publishOf = async (name: string, replay: ReplayResult) => {
+      const outDir = join(root, name);
+      const c = await run([dir, outDir], async () => replay);
+      expect(c.code).toBe(0);
+      expect(c.out).toBe(`PAPER replay of strategy swaps: EURUSD (40 bars), GBPUSD (40 bars), USDJPY (40 bars)\n${replay.main.swaps.length} swaps, verdict ${summarize(replay.followUps.map((f, i) => caseResult(replay.main.swaps[i], f.out, f.in))).verdict}. Wrote result.json and report.md to the output folder\n`);
+      expect(readdirSync(outDir).sort()).toEqual(['report.md', 'result.json']);
+      const json = JSON.parse(readFileSync(join(outDir, 'result.json'), 'utf8'));
+      const md = readFileSync(join(outDir, 'report.md'), 'utf8');
+      const s = summarize(replay.followUps.map((f, i) => caseResult(replay.main.swaps[i], f.out, f.in)));
+      expect(json.summary.weeks).toEqual(clone(s.weeks));
+      expect(json.summary.overlap).toEqual(clone(s.overlap));
+      expect([json.summary.counts.thinCurrent, json.summary.counts.thinShadow, json.summary.counts.thinBoth]).toEqual([s.counts.thinCurrent, s.counts.thinShadow, s.counts.thinBoth]);
+      expect(json.summary).toEqual(clone(s));
+      expect(json.protocol).toEqual({ ...PROTOCOL });
+      expect(json.protocol).toMatchObject({ version: 2, evidenceWeek: 'trade close' });
+      // Everything else is the base report as it was: only the limitation, the added block and the verdict's week count differ.
+      const base = renderReport(buildPayload(replay, json.data));
+      const verdict = base.split('\n').find((l) => l.startsWith('Verdict: '))!;
+      expect(md.split('\n').filter((l) => l.startsWith('Verdict: '))).toEqual([`${verdict} Weeks in the series: ${s.weekly.weeks}.`]);
+      const added = md.slice(md.indexOf(SENTENCE), md.indexOf('## Summary\n'));
+      expect(md).toBe(base.replace(`\n${OLD_LIMIT}\n`, `\n${NEW_LIMIT}\n`).replace('\n## Summary\n', `\n${added}## Summary\n`).replace(`\n${verdict}\n`, `\n${verdict} Weeks in the series: ${s.weekly.weeks}.\n`));
+      expect(md).not.toContain('swap date');
+      const limits = md.slice(md.indexOf('## Limitations'), md.indexOf('## Swaps')).split('\n');
+      expect(limits.filter((l) => l === NEW_LIMIT)).toHaveLength(1);
+      expect(md).toContain(`## Protocol version 2\n`);
+      // The block sits after the last swap row and right before the Summary heading.
+      expect(md.indexOf(SENTENCE)).toBeGreaterThan(md.lastIndexOf('\n| '));
+      expect(md.indexOf(SENTENCE)).toBeLessThan(md.indexOf('## Summary'));
+      return { md, s, added };
+    };
+
+    // Mixed: two overlapping comparable swaps and an isolated one; one thin by current, two thin by both, one incomplete.
+    const S = Date.UTC(2025, 1, 3, 10); // Monday 3 February 2025
+    const mixed = await publishOf('weeks-mixed', replayOf([
+      [S, 5, 1, 5, 0.5, true],
+      [S + 3 * D, 6, -0.5, 5, 1, true],
+      [S + 70 * D, 5, 0.25, 7, 0.75, true],
+      [S + 100 * D, 5, 1, 4, 1, true],
+      [S + 110 * D, 3, 1, 2, 1, true],
+      [S + 120 * D, 0, 1, 0, 1, true],
+      [S + 130 * D, 6, 1, 6, 1, false],
+    ]));
+    expect(mixed.s.counts).toEqual({ all: 7, ok: 3, thin: 3, incomplete: 1, thinCurrent: 1, thinShadow: 0, thinBoth: 2 });
+    expect(mixed.s.overlap).toMatchObject({ overlapping: 2, maxActive: 2 });
+    expect(mixed.added).toBe(
+      [
+        SENTENCE,
+        '',
+        'Overlap: 2 of 3 comparable swap moments overlap another one; at most 2 are active in one week.',
+        '',
+        'Dropped for too little evidence:',
+        '',
+        '- the current variant has fewer than 5 trades: 1',
+        '- the shadow variant has fewer than 5 trades: 0',
+        '- both variants have fewer than 5 trades: 2',
+        '- the prices end before the window does: 1',
+        '',
+        'comparable: 3 of 7 swap moments',
+        '',
+        '',
+      ].join('\n'),
+    );
+    expect(mixed.s.weekly.weeks).toBe(mixed.s.weeks.length);
+    expect(mixed.md).toContain(
+      `\nVerdict: too little evidence (30 comparable swap moments are needed, 3 were found; 26 weeks are needed, ${mixed.s.weekly.weeks} were found). Weeks in the series: ${mixed.s.weekly.weeks}.\n`,
+    );
+
+    // 30 comparable swaps over 26 active weeks: a verdict with its t, and every dropout count zero.
+    const MON = Date.UTC(2025, 0, 6);
+    const full = await publishOf('weeks-full', replayOf(Array.from({ length: 30 }, (_, i) => [MON + (i % 22) * 7 * D + (i >= 22 ? D : 0) + H, 5, Math.round((Math.sin(i * 1.7) + 0.6) * 100) / 100, 5, 0.2, true] as [number, number, number, number, number, boolean])));
+    expect(full.s.counts).toEqual({ all: 30, ok: 30, thin: 0, incomplete: 0, thinCurrent: 0, thinShadow: 0, thinBoth: 0 });
+    expect(full.s.weekly.weeks).toBe(26);
+    expect(full.s.verdict).not.toBe('insufficient');
+    for (const line of [
+      `Overlap: 30 of 30 comparable swap moments overlap another one; at most ${full.s.overlap.maxActive} are active in one week.`,
+      '- the current variant has fewer than 5 trades: 0',
+      '- the shadow variant has fewer than 5 trades: 0',
+      '- both variants have fewer than 5 trades: 0',
+      '- the prices end before the window does: 0',
+      'comparable: 30 of 30 swap moments',
+    ]) {
+      expect(full.added.split('\n')).toContain(line);
+    }
+    const said = ({ shadow_better: 'shadow first did better', current_better: 'the current rule did better', no_difference: 'no clear difference' } as Record<string, string>)[full.s.verdict];
+    expect(full.md).toContain(`\nVerdict: ${said} (t = ${full.s.weekly.t.toFixed(2)}). Weeks in the series: 26.\n`);
+  });
 
   it('runs the replay when the built cli.js is started through a link to its folder, a link to itself or its real path', () => {
     const build = join(root, 'build');

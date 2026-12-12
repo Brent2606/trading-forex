@@ -47,6 +47,9 @@ export interface CaseResult {
 
 type Tagged = RunTrade & { from: 'out' | 'in' };
 
+/** The trades each variant of a result counts, kept beside the result so its public shape and JSON stay as they are. */
+const counted = new WeakMap<CaseResult, { readonly current: readonly Tagged[]; readonly shadow: readonly Tagged[] }>();
+
 const byClose = (a: Tagged, b: Tagged) =>
   a.closeTime - b.closeTime || a.openTime - b.openTime || (a.from === b.from ? 0 : a.from === 'out' ? -1 : 1) || a.positionId - b.positionId;
 
@@ -137,7 +140,7 @@ export function caseResult(swap: CaseSwap, out: CaseRun, inn: CaseRun, protocol:
     if (current.trades < need) evidence.push(`current has ${current.trades} trades, ${need} are needed`);
     if (shadow.trades < need) evidence.push(`shadow has ${shadow.trades} trades, ${need} are needed`);
   }
-  return {
+  const result: CaseResult = {
     at: swap.at,
     out: { id: swap.out.id, desc: swap.out.desc },
     in: { id: swap.in.id, desc: swap.in.desc },
@@ -151,6 +154,8 @@ export function caseResult(swap: CaseSwap, out: CaseRun, inn: CaseRun, protocol:
     status: !complete ? 'incomplete' : evidence.length ? 'thin' : 'ok',
     evidence,
   };
+  counted.set(result, { current: inT, shadow: shadowTrades });
+  return result;
 }
 
 export type Verdict = 'insufficient' | 'shadow_better' | 'current_better' | 'no_difference';
@@ -201,13 +206,54 @@ export function neweyWest(x: readonly number[], lag: number): { mean: number; se
 
 export function summarize(cases: readonly CaseResult[], protocol: Protocol = PROTOCOL) {
   const ok = cases.filter((c) => c.status === 'ok');
-  const counts = { all: cases.length, ok: ok.length, thin: cases.filter((c) => c.status === 'thin').length, incomplete: cases.filter((c) => c.status === 'incomplete').length };
-  const weeks = ok.map((c) => weekOf(c.at));
-  const firstWeek = weeks.length ? weeks.reduce((a, b) => Math.min(a, b)) : null;
-  const lastWeek = weeks.reduce((a, b) => Math.max(a, b), -Infinity);
-  const perWeek: number[][] = firstWeek === null ? [] : Array.from({ length: lastWeek - firstWeek + 1 }, () => []);
-  ok.forEach((c, i) => perWeek[weeks[i] - firstWeek!].push(c.diff.sumR));
-  const values = perWeek.map(exactSum);
+  const thin = cases.filter((c) => c.status === 'thin');
+  // Each thin case by its cause; an incomplete case counts as incomplete only, whatever its trades.
+  const short = (m: Metrics) => m.trades < protocol.minCaseTrades;
+  const counts = {
+    all: cases.length,
+    ok: ok.length,
+    thin: thin.length,
+    incomplete: cases.filter((c) => c.status === 'incomplete').length,
+    thinCurrent: thin.filter((c) => short(c.current) && !short(c.shadow)).length,
+    thinShadow: thin.filter((c) => !short(c.current) && short(c.shadow)).length,
+    thinBoth: thin.filter((c) => short(c.current) && short(c.shadow)).length,
+  };
+  // Weekly evidence by trade close: each counted trade's R in the week it closed (shadow +, current -), and one
+  // observation per week in which at least one comparable window is active. Weeks without an active window are absent.
+  const buckets = new Map<number, { active: number; r: number[] }>();
+  const bucket = (week: number) => {
+    let b = buckets.get(week);
+    if (!b) buckets.set(week, (b = { active: 0, r: [] }));
+    return b;
+  };
+  // Every input of the week numbers is checked here, once: a finite, non-negative follow-up time, and swap, close and
+  // window end within the date range (so each week index is a safe integer and the loop below ends). A counted close
+  // before its swap, which a replay never makes, is refused: it would add a week before the window.
+  const inRange = (time: number) => Number.isFinite(time) && Math.abs(time) <= 8.64e15;
+  if (!Number.isFinite(protocol.followMs) || protocol.followMs < 0) throw new Error('The follow-up time must be a finite number, not below zero');
+  const windows = ok.map((c) => {
+    const lists = counted.get(c);
+    if (!lists) throw new Error('A comparable swap moment must be a result of caseResult');
+    const closes: [number, number][] = [...lists.shadow.map((t): [number, number] => [t.closeTime, t.r]), ...lists.current.map((t): [number, number] => [t.closeTime, -t.r])];
+    if (!inRange(c.at) || !closes.every(([time]) => inRange(time))) throw new Error('A swap or trade close time must be a finite number within the date range');
+    if (closes.some(([time]) => time < c.at)) throw new Error('A counted trade cannot close before its swap');
+    // A counted close after the nominal end extends the window through its week.
+    const end = closes.reduce((e, [time]) => Math.max(e, time), c.at + protocol.followMs);
+    if (!inRange(end)) throw new Error('A follow-up window must end within the date range');
+    for (let w = weekOf(c.at); w <= weekOf(end); w++) bucket(w).active++;
+    for (const [time, r] of closes) bucket(weekOf(time)).r.push(r);
+    return { at: c.at, end };
+  });
+  const weeks = [...buckets]
+    .sort((a, b) => a[0] - b[0])
+    .map(([week, b]) => ({ week, start: Date.UTC(1970, 0, 5) + week * WEEK, active: b.active, sumR: exactSum(b.r) }));
+  // A case overlaps when another one's window shares time with its own; windows that only touch do not.
+  const overlap = {
+    overlapping: windows.filter((a, i) => windows.some((b, j) => i !== j && a.at < b.end && b.at < a.end)).length,
+    maxActive: weeks.reduce((m, w) => Math.max(m, w.active), 0),
+    meanActive: weeks.length ? weeks.reduce((s, w) => s + w.active, 0) / weeks.length : 0,
+  };
+  const values = weeks.map((w) => w.sumR);
   const { mean, se } = neweyWest(values, protocol.nwLag);
   const t = se === null ? 0 : mean / se;
   const mde = se === null ? null : (protocol.tCrit + protocol.powerZ) * se;
@@ -219,7 +265,9 @@ export function summarize(cases: readonly CaseResult[], protocol: Protocol = PRO
     counts,
     comparable: setSummary(ok),
     complete: setSummary(cases.filter((c) => c.status !== 'incomplete')),
-    weekly: { firstWeek, weeks: values.length, values, mean, se, t, mde },
+    weeks,
+    overlap,
+    weekly: { weeks: values.length, mean, se, t, mde },
     verdict,
     reasons,
   };
