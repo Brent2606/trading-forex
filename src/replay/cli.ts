@@ -8,7 +8,7 @@ import { findInstrument } from '../core/instruments';
 import { sha256Hex } from '../core/sha256';
 import { resolveSettings, type ReplayLabSettings, type ReplayOverrides } from './protocol';
 import { replaySeriesProblem, runReplay, type PriceSeries, type ReplayResult } from './replay';
-import { buildPayload, fileRef, NO_HASH, renderReport, type FileRef, type InputFile, type SkippedFile } from './report';
+import { buildPayload, fileRef, NO_HASH, renderReport, type FileRef, type InputFile, type ReplayPayload, type SkippedFile } from './report';
 
 /**
  * PAPER research command line. Every message is written here or in the replay from fixed text, numbers and pair names:
@@ -248,6 +248,47 @@ function publish(dir: string, outputs: readonly (readonly [string, string])[]): 
   }
 }
 
+const SWAP_WEEK_LIMIT = '\n- Weeks are assigned by swap date (Monday 00:00 UTC), not by trade dates.\n';
+const CLOSE_WEEK_LIMIT = '\n- Weeks are assigned by trade close: each trade counts in the calendar week in which it closed (weeks start Monday 00:00 UTC).\n';
+
+/** The report with protocol version 2's week rule, overlap and dropouts by cause, and the series length on the verdict line. */
+function reportText(payload: ReplayPayload): string {
+  const base = renderReport(payload);
+  const s = payload.summary;
+  const c = s.counts;
+  const need = payload.protocol.minCaseTrades;
+  const limit = base.indexOf(SWAP_WEEK_LIMIT);
+  const summary = base.lastIndexOf('\n## Summary\n');
+  const verdict = base.lastIndexOf('\nVerdict: ');
+  const verdictEnd = verdict < 0 ? -1 : base.indexOf('\n', verdict + 1);
+  if (limit < 0 || summary < limit || verdict < summary || verdictEnd < 0) throw new Error('The report does not have its expected sections');
+  const added = [
+    'Results are counted in the calendar week in which each trade closed, so overlapping follow-up windows do not count twice.',
+    '',
+    `Overlap: ${s.overlap.overlapping} of ${c.ok} comparable swap moments overlap another one; at most ${s.overlap.maxActive} are active in one week.`,
+    '',
+    'Dropped for too little evidence:',
+    '',
+    `- the current variant has fewer than ${need} trades: ${c.thinCurrent}`,
+    `- the shadow variant has fewer than ${need} trades: ${c.thinShadow}`,
+    `- both variants have fewer than ${need} trades: ${c.thinBoth}`,
+    `- the prices end before the window does: ${c.incomplete}`,
+    '',
+    `comparable: ${c.ok} of ${c.all} swap moments`,
+    '',
+    '',
+  ].join('\n');
+  return (
+    base.slice(0, limit) +
+    CLOSE_WEEK_LIMIT +
+    base.slice(limit + SWAP_WEEK_LIMIT.length, summary + 1) +
+    added +
+    base.slice(summary + 1, verdictEnd) +
+    ` Weeks in the series: ${s.weekly.weeks}.` +
+    base.slice(verdictEnd)
+  );
+}
+
 export async function main(argv: readonly string[], io: CliIo = {}): Promise<number> {
   const stdout = io.stdout ?? ((s: string) => void process.stdout.write(s));
   const stderr = io.stderr ?? ((s: string) => void process.stderr.write(s));
@@ -276,7 +317,7 @@ export async function main(argv: readonly string[], io: CliIo = {}): Promise<num
     const payload = buildPayload(result, data);
     const outputs = [
       ['result.json', JSON.stringify(payload, null, 2) + '\n'],
-      ['report.md', renderReport(payload)],
+      ['report.md', reportText(payload)],
     ] as const;
     const notCreated = (e: unknown) => new Diagnostic(`The output folder could not be created (${systemCode(e) ?? 'no system code'}); result.json and report.md are missing from this run`);
     if (!outputReady(out)) {
