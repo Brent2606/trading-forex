@@ -15,6 +15,9 @@ const fsSpy = vi.hoisted(() => ({
   opens: [] as { path: string; flags: unknown; fd: number }[],
   closes: [] as number[],
   onOpen: undefined as ((p: string, flags: unknown) => void) | undefined,
+  /** When set, every read returns at most this many bytes and is recorded. */
+  shortRead: 0,
+  reads: [] as { buffer: unknown; offset: number; got: number }[],
 }));
 vi.mock('node:fs', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs')>();
@@ -30,6 +33,12 @@ vi.mock('node:fs', async (importOriginal) => {
       fsSpy.opens.push({ path: String(a[0]), flags: a[1], fd });
       return fd;
     }) as typeof fs.openSync,
+    readSync: ((fd: number, buffer: Buffer, offset: number, length: number, position: null) => {
+      if (!fsSpy.shortRead) return fs.readSync(fd, buffer, offset, length, position);
+      const got = fs.readSync(fd, buffer, offset, Math.min(length, fsSpy.shortRead), position);
+      fsSpy.reads.push({ buffer, offset, got });
+      return got;
+    }) as typeof fs.readSync,
     closeSync: ((fd: number) => {
       fsSpy.closes.push(fd);
       return fs.closeSync(fd);
@@ -123,6 +132,30 @@ describe('regime command: success', () => {
     expect(d.opens).toHaveLength(1);
     expect(d.opens[0].flags).toBe(constants.O_RDONLY | constants.O_NONBLOCK);
     expect(d.closedOnce).toBe(true);
+  });
+
+  it('fills one buffer across short reads and still gives the same report', async () => {
+    const file = put('prices.csv', csv(700));
+    const whole = await run('forward', file);
+    fsSpy.reads.length = 0;
+    fsSpy.shortRead = 1000;
+    let short: Awaited<ReturnType<typeof run>>;
+    try {
+      short = await run('forward', file);
+    } finally {
+      fsSpy.shortRead = 0;
+    }
+    expect(whole.code).toBe(0);
+    expect(short).toEqual(whole);
+    // The file is far below 1 MiB: every read, the last one at EOF included, goes into the same chunk, each
+    // continuing where the previous read stopped.
+    const reads = fsSpy.reads;
+    expect(reads.length).toBeGreaterThan(10);
+    expect(reads[reads.length - 1].got).toBe(0);
+    for (let i = 1; i < reads.length; i++) {
+      expect(reads[i].buffer).toBe(reads[0].buffer);
+      expect(reads[i].offset).toBe(reads[i - 1].offset + reads[i - 1].got);
+    }
   });
 
   it('keeps a supplied horizon order', async () => {

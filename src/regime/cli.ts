@@ -60,17 +60,25 @@ function readPriceFile(path: string): string | null {
     fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
     const st = fstatSync(fd);
     if (!st.isFile() || st.size > MAX_BYTES) return null;
+    // Each chunk is filled across successive reads before the next is allocated, so short reads keep no spare memory.
     const parts: Buffer[] = [];
     let total = 0;
+    let buf = Buffer.allocUnsafe(Math.min(CHUNK, MAX_BYTES + 1));
+    let used = 0;
     for (;;) {
-      const buf = Buffer.allocUnsafe(Math.min(CHUNK, MAX_BYTES + 1 - total));
-      const got = readSync(fd, buf, 0, buf.length, null);
+      if (used === buf.length) {
+        parts.push(buf);
+        // The file grew past the limit after it was checked.
+        if (total > MAX_BYTES) return null;
+        buf = Buffer.allocUnsafe(Math.min(CHUNK, MAX_BYTES + 1 - total));
+        used = 0;
+      }
+      const got = readSync(fd, buf, used, buf.length - used, null);
       if (got === 0) break;
-      parts.push(buf.subarray(0, got));
+      used += got;
       total += got;
-      // The file grew past the limit after it was checked.
-      if (total > MAX_BYTES) return null;
     }
+    parts.push(buf.subarray(0, used));
     return Buffer.concat(parts, total).toString('utf8');
   } catch {
     return null;

@@ -126,6 +126,63 @@ describe('regimeForward: hand-worked fixture', () => {
   });
 });
 
+describe('regimeForward: moves in units of the origin ATR', () => {
+  /**
+   * Bars 0..13 are flat at 100 with width 2, so ATR(14) is 2 at index 13. Bars 14..17 have true ranges 16, 17, 18
+   * and 19 (each contains the previous close), so Wilder's ATR becomes (13*2+16)/14 = 3, (13*3+17)/14 = 4,
+   * (13*4+18)/14 = 5 and (13*5+19)/14 = 6: every origin has a different ATR from its destination.
+   * Closes 13..17: 100, 101, 99.5, 101.5, 102.75. Indices 0..14 on day one, 15..17 on day two.
+   */
+  const flat = Array.from({ length: 14 }, (_, i) => ({ t: T0 + i * HOUR, o: 100, h: 101, l: 99, c: 100, v: 0 }));
+  const tail = [
+    { o: 100, h: 108, l: 92, c: 101 },
+    { o: 101, h: 108, l: 91, c: 99.5 },
+    { o: 99.5, h: 109, l: 91, c: 101.5 },
+    { o: 101.5, h: 109, l: 90, c: 102.75 },
+  ].map((b, k) => ({ ...b, t: k === 0 ? T0 + 14 * HOUR : T0 + DAY + (k - 1) * HOUR, v: 0 }));
+  const candles: Candle[] = [...flat, ...tail];
+  const labels = only(18, { 13: U, 14: U, 15: U, 16: D });
+  const result = regimeForward(candles, labels, [1, 2]);
+
+  it('divides each 1-bar move by the ATR at its origin', () => {
+    // up-low: (101-100)/2 = 0.5, (99.5-101)/3 = -0.5 on day one, (101.5-99.5)/4 = 0.5 on day two.
+    // down-high: (102.75-101.5)/5 = 0.25. Raw differences would give 1, -1.5, 2 and 1.25.
+    const up = rowOf(result.rows, 1, U);
+    expect(up.n).toBe(3);
+    near(up.baseRate, 3 / 4);
+    near(up.persistence, 2 / 3);
+    near(up.move.mean, 1 / 6);
+    expect(up.move.days).toBe(2);
+    // Day sums 0 (2 moves) and 0.5 (1 move): residuals -1/3 and 1/3; se = sqrt(2 * 2/9) / 3 = 2/9.
+    near(up.move.se, 2 / 9);
+    near(up.move.t, 0.75);
+    near(up.size, 0.5);
+    // Horizon mean absolute move (0.5 + 0.5 + 0.5 + 0.25) / 4 = 0.4375.
+    near(up.sizeRatio, 0.5 / 0.4375);
+    const down = rowOf(result.rows, 1, D);
+    expect(down.n).toBe(1);
+    near(down.move.mean, 0.25);
+    near(down.size, 0.25);
+    near(down.sizeRatio, 0.25 / 0.4375);
+  });
+
+  it('divides each 2-bar move by the ATR at its origin, not at its destination', () => {
+    // up-low: (99.5-100)/2 = -1/4, (101.5-101)/3 = 1/6 on day one, (102.75-99.5)/4 = 13/16 on day two.
+    const up = rowOf(result.rows, 2, U);
+    const mean = (-1 / 4 + 1 / 6 + 13 / 16) / 3;
+    expect(up.n).toBe(3);
+    near(up.baseRate, 1);
+    near(up.persistence, 1 / 3);
+    near(up.move.mean, mean);
+    expect(up.move.days).toBe(2);
+    const se = Math.sqrt(2 * ((-1 / 12 - 2 * mean) ** 2 + (13 / 16 - mean) ** 2)) / 3;
+    near(up.move.se, se);
+    near(up.move.t, mean / se);
+    near(up.size, (1 / 4 + 1 / 6 + 13 / 16) / 3);
+    near(up.sizeRatio, 1);
+  });
+});
+
 describe('regimeForward: eligibility', () => {
   /** 40 bars of width 1 rising by 0.25 an hour; ATR is 1 from index 13. */
   const base = () => bars(Array.from({ length: 40 }, (_, i) => 100 + i * 0.25));
