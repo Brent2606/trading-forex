@@ -71,11 +71,12 @@ function renderReport(cfg: ZeroPointConfig, rows: readonly MirrorRow[], rules: r
     );
   }
   lines.push(
+    '',
     'A: the exit bar touches at most one level, or both legs end at the end of the data. B: it touches both and opens between them. C: it touches both and opens at or beyond one. A pair sum is the R of two trades; mean R/trade is the sum of the pair sums divided by 2 × pairs.',
     '',
     '## Random lab rules against the step reference',
     '',
-    'D = dir × (engine exit − first step at a level) / stop distance, per trade; Rref = R − D. The D split is by the engine exit reason.',
+    'D = dir × (engine exit − reference exit) / stop distance, per trade; Rref = R − D. For engine sl and tp exits the reference exit is the first observed step price at or beyond the stop or target, from the entry bar through the engine exit bar; if no step there reaches a level, the trade counts as a reference bar mismatch and the reference exit is the engine exit. For signal and end exits the reference exit is the engine exit, so D = 0. The D split is by the engine exit reason.',
     '',
     `| steps/h | X | trades | D mean | D 95% interval | D half-width | D status | Rref mean | Rref 95% interval | Rref half-width | Rref status | R mean | R 95% interval | R half-width | R status | ${RULE_REASONS.map((x) => `${x} n | ${x} D mean | ${x} D 95% interval | ${x} D half-width | ${x} D status`).join(' | ')} |`,
     `|${'---|'.repeat(15 + 5 * RULE_REASONS.length)}`,

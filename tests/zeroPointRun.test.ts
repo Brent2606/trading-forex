@@ -24,17 +24,28 @@ function nulls(v: unknown, path = '$', out: string[] = []): string[] {
   return out;
 }
 
-/** Data rows of each table in the report, in order: header and separator lines dropped. */
+/**
+ * Data rows of each table in the report as Markdown renders them, in order: a table starts at a
+ * line beginning with a pipe and runs up to the next blank line. Header and separator lines dropped.
+ */
 function tables(report: string): string[][] {
   const out: string[][] = [];
   let cur: string[] | null = null;
   for (const l of report.split('\n')) {
-    if (l.startsWith('|')) {
-      if (!cur) out.push((cur = []));
-      cur.push(l);
-    } else cur = null;
+    if (l === '') cur = null;
+    else if (cur) cur.push(l);
+    else if (l.startsWith('|')) out.push((cur = [l]));
   }
   return out.map((t) => t.slice(2));
+}
+
+/** Every table row begins with a pipe and a blank line closes every table. */
+function expectClosedTables(report: string, t: string[][]): void {
+  const lines = report.split('\n');
+  for (const rows of t) {
+    for (const row of rows) expect(row.startsWith('|')).toBe(true);
+    expect(lines[lines.indexOf(rows[rows.length - 1]) + 1]).toBe('');
+  }
 }
 
 const fmt = (v: number | null) => (v === null ? '–' : v.toFixed(4));
@@ -125,8 +136,11 @@ describe('zero-point runner', () => {
       expect(rows[i].startsWith(`| ${row.stepsPerHour} | ${row.stopSlipAtr} | ${row.k} | 6 | ${row.perTrade.mean!.toFixed(4)} |`)).toBe(true);
       expect(rows[i]).toContain(row.perTrade.status);
     });
+    expectClosedTables(r, t);
     const lines = r.split('\n');
-    expect(lines[lines.indexOf(rows[1]) + 1]).toMatch(/^A: the exit bar touches at most one level, or both legs end at the end of the data\. B: .* C: .* divided by 2 × pairs\.$/);
+    expect(lines[lines.indexOf(rows[1]) + 1]).toBe('');
+    expect(lines[lines.indexOf(rows[1]) + 3]).toBe('');
+    expect(lines[lines.indexOf(rows[1]) + 2]).toMatch(/^A: the exit bar touches at most one level, or both legs end at the end of the data\. B: .* C: .* divided by 2 × pairs\.$/);
     expect(ruleRows.length).toBe(2);
     result.rules.forEach((row, i) => {
       expect(ruleRows[i].startsWith(`| ${row.stepsPerHour} | ${row.stopSlipAtr} | ${row.D.trades} | ${fmt(row.D.mean)} |`)).toBe(true);
@@ -147,6 +161,9 @@ describe('zero-point runner', () => {
       });
     });
     expect(r).toContain(`reference bar mismatches: ${result.checks.referenceBarMismatches}`);
+    expect(r).toContain('D = dir × (engine exit − reference exit) / stop distance');
+    expect(r).toContain('if no step there reaches a level, the trade counts as a reference bar mismatch and the reference exit is the engine exit');
+    expect(r).toContain('For signal and end exits the reference exit is the engine exit, so D = 0.');
     expect(r).not.toMatch(/NaN|Infinity|undefined/);
   });
 
@@ -171,6 +188,7 @@ describe('zero-point runner', () => {
     expect(t.length).toBe(2);
     expect(t[0].length).toBe(2);
     expect(t[1].length).toBe(2);
+    expectClosedTables(r.report, t);
   });
 
   it('matches mirror pairs measured directly', () => {
