@@ -202,7 +202,7 @@ describe('regime command: validation', () => {
       rmSync(file);
       // Only a non-blocking open may meet the pipe: a blocking one would wait for a writer forever, so the test
       // leaves the path absent instead and the flag check below fails without hanging.
-      if (typeof f === 'number' && (f & constants.O_NONBLOCK) !== 0) execFileSync('mkfifo', [file]);
+      if (typeof f === 'number' && (f & constants.O_NONBLOCK) !== 0) execFileSync('mkfifo', [file], { timeout: 5_000 });
     };
     try {
       expect(await run('forward', file)).toEqual(fail('cannot read the price file'));
@@ -305,6 +305,27 @@ describe('regime command: default streams', () => {
     expect(process.stdout.listenerCount('error')).toBe(before);
   });
 
+  it('returns 1 when the write reports success to its callback and then throws', async () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const succeedThenThrow = (_chunk: unknown, cb?: (err?: Error | null) => void) => {
+      cb?.(null);
+      throw epipe();
+    };
+    const outBefore = process.stdout.listenerCount('error');
+    await withWrite(process.stdout, succeedThenThrow, async () => {
+      expect(await main(['forward', put('prices.csv', csv(650))], { stderr: (s) => void err.push(s) })).toBe(1);
+    });
+    const errBefore = process.stderr.listenerCount('error');
+    await withWrite(process.stderr, succeedThenThrow, async () => {
+      expect(await main([], { stdout: (s) => void out.push(s) })).toBe(1);
+    });
+    expect(out).toEqual([]);
+    expect(err).toEqual([]);
+    expect(process.stdout.listenerCount('error')).toBe(outBefore);
+    expect(process.stderr.listenerCount('error')).toBe(errBefore);
+  });
+
   it('waits for the write callback before it resolves, with success or failure', async () => {
     const file = put('prices.csv', csv(650));
     const before = process.stdout.listenerCount('error');
@@ -373,21 +394,24 @@ describe('regime command: as a program', () => {
   });
 
   it('runs once as a built program:a report, the usage, and a quiet exit 1 for a closed stdout reader', async () => {
+    // One deadline for the build and all three runs, inside the case's 60-second timeout.
+    const deadline = performance.now() + 55_000;
+    const left = () => Math.max(1, Math.floor(deadline - performance.now()));
     const build = path('build');
-    const built = spawnSync('npx', ['--offline', 'vite', 'build', '--configLoader', 'runner', '--ssr', 'src/regime/cli.ts', '--outDir', build], {
+    const built = spawnSync('npx', ['--offline', 'vite', 'build', '--ssr', 'src/regime/cli.ts', '--outDir', build], {
       cwd: process.cwd(),
       encoding: 'utf8',
-      timeout: 45_000,
+      timeout: left(),
       env: { ...process.env, npm_config_offline: 'true' },
     });
     expect(built.status).toBe(0);
     expect(existsSync(join(build, 'cli.js'))).toBe(true);
     const file = put('prices.csv', csv(700));
-    const ok = spawnSync(process.execPath, [join(build, 'cli.js'), 'forward', file], { encoding: 'utf8', timeout: 20_000 });
+    const ok = spawnSync(process.execPath, [join(build, 'cli.js'), 'forward', file], { encoding: 'utf8', timeout: left() });
     expect(ok.status).toBe(0);
     expect(ok.stderr).toBe('');
     expect(headings(ok.stdout)).toEqual(['# Market regimes: what the label says about the next bars', '## After 1 bars', '## After 4 bars', '## After 24 bars']);
-    const usage = spawnSync(process.execPath, [join(build, 'cli.js')], { encoding: 'utf8', timeout: 20_000 });
+    const usage = spawnSync(process.execPath, [join(build, 'cli.js')], { encoding: 'utf8', timeout: left() });
     expect(usage.status).toBe(2);
     expect(usage.stdout).toBe('');
     expect(usage.stderr).toContain(USAGE_BUILD);
@@ -398,7 +422,7 @@ describe('regime command: as a program', () => {
       const timer = setTimeout(() => {
         child.kill('SIGKILL');
         reject(new Error('the built program did not exit'));
-      }, 20_000);
+      }, left());
       child.stdout.destroy();
       let err = '';
       child.stderr.on('data', (d: Buffer) => void (err += d.toString()));

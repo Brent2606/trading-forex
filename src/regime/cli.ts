@@ -153,11 +153,20 @@ function writeStream(stream: NodeJS.WriteStream, text: string): Promise<boolean>
         });
       }
     };
+    // A callback that runs before `write` returns is held until then, so a throw after it still counts as failure.
+    let returned = false;
+    let early: boolean | undefined;
     try {
-      stream.write(text, (err) => finish(!err));
+      stream.write(text, (err) => {
+        if (returned) finish(!err);
+        else early = early !== false && !err;
+      });
     } catch {
       finish(false);
+      return;
     }
+    returned = true;
+    if (early !== undefined) finish(early);
   });
 }
 

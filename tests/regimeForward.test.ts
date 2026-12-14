@@ -220,30 +220,30 @@ describe('regimeForward: null rules and the se threshold', () => {
   });
 
   /**
-   * Moves of 0.25 from origin 13 on day one and of 0.25 and 0.25 + eps from origins 15 and 16 on day two, ATR
-   * exactly 1; origin 14 is unknown.
+   * ATR exactly 1. Moves of 0.25 from origins 13 and 14 on day one, and of 0.25 and 0.25 + eps from origins 16 and
+   * 17 on day two; origin 15 is unknown. Every close is an exact double.
    */
   function threshold(eps: number) {
-    const closes = [...Array<number>(14).fill(100), 100.25, 100.25, 100.5, 100.75 + eps];
-    const times = closes.map((_, i) => (i <= 14 ? T0 + i * HOUR : T0 + DAY + (i - 15) * HOUR));
-    return rowOf(regimeForward(bars(closes, times), only(closes.length, { 13: U, 15: U, 16: U }), [1]).rows, 1, U);
+    const closes = [...Array<number>(14).fill(100), 100.25, 100.5, 100.5, 100.75, 101 + eps];
+    const times = closes.map((_, i) => (i <= 15 ? T0 + i * HOUR : T0 + DAY + (i - 16) * HOUR));
+    return rowOf(regimeForward(bars(closes, times), only(closes.length, { 13: U, 14: U, 16: U, 17: U }), [1]).rows, 1, U);
   }
 
   it('suppresses a positive se at or below 1e-12 * size and keeps a larger one', () => {
+    // Mean 0.25 + eps/4, day residuals -eps/2 and +eps/2: se = sqrt(2 * 2 * (eps/2)^2) / 4 = eps / 4.
     const tiny = threshold(2 ** -42);
-    expect(tiny.n).toBe(3);
+    expect(tiny.n).toBe(4);
     expect(tiny.move.days).toBe(2);
-    expect(tiny.move.mean).toBeGreaterThan(0.25);
+    near(tiny.move.mean, 0.25 + 2 ** -44);
+    // se = 2**-44 is positive but below 1e-12 * size (about 2.5e-13).
     expect(tiny.move.se).toBeNull();
     expect(tiny.move.t).toBeNull();
     const big = threshold(2 ** -30);
-    expect(big.n).toBe(3);
-    // Residuals ±eps/3 on the two days: se = sqrt(2 * 2 * (eps/3)^2) / 3 = 2 eps / 9, about 2**-32.
-    near(big.move.se, (2 * 2 ** -30) / 9);
-    // t is about 1.2e9, so the double rounding of the mean shows in it: check it against the reported mean and se.
-    expect(big.move.t).not.toBeNull();
-    expect(big.move.t).toBe((big.move.mean as number) / (big.move.se as number));
-    expect(Math.abs((big.move.t as number) / ((0.25 + 2 ** -30 / 3) / ((2 * 2 ** -30) / 9)) - 1)).toBeLessThan(1e-6);
+    expect(big.n).toBe(4);
+    expect(big.move.days).toBe(2);
+    near(big.move.se, 2 ** -32);
+    // t = (0.25 + 2**-32) / 2**-32 = 2**30 + 1.
+    near(big.move.t, 2 ** 30 + 1);
   });
 
   it('gives persistence 1 for a label that never changes', () => {
