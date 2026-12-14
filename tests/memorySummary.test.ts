@@ -237,6 +237,27 @@ describe('renderReport', () => {
     ]);
   });
 
+  it('keeps HTML, links and images in record text inert in the directions and strategies tables', () => {
+    const name = '<img src="http://example.test/a.png"> ![x](http://example.test/b.png)';
+    const family = '[link](http://example.test) <b>&amp;</b> *em* `code`';
+    // Direction texts are at most 60 code units.
+    const info = '![i](http://example.test/c.png) <b>x</b>';
+    const market = '[m](http://example.test) &lt;';
+    const report = renderReport(
+      summarize(memoryOf([strategy('html-rule', name, family), test('test-html', '2026-01-10', [info, '4-hour', market], 1, ['html-rule'])])),
+    ).split('\n');
+    const nameCell = '\\<img src\\=\\"http\\:\\/\\/example\\.test\\/a\\.png\\"\\> \\!\\[x\\]\\(http\\:\\/\\/example\\.test\\/b\\.png\\)';
+    const familyCell = '\\[link\\]\\(http\\:\\/\\/example\\.test\\) \\<b\\>\\&amp\\;\\<\\/b\\> \\*em\\* \\`code\\`';
+    const infoCell = '\\!\\[i\\]\\(http\\:\\/\\/example\\.test\\/c\\.png\\) \\<b\\>x\\<\\/b\\>';
+    const marketCell = '\\[m\\]\\(http\\:\\/\\/example\\.test\\) \\&lt\\;';
+    expect(report).toContain(`| html-rule | ${nameCell} | ${familyCell} | 1 | – |`);
+    expect(report).toContain(`| ${infoCell} | 4-hour | ${marketCell} | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 1 | ${luckBar(1).toFixed(2)} | – |`);
+    // Every markup character in those rows is preceded by a backslash: no tag, link, image or entity remains.
+    for (const row of report.filter((l) => l.includes('html-rule') || l.includes('4-hour'))) {
+      expect(row).not.toMatch(/(^|[^\\])[<>[\]()!&*`]/);
+    }
+  });
+
   it('lists the evidence IDs', () => {
     const at = lines.indexOf('## Evidence');
     expect(lines.slice(at + 2)).toEqual(['- test-1', '- test-8', '']);

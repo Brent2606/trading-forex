@@ -158,8 +158,16 @@ export function summarize(memory: Memory): Summary {
 
 const cmp = (a: string, b: string) => (a < b ? -1 : b < a ? 1 : 0);
 
-/** Free text in a table cell: backslashes doubled first, then pipes escaped. */
-const cell = (s: string) => s.replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
+/**
+ * Free text in a table cell, shown as literal text: backslashes doubled first, then pipes escaped as `\|`, then every
+ * other ASCII punctuation mark but the hyphen backslash-escaped too, so no Markdown or HTML (link, autolink, image,
+ * tag, entity, emphasis, code) can form. A hyphen inside a cell never starts markup.
+ */
+const cell = (s: string) =>
+  s
+    .replace(/\\/g, '\\\\')
+    .replace(/\|/g, '\\|')
+    .replace(/[!-,./:-@[\]^_`{}~]/g, '\\$&');
 /** Two decimals for every finite number: toFixed turns exponential from 1e21 on, where every double is an integer. */
 const fixed = (n: number | null) => (n === null ? '–' : Math.abs(n) < 1e21 ? n.toFixed(2) : `${BigInt(n)}.00`);
 
@@ -187,7 +195,7 @@ export function renderReport(s: Summary): string {
       ['Information', 'Timescale', 'Market', 'Tests', 'Withdrawn tests', 'Tries', 'Passed', 'Failed', 'Aborted', 'Withdrawn results', 'Open', 'Luck bar', 'Highest t'],
       s.directions.map((d) => [
         cell(d.info),
-        cell(d.timescale),
+        d.timescale, // a fixed TIMESCALES value, such as 4-hour
         cell(d.market),
         d.tests,
         d.withdrawnTests,

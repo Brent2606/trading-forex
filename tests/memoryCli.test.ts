@@ -1,5 +1,5 @@
-import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -10,14 +10,14 @@ import { isEntryPoint, main } from '../src/memory/cli';
  * Records the paths the command opens, lets a test run `onOpen` just before a path is opened (to swap the file
  * there, as another process could) and lets a test make its next write fail, as a full disk would.
  */
-const fsSpy = vi.hoisted(() => ({ reads: [] as string[], failWrite: false, onOpen: undefined as ((p: string) => void) | undefined }));
+const fsSpy = vi.hoisted(() => ({ reads: [] as string[], failWrite: false, onOpen: undefined as ((p: string, flags: unknown) => void) | undefined }));
 vi.mock('node:fs', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs')>();
   return {
     ...fs,
     openSync: ((...a: Parameters<typeof fs.openSync>) => {
       fsSpy.reads.push(String(a[0]));
-      fsSpy.onOpen?.(String(a[0]));
+      fsSpy.onOpen?.(String(a[0]), a[1]);
       return fs.openSync(...a);
     }) as typeof fs.openSync,
     writeSync: ((...a: Parameters<typeof fs.writeSync>) => {
@@ -315,6 +315,27 @@ describe('memory command: add', () => {
     expect(readFileSync(file, 'utf8')).toBe(other);
   });
 
+  it('does not hang when the memory file is replaced by a named pipe just before the append', async () => {
+    const file = put('memory.jsonl', VALID);
+    const record = put('record.json', JSON.stringify(strategy('rule-b')));
+    let appendFlags: unknown;
+    fsSpy.onOpen = (p, flags) => {
+      if (p !== file || typeof flags !== 'number' || (flags & constants.O_WRONLY) === 0) return;
+      appendFlags = flags;
+      rmSync(file);
+      // Only a non-blocking open may meet the pipe: a blocking one would wait for a reader forever, so the test
+      // leaves the path absent instead and the flag check below fails without hanging.
+      if ((flags & constants.O_NONBLOCK) !== 0) execFileSync('mkfifo', [file]);
+    };
+    try {
+      expect(await run('add', file, record)).toEqual({ code: 1, out: '', err: 'cannot write the memory file\n' });
+    } finally {
+      fsSpy.onOpen = undefined;
+    }
+    expect(typeof appendFlags === 'number' && (appendFlags & constants.O_NONBLOCK) !== 0).toBe(true);
+    expect(lstatSync(file).isFIFO()).toBe(true);
+  });
+
   it('checks the file it opened, not only the path checked before', async () => {
     const file = put('memory.jsonl', VALID);
     const record = put('record.json', JSON.stringify(strategy('rule-b')));
@@ -398,7 +419,7 @@ describe('memory command: as a program', () => {
     expect(isEntryPoint(false, url, join(dir, 'mod.js'))).toBe(false);
   });
 
-  it('runs once as a built program and prints only the memory acknowledgement', () => {
+  it('runs once as a built program and prints only the memory acknowledgement, also quietly to a closed reader', async () => {
     const build = path('build');
     const built = spawnSync(process.execPath, [join(process.cwd(), 'node_modules', 'vite', 'bin', 'vite.js'), 'build', '--configLoader', 'runner', '--ssr', 'src/memory/cli.ts', '--outDir', build], {
       cwd: process.cwd(),
@@ -411,7 +432,28 @@ describe('memory command: as a program', () => {
     expect(r.status).toBe(0);
     expect(r.stdout).toBe('ok: 0 records\n');
     expect(r.stderr).toBe('');
-  });
+
+    /** Runs the built program with the reader of one stream closed at once; resolves with the exit and the other stream. */
+    const closed = (stream: 'stdout' | 'stderr', args: string[]) =>
+      new Promise<{ code: number | null; other: string }>((resolve, reject) => {
+        const child = spawn(process.execPath, [join(build, 'cli.js'), ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          reject(new Error('the built program did not exit'));
+        }, 20_000);
+        child[stream].destroy();
+        let other = '';
+        child[stream === 'stdout' ? 'stderr' : 'stdout'].on('data', (d: Buffer) => void (other += d.toString()));
+        child.on('close', (code) => {
+          clearTimeout(timer);
+          resolve({ code, other });
+        });
+      });
+    const report = put('memory.jsonl', VALID);
+    // An uncaught EPIPE would print a stack on stderr and exit 1 instead of the command's own code.
+    expect(await closed('stdout', ['report', report])).toEqual({ code: 0, other: '' });
+    expect(await closed('stderr', [])).toEqual({ code: 2, other: '' });
+  }, 60_000);
 });
 
 describe('memory command: privacy', () => {

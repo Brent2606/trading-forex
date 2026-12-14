@@ -314,4 +314,21 @@ describe('parseMemory', () => {
     const p = parseMemory(bad(50).slice(0, -1));
     expect(p.ok ? null : p.errors.slice(-2)).toEqual([{ line: 50, code: 'not-json' }, { line: 0, code: 'too-many-errors' }]);
   });
+
+  it('scans a file of very many short bad lines one line at a time, keeping line numbers and the cap', () => {
+    // 4 MiB of blank lines, then a bad line without its final newline: only 51 errors are kept.
+    const n = 4 * 1024 * 1024;
+    const p = parseMemory('\n'.repeat(n) + 'x');
+    expect(p.ok).toBe(false);
+    if (p.ok) return;
+    expect(p.errors).toEqual([...Array.from({ length: 50 }, (_, i) => ({ line: i + 1, code: 'empty-line' })), { line: 0, code: 'too-many-errors' }]);
+    // The same lines with one valid record at the end of a short file still number the last line exactly.
+    const q = parseMemory('\n\nx\n' + JSON.stringify(strategy('rule-a')));
+    expect(q.ok ? null : q.errors).toEqual([
+      { line: 1, code: 'empty-line' },
+      { line: 2, code: 'empty-line' },
+      { line: 3, code: 'not-json' },
+      { line: 4, code: 'no-final-newline' },
+    ]);
+  });
 });

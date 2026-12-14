@@ -164,8 +164,9 @@ export async function main(argv: readonly string[], io: CliIo = {}): Promise<num
     const bytes = new TextEncoder().encode(serializeRecord(checked.record) + '\n');
     if (size + bytes.length > MAX_BYTES) return errors([{ line: 0, code: 'file-too-large' }]);
     try {
-      const fd = validated === undefined ? openSync(file, 'wx') : openSync(file, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
+      const fd = validated === undefined ? openSync(file, 'wx') : openSync(file, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
+        // Opened non-blocking, so a path swapped for a FIFO cannot hang the open; fstat then refuses it.
         // Appending to anything but the very file just validated, at the size it had, would break the checks above.
         if (validated !== undefined) {
           const s = fstatSync(fd, { bigint: true });
@@ -204,5 +205,8 @@ export function isEntryPoint(main: unknown, url: string, argv1: unknown): boolea
 }
 
 if (isEntryPoint((import.meta as { main?: unknown }).main, import.meta.url, process.argv[1])) {
+  // A reader that went away (EPIPE) must not become an unhandled error with a stack trace: that output is dropped.
+  process.stdout.on('error', () => undefined);
+  process.stderr.on('error', () => undefined);
   void main(process.argv.slice(2)).then((code) => (process.exitCode = code));
 }

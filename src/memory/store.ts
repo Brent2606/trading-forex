@@ -83,25 +83,24 @@ export function serializeRecord(record: MemoryRecord): string {
 export function parseMemory(text: string): { ok: true; memory: Memory } | { ok: false; errors: MemoryError[] } {
   const b = empty();
   if (text === '') return { ok: true, memory: b };
-  const lines = text.split('\n');
-  const finalNewline = text.endsWith('\n');
-  if (finalNewline) lines.pop();
   const errors: MemoryError[] = [];
   let more = false;
   const report = (e: MemoryError) => {
     if (errors.length < MAX_ERRORS) errors.push(e);
     else more = true;
   };
-  for (let i = 0; i < lines.length; i++) {
-    const line = i + 1;
-    const raw = lines[i];
-    if (raw === '') report({ line, code: 'empty-line' });
-    else if (raw.length > MAX_LINE) report({ line, code: 'line-too-long' });
+  // One line at a time, never an array of all lines, so a file of many short lines stays small in memory.
+  let start = 0;
+  for (let line = 1; start < text.length; line++) {
+    const lf = text.indexOf('\n', start);
+    const end = lf === -1 ? text.length : lf;
+    if (end === start) report({ line, code: 'empty-line' });
+    else if (end - start > MAX_LINE) report({ line, code: 'line-too-long' });
     else {
       let value: unknown;
       let parsed = true;
       try {
-        value = JSON.parse(raw);
+        value = JSON.parse(text.slice(start, end));
       } catch {
         parsed = false;
         report({ line, code: 'not-json' });
@@ -112,7 +111,8 @@ export function parseMemory(text: string): { ok: true; memory: Memory } | { ok: 
         else checked.errors.forEach(report);
       }
     }
-    if (!finalNewline && i === lines.length - 1) report({ line, code: 'no-final-newline' });
+    if (lf === -1) report({ line, code: 'no-final-newline' });
+    start = end + 1;
   }
   if (errors.length === 0) return { ok: true, memory: b };
   return { ok: false, errors: more ? [...errors, { line: 0, code: 'too-many-errors' }] : errors };
