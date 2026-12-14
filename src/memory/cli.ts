@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync, writeSync, type Stats } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync, writeSync, type BigIntStats } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { genomeFingerprint } from './fingerprint';
 import { checkNext, parseMemory, serializeRecord } from './store';
@@ -37,6 +37,7 @@ type Read = { ok: true; text: string; bytes: number; dev: bigint; ino: bigint } 
 
 const errorLine = (e: MemoryError) => `line ${e.line}: ${e.code}${e.field === undefined ? '' : ` (${e.field})`}\n`;
 const cannotRead = (what: What): Read => ({ ok: false, message: `cannot read the ${what} file\n` });
+const notRegular = (): Read => ({ ok: false, message: 'the memory file is not a regular file\n' });
 const tooLarge = (): Read => ({ ok: false, message: errorLine({ line: 0, code: 'file-too-large' }) });
 /** Strict UTF-8 that keeps a byte order mark, so such a file fails as not-json instead of passing unseen. */
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -44,18 +45,20 @@ const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 /**
  * A regular input file of at most MAX_BYTES. Type and size are checked on the path before it is opened and again on
  * the opened descriptor, which is the file actually read; at most its checked size plus one byte is read, and a file
- * that changed size meanwhile cannot be read.
+ * that changed size meanwhile cannot be read. With `expect` (the add destination, as lstat saw it) no link is followed
+ * and the opened file must be that very file: a link put there meanwhile is refused as not a regular file.
  */
-function readInput(path: string, what: What): Read {
+function readInput(path: string, what: What, expect?: { dev: bigint; ino: bigint }): Read {
   let fd: number | undefined;
   try {
-    const before = statSync(path);
-    if (!before.isFile()) return cannotRead(what);
+    const before = expect === undefined ? statSync(path) : lstatSync(path);
+    if (!before.isFile()) return expect === undefined ? cannotRead(what) : notRegular();
     if (before.size > MAX_BYTES) return tooLarge();
     // Non-blocking, so a path swapped for a FIFO cannot hang the open; fstat then refuses it.
-    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | (expect === undefined ? 0 : constants.O_NOFOLLOW));
     const s = fstatSync(fd, { bigint: true });
     if (!s.isFile()) return cannotRead(what);
+    if (expect !== undefined && (s.dev !== expect.dev || s.ino !== expect.ino)) return cannotRead(what);
     if (s.size > BigInt(MAX_BYTES)) return tooLarge();
     const size = Number(s.size);
     const data = Buffer.alloc(size + 1);
@@ -67,8 +70,9 @@ function readInput(path: string, what: What): Read {
     }
     if (n !== size) return cannotRead(what);
     return { ok: true, text: decoder.decode(data.subarray(0, n)), bytes: n, dev: s.dev, ino: s.ino };
-  } catch {
-    return cannotRead(what);
+  } catch (e) {
+    // O_NOFOLLOW meeting a link fails with ELOOP.
+    return expect !== undefined && (e as { code?: unknown }).code === 'ELOOP' ? notRegular() : cannotRead(what);
   } finally {
     if (fd !== undefined) {
       try {
@@ -92,7 +96,12 @@ function parseOne(text: string): { ok: true; value: unknown } | { ok: false } {
 /** Writes all of `bytes` to `fd`, however many calls that takes. */
 function writeAll(fd: number, bytes: Uint8Array): void {
   let done = 0;
-  while (done < bytes.length) done += writeSync(fd, bytes, done, bytes.length - done);
+  while (done < bytes.length) {
+    const n = writeSync(fd, bytes, done, bytes.length - done);
+    // A write that makes no progress would be retried forever: fail instead.
+    if (n <= 0) throw new Error('no progress');
+    done += n;
+  }
 }
 
 export async function main(argv: readonly string[], io: CliIo = {}): Promise<number> {
@@ -130,9 +139,9 @@ export async function main(argv: readonly string[], io: CliIo = {}): Promise<num
 
     // add FILE RECORD_FILE
     const [file, recordFile] = args;
-    let existing: Stats | undefined;
+    let existing: BigIntStats | undefined;
     try {
-      existing = lstatSync(file, { throwIfNoEntry: false });
+      existing = lstatSync(file, { bigint: true, throwIfNoEntry: false });
     } catch {
       return stderr('cannot read the memory file\n'), 1;
     }
@@ -142,7 +151,7 @@ export async function main(argv: readonly string[], io: CliIo = {}): Promise<num
     /** Device and inode of the memory file that was read and validated. */
     let validated: { dev: bigint; ino: bigint } | undefined;
     if (existing !== undefined) {
-      const input = readInput(file, 'memory');
+      const input = readInput(file, 'memory', { dev: existing.dev, ino: existing.ino });
       if (!input.ok) return stderr(input.message), 1;
       const parsed = parseMemory(input.text);
       if (!parsed.ok) return errors(parsed.errors);

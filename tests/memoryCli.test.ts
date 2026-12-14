@@ -10,7 +10,7 @@ import { isEntryPoint, main } from '../src/memory/cli';
  * Records the paths the command opens, lets a test run `onOpen` just before a path is opened (to swap the file
  * there, as another process could) and lets a test make its next write fail, as a full disk would.
  */
-const fsSpy = vi.hoisted(() => ({ reads: [] as string[], failWrite: false, onOpen: undefined as ((p: string, flags: unknown) => void) | undefined }));
+const fsSpy = vi.hoisted(() => ({ reads: [] as string[], failWrite: false, zeroWrites: 0, onOpen: undefined as ((p: string, flags: unknown) => void) | undefined }));
 vi.mock('node:fs', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs')>();
   return {
@@ -23,6 +23,11 @@ vi.mock('node:fs', async (importOriginal) => {
     writeSync: ((...a: Parameters<typeof fs.writeSync>) => {
       // The exception text holds the marker: the command must not pass it on.
       if (fsSpy.failWrite) throw Object.assign(new Error(`ENOSPC: no space left on device, write ${MARKER}`), { code: 'ENOSPC' });
+      // A write that makes no progress, counted so a command that keeps retrying is seen; bounded so it cannot hang.
+      if (fsSpy.zeroWrites > 0) {
+        if (++fsSpy.zeroWrites > 100) throw new Error('retried a zero-byte write too often');
+        return 0;
+      }
       return (fs.writeSync as (...b: unknown[]) => number)(...a);
     }) as typeof fs.writeSync,
   };
@@ -291,6 +296,59 @@ describe('memory command: add', () => {
       expect(await run('add', file, put('record.json', JSON.stringify(strategy('rule-b'))))).toEqual({ code: 1, out: '', err: 'cannot write the memory file\n' });
     } finally {
       fsSpy.failWrite = false;
+    }
+    expect(readFileSync(file, 'utf8')).toBe(VALID);
+  });
+
+  it('reports a write that makes no progress instead of retrying it, for an append and a creation', async () => {
+    const file = put('memory.jsonl', VALID);
+    const created = path('created.jsonl');
+    const record = put('record.json', JSON.stringify(strategy('rule-b')));
+    for (const dest of [file, created]) {
+      fsSpy.zeroWrites = 1;
+      try {
+        expect(await run('add', dest, record)).toEqual({ code: 1, out: '', err: 'cannot write the memory file\n' });
+        // One write that returned 0, then no retry.
+        expect(fsSpy.zeroWrites).toBe(2);
+      } finally {
+        fsSpy.zeroWrites = 0;
+      }
+    }
+    expect(readFileSync(file, 'utf8')).toBe(VALID);
+    expect(readFileSync(created, 'utf8')).toBe('');
+  });
+
+  it('refuses a memory file swapped for a link just before it is read, and never reads the linked file', async () => {
+    const file = put('memory.jsonl', VALID);
+    // Holds rule-b already: read through the link, it would give a duplicate-id error instead.
+    const other = lines(strategy('rule-b'));
+    const target = put('target.jsonl', other);
+    const record = put('record.json', JSON.stringify(strategy('rule-b')));
+    fsSpy.onOpen = (p) => {
+      if (p !== file) return;
+      rmSync(file);
+      symlinkSync(target, file);
+    };
+    try {
+      expect(await run('add', file, record)).toEqual({ code: 1, out: '', err: 'the memory file is not a regular file\n' });
+    } finally {
+      fsSpy.onOpen = undefined;
+    }
+    expect(lstatSync(file).isSymbolicLink()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe(other);
+  });
+
+  it('refuses to read a memory file replaced by another regular file after it was checked', async () => {
+    const file = put('memory.jsonl', VALID);
+    const spare = put('spare.jsonl', VALID);
+    const record = put('record.json', JSON.stringify(strategy('rule-b')));
+    fsSpy.onOpen = (p) => {
+      if (p === file && existsSync(spare)) renameSync(spare, file);
+    };
+    try {
+      expect(await run('add', file, record)).toEqual({ code: 1, out: '', err: 'cannot read the memory file\n' });
+    } finally {
+      fsSpy.onOpen = undefined;
     }
     expect(readFileSync(file, 'utf8')).toBe(VALID);
   });
