@@ -27,6 +27,10 @@ export interface ZeroPointConfig {
   /** Chance per hour of switching from busy to calm. */
   pBusyToCalm: number;
   startPrice: number;
+  /** Random lab rules measured against the step paths: the first `rules` draws of one Rng. */
+  rules: number;
+  /** Seed of that one Rng. */
+  ruleSeed: number;
   seeds: { regime: number; step: number; mirror: number };
 }
 
@@ -42,5 +46,7 @@ export const FIXED: ZeroPointConfig = Object.freeze({
   pCalmToBusy: 0.02,
   pBusyToCalm: 0.02,
   startPrice: 1.1,
+  rules: 300,
+  ruleSeed: 2026,
   seeds: Object.freeze({ regime: 20261214, step: 30261214, mirror: 40261214 }),
 });
