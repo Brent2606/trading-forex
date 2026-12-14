@@ -213,7 +213,12 @@ describe('diagnosis statistics', () => {
     expect(one.testAfter.se).toBeNull();
     expect(one.testAfter.t).toBeNull();
     expect(one.minDetectableR).toBeNull();
-    const many = run(block('test', [{ b: 0.1, a: 0.1, n: 50_000 }, { b: 0.1, a: 0.1, n: 50_000 }]));
+    // 50,000 trades a second apart from 00:00 UTC on each of two days.
+    const manyTrades = Array.from({ length: 100_000 }, (_, i): Trade => ({ ...(TRADE as Trade), segment: 'test', time: Date.UTC(2025, 0, 6 + Math.floor(i / 50_000)) + (i % 50_000) * 1000, rBefore: 0.1, rAfter: 0.1 }));
+    const dayCounts = new Map<number, number>();
+    for (const t of manyTrades) dayCounts.set(Math.floor(t.time / DAY), (dayCounts.get(Math.floor(t.time / DAY)) ?? 0) + 1);
+    expect([...dayCounts.values()]).toEqual([50_000, 50_000]);
+    const many = run(manyTrades);
     expect(many.testCount).toBe(100_000);
     close(many.testAfter.meanR, 0.1);
     expect(many.testAfter.se).toBeNull();
@@ -262,10 +267,11 @@ describe('diagnosis statistics', () => {
 describe('diagnosis breakdowns', () => {
   const at = (iso: string) => Date.parse(iso);
   const tr = (iso: string, symbol: string, regime: string | null, rBefore: number, rAfter: number, segment: Segment = 'test'): Trade => ({ time: at(iso), symbol, segment, rBefore, rAfter, regime });
+  // A 2025 trade comes before every 2024 trade, so the year rows must be sorted.
   const trades = [
+    tr('2025-06-02T13:00:00Z', 'EURUSD', 'unknown', 0.5, -0.5),
     tr('2024-03-01T03:00:00Z', 'EURUSD', 'trend-up', 1, 0.5),
     tr('2024-03-01T08:00:00Z', 'GBPUSD', null, -1, -1.5),
-    tr('2025-06-02T13:00:00Z', 'EURUSD', 'unknown', 0.5, -0.5),
     tr('2025-06-02T18:00:00Z', 'USDJPY', 'range', 0, -0.5),
     tr('2025-06-03T22:00:00Z', 'AUDUSD', 'range', 2, 1.5),
     tr('2025-06-03T10:00:00Z', 'CADJPY', 'trend-up', 0, -0.5),
@@ -450,6 +456,10 @@ describe('diagnosis verdict: every reason and gate', () => {
     expect(thin(LOW_SEL.map((t) => ({ ...t, time: BASE + 100 * DAY })), 2)).toEqual(failed('real-but-thin'));
     expect(thin(sel(1, 1), 2)).toEqual(failed('real-but-thin'));
     expect(thin(sel(-2, 0), 2)).toEqual(failed('selection-luck'));
+    // Selection t = -2: its magnitude is above the bar for two tries, but the sign makes it luck.
+    close(run(sel(-3, -1)).selectionT, -2);
+    expect(luckBar(2)).toBeLessThan(2);
+    expect(thin(sel(-3, -1), 2)).toEqual(failed('selection-luck'));
     // Selection luck wins over too little evidence.
     expect(v(run([...block('test', [{ b: 5, a: 5 }, { b: 3, a: 3, n: 14 }]), ...LOW_SEL], { targetR: 3, tries: 2 }))).toEqual(failed('selection-luck'));
   });
@@ -483,6 +493,10 @@ describe('diagnosis verdict: every reason and gate', () => {
     expect(v(run(two(3, 3, 7, 5), { targetR: 6.000001 }))).toEqual(failed('no-signal-before-costs'));
     expect(v(run(two(3, 1, 7, 5), { targetR: 6.000001 }))).toEqual(failed('real-but-thin'));
     expect(v(run(nudge(two(3, 1, 7, 5), LAST, 'rBefore', -1), { targetR: 6.000001 }))).toEqual(failed('no-signal-before-costs'));
+    // Before-cost t = -7: its magnitude is above 2, but the sign makes it no signal.
+    const negative = run(two(-3, -4, 7, 5), { targetR: 6.000001 });
+    close(negative.testBefore.t, -7);
+    expect(v(negative)).toEqual(failed('no-signal-before-costs'));
     // Both before- and after-cost t below 1.7: reason 4 without a border.
     const both = run(two(2, 0, 2, 0), { targetR: 3 });
     close(both.testAfter.t, 1);
@@ -493,6 +507,11 @@ describe('diagnosis verdict: every reason and gate', () => {
     const a = run(two(7, 5, 2, 0), { targetR: 3 });
     close(a.testAfter.t, 1);
     expect(v(a)).toEqual(failed('signal-below-costs'));
+    // After-cost t = -7 with before-cost t 6 and min detectable R 1.4: its magnitude is above 6, but it is below 2.
+    const negative = run(two(7, 5, -3, -4), { targetR: 3 });
+    close(negative.testAfter.t, -7);
+    close(negative.minDetectableR, 1.4);
+    expect(v(negative)).toEqual(failed('signal-below-costs'));
     const late = run(BELOW_COSTS_LATE_ZERO, { targetR: 1 });
     expect(late.testAfter.t as number).toBeLessThan(1.7);
     expect(late.testBefore.t as number).toBeGreaterThan(2.3);

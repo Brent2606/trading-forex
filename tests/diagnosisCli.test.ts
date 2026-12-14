@@ -246,7 +246,14 @@ describe('diagnosis command: reading the file', () => {
     const text = JSON.stringify({ ...INPUT, ['é€\u{1f600}']: 1 });
     const f = put('utf8.json', text);
     fsSpy.maxRead = 1;
-    expect(await run('analyse', f)).toEqual({ code: 1, out: '', err: 'unknown-field\n' });
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      expect(await run('analyse', f)).toEqual({ code: 1, out: '', err: 'unknown-field\n' });
+      expect(parse.mock.calls.map((c) => c[0])).toEqual([text]);
+    } finally {
+      parse.mockRestore();
+    }
+    expect(fsSpy.reads.length).toBe(Buffer.byteLength(text) + 1);
     expectOneOpen(f);
   });
 
