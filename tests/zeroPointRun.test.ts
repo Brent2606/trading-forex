@@ -76,4 +76,18 @@ describe('zero-point runner', () => {
   it('is repeatable', () => {
     expect(runZeroPoint(cfg)).toEqual(result);
   });
+
+  it('measures repeated configuration values only once', () => {
+    const dup = { ...cfg, stepsPerHour: [12, 12], stopSlipAtr: [0, 0.2, 0, 0.2], mirrorK: [1, 1] };
+    const r = runZeroPoint(dup);
+    expect(r.config).toBe(dup);
+    expect(r.mirror).toEqual(result.mirror);
+    for (const row of r.mirror) {
+      expect(row.pairs).toBe(6);
+      expect(row.perTrade.paths).toBe(2);
+      expect(row.perTrade.trades).toBe(12);
+    }
+    expect(r.checks).toEqual(result.checks);
+    expect(r.report.split('\n').filter((l) => /^\| \d/.test(l)).length).toBe(2);
+  });
 });

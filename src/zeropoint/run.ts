@@ -62,13 +62,15 @@ function renderReport(cfg: ZeroPointConfig, rows: readonly MirrorRow[], violatio
  * per-path sums and counts and per-class totals, never the trades themselves.
  */
 export function runZeroPoint(cfg: ZeroPointConfig): ZeroPointResult {
+  // One group per unique (resolution, X, k): a repeated value must not measure the same paths twice.
+  const resolutions = [...new Set(cfg.stepsPerHour)];
   const groups: Group[] = [];
-  for (const stepsPerHour of cfg.stepsPerHour)
-    for (const X of cfg.stopSlipAtr) for (const k of cfg.mirrorK) groups.push({ stepsPerHour, X, k, perPath: [], totals: newMirrorTotals() });
+  for (const stepsPerHour of resolutions)
+    for (const X of new Set(cfg.stopSlipAtr)) for (const k of new Set(cfg.mirrorK)) groups.push({ stepsPerHour, X, k, perPath: [], totals: newMirrorTotals() });
 
   for (let p = 0; p < cfg.paths; p++) {
     const bars = sampleSignalBars(cfg, p);
-    for (const stepsPerHour of cfg.stepsPerHour) {
+    for (const stepsPerHour of resolutions) {
       const { dataset } = generatePath(cfg, stepsPerHour, p);
       const a = classificationAtr(dataset);
       for (const g of groups) {
