@@ -23,6 +23,10 @@ const fsSpy = vi.hoisted(() => ({
   failTruncate: false,
   failClose: false,
   writeFd: -1,
+  /** Every open and close in order, with the path of each open, so a test can see which descriptor stayed open. */
+  events: [] as string[],
+  /** The most bytes one read returns; 0 means no limit. */
+  readMax: 0,
 }));
 vi.mock('node:fs', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs')>();
@@ -32,9 +36,15 @@ vi.mock('node:fs', async (importOriginal) => {
       fsSpy.onOpen?.(String(a[0]), a[1]);
       const fd = fs.openSync(...a);
       if (typeof a[1] === 'number' && (a[1] & fs.constants.O_WRONLY) !== 0) fsSpy.writeFd = fd;
+      fsSpy.events.push(`open ${fd} ${String(a[0])}`);
       return fd;
     }) as typeof fs.openSync,
+    readSync: ((fd: number, buffer: Uint8Array, offset: number, length: number, position: null) => {
+      const real = fs.readSync as (fd: number, b: Uint8Array, o: number, l: number, p: null) => number;
+      return real(fd, buffer, offset, fsSpy.readMax > 0 ? Math.min(length, fsSpy.readMax) : length, position);
+    }) as typeof fs.readSync,
     closeSync: ((fd: number) => {
+      fsSpy.events.push(`close ${fd}`);
       fs.closeSync(fd);
       if (fsSpy.failClose && fd === fsSpy.writeFd) throw new Error(`EIO ${MARKER}`);
     }) as typeof fs.closeSync,
@@ -78,7 +88,21 @@ afterEach(() => {
   fsSpy.failTruncate = false;
   fsSpy.failClose = false;
   fsSpy.writeFd = -1;
+  fsSpy.events = [];
+  fsSpy.readMax = 0;
 });
+
+/** Makes a named pipe at `p`; false only when this platform has no mkfifo program. Any other failure is thrown. */
+function mkfifo(p: string): boolean {
+  const { execFileSync } = process.getBuiltinModule('node:child_process');
+  try {
+    execFileSync('mkfifo', [p]);
+    return true;
+  } catch (e) {
+    if ((e as { code?: unknown } | null)?.code === 'ENOENT') return false;
+    throw e;
+  }
+}
 
 let fileCount = 0;
 const path = (name: string) => join(root, `${MARKER}-${++fileCount}-${name}`);
@@ -196,20 +220,48 @@ describe('generate command: show', () => {
     expect(statSync(big).size).toBe(MAX + 1);
   });
 
+  it('names a non-regular memory that cannot even be opened (as a socket) and keeps other open failures generic', async () => {
+    // A socket refuses the open itself (ENXIO): a directory whose open fails the same way stands in for it.
+    const dir = path('socket-like');
+    mkdirSync(dir);
+    const file = put('memory.jsonl', VALID);
+    const enxio = () => Object.assign(new Error(`ENXIO ${MARKER}`), { code: 'ENXIO' });
+    fsSpy.onOpen = (p) => {
+      if (p === dir || p === file) throw enxio();
+    };
+    const notRegular = { code: 1, out: '', err: 'the memory file is not a regular file\n' };
+    expect(await run(['show', dir])).toEqual(notRegular);
+    expect(await run(['write', dir, WIDER_ID, put('data.json', DATA), DATE])).toEqual(notRegular);
+    // A regular file whose open fails stays an ordinary read failure, and the data file keeps its generic message.
+    expect(await run(['show', file])).toEqual({ code: 1, out: '', err: 'cannot read the memory file\n' });
+    fsSpy.onOpen = (p) => {
+      if (p === dir) throw enxio();
+    };
+    const memory = put('memory.jsonl', VALID);
+    expect(await run(['write', memory, WIDER_ID, dir, DATE])).toEqual({ code: 1, out: '', err: 'cannot read the data file\n' });
+    expect(readFileSync(memory, 'utf8')).toBe(VALID);
+  });
+
+  it('reads a memory in many short reads correctly, filling each buffer before allocating another', async () => {
+    fsSpy.readMax = 16;
+    const alloc = vi.spyOn(Buffer, 'alloc');
+    try {
+      expect(await run(['show', put('memory.jsonl', VALID)])).toEqual({ code: 0, out: showOutput(VALID), err: '' });
+      // One read buffer for the whole memory, not one per short read.
+      expect(alloc.mock.calls.filter(([n]) => n >= 1024 * 1024).length).toBe(1);
+    } finally {
+      alloc.mockRestore();
+    }
+  });
+
   it('accepts an empty memory and refuses a byte order mark', async () => {
     expect(await run(['show', put('empty.jsonl', '')])).toEqual({ code: 0, out: showOutput(''), err: '' });
     expect(await run(['show', put('bom.jsonl', BOM + VALID)])).toEqual({ code: 1, out: '', err: 'line 1: not-json\nline 2: unknown-reference (strategies)\nline 3: unknown-reference (test)\n' });
   });
 
-  it('does not hang on a named pipe', { timeout: 1000 }, async () => {
-    const { execFileSync } = process.getBuiltinModule('node:child_process');
-    const probe = path('probe.fifo');
-    try {
-      execFileSync('mkfifo', [probe]);
-    } catch {
-      // This platform has no mkfifo: nothing to test here.
-      return;
-    }
+  it('does not hang on a named pipe', { timeout: 1000 }, async (ctx) => {
+    // Skipped only when this platform has no mkfifo program; any other failure to make the pipe fails the test.
+    if (!mkfifo(path('probe.fifo'))) ctx.skip();
     const fifo = path('memory.fifo');
     let flags: unknown;
     fsSpy.onOpen = (p, f) => {
@@ -217,7 +269,7 @@ describe('generate command: show', () => {
       flags = f;
       // Only a non-blocking open may meet the pipe: a blocking one would wait for a writer forever, so the path stays
       // absent instead and the flag check below fails without hanging.
-      if (typeof f === 'number' && (f & constants.O_NONBLOCK) !== 0) execFileSync('mkfifo', [fifo]);
+      if (typeof f === 'number' && (f & constants.O_NONBLOCK) !== 0) mkfifo(fifo);
     };
     expect(await run(['show', fifo])).toEqual({ code: 1, out: '', err: 'the memory file is not a regular file\n' });
     expect(typeof flags === 'number' && (flags & constants.O_NONBLOCK) !== 0 && (flags & constants.O_NOFOLLOW) !== 0).toBe(true);
@@ -367,6 +419,65 @@ describe('generate command: write', () => {
     expect(fsSpy.truncates).toEqual([]);
   });
 
+  it('refuses a memory unlinked and recreated at the same size, keeping the original open through the check', async () => {
+    const file = put('memory.jsonl', VALID);
+    const other = VALID.replace('fx-12', 'fx-13');
+    const r = await run(['write', file, WIDER_ID, put('data.json', DATA), DATE], () => {
+      rmSync(file);
+      writeFileSync(file, other);
+    });
+    expect(r).toEqual({ code: 1, out: '', err: 'cannot write the memory file\n' });
+    expect(readFileSync(file, 'utf8')).toBe(other);
+    expect(fsSpy.truncates).toEqual([]);
+    // The read descriptor of the memory is closed only after the append descriptor: so it was open during the identity
+    // check, and its inode number could not have been given to the recreated file, on any file system.
+    const opens = fsSpy.events.filter((e) => e.startsWith('open ') && e.endsWith(` ${file}`)).map((e) => e.split(' ')[1]);
+    expect(opens.length).toBe(2);
+    const [readFd, writeFd] = opens;
+    expect(String(fsSpy.writeFd)).toBe(writeFd);
+    // Descriptor numbers are reused (the data file had the append's number before), so look at the last events.
+    const lastClose = (fd: string) => fsSpy.events.lastIndexOf(`close ${fd}`);
+    expect(lastClose(writeFd)).toBeGreaterThan(fsSpy.events.lastIndexOf(`open ${writeFd} ${file}`));
+    expect(lastClose(readFd)).toBeGreaterThan(lastClose(writeFd));
+    expect(fsSpy.events.slice(fsSpy.events.indexOf(`open ${readFd} ${file}`) + 1, lastClose(readFd))).not.toContain(`close ${readFd}`);
+  });
+
+  it('closes every descriptor it opened, also on refusals', async () => {
+    const balance = () => {
+      const open = new Set<string>();
+      for (const e of fsSpy.events) {
+        const [what, fd] = e.split(' ');
+        if (what === 'open') open.add(fd);
+        else open.delete(fd);
+      }
+      return [...open];
+    };
+    await run(['write', put('memory.jsonl', VALID), WIDER_ID, put('data.json', DATA), DATE]);
+    expect(balance()).toEqual([]);
+    await refused({ data: 'not json' }, 'data file: not-json\n');
+    expect(balance()).toEqual([]);
+    await refused({ plan: 'plan-0000000000000000' }, 'no such plan\n');
+    expect(balance()).toEqual([]);
+    await refused({ memory: VALID + 'x\n' }, 'line 4: not-json\n');
+    expect(balance()).toEqual([]);
+  });
+
+  it('reads memory and data in many short reads correctly, filling each buffer before allocating another', async () => {
+    const file = put('memory.jsonl', VALID);
+    const expected = put('expected.jsonl', VALID);
+    expect(await run(['write', expected, WIDER_ID, put('data.json', DATA), DATE])).toMatchObject({ code: 0 });
+    fsSpy.readMax = 16;
+    const alloc = vi.spyOn(Buffer, 'alloc');
+    try {
+      expect(await run(['write', file, WIDER_ID, put('data.json', DATA), DATE])).toEqual({ code: 0, out: `added ${WIDER_ID} (records: 2)\n`, err: '' });
+      // One read buffer for the memory and one for the data, however short the reads.
+      expect(alloc.mock.calls.filter(([n]) => n >= 1024 * 1024).length).toBe(2);
+    } finally {
+      alloc.mockRestore();
+    }
+    expect(readFileSync(file).equals(readFileSync(expected))).toBe(true);
+  });
+
   it('refuses a memory that grew meanwhile and does not cut it back', async () => {
     const file = put('memory.jsonl', VALID);
     const late = text([{ kind: 'correction', id: 'c-late', at: '2020-02-01', corrects: 'r-ema-hour', note: 'late' }]);
@@ -376,21 +487,15 @@ describe('generate command: write', () => {
     expect(fsSpy.truncates).toEqual([]);
   });
 
-  it('opens the append without blocking and refuses a pipe put there', async () => {
-    const { execFileSync } = process.getBuiltinModule('node:child_process');
-    const probe = path('probe.fifo');
-    try {
-      execFileSync('mkfifo', [probe]);
-    } catch {
-      return;
-    }
+  it('opens the append without blocking and refuses a pipe put there', { timeout: 1000 }, async (ctx) => {
+    if (!mkfifo(path('probe.fifo'))) ctx.skip();
     const file = put('memory.jsonl', VALID);
     let flags: unknown;
     fsSpy.onOpen = (p, f) => {
       if (p !== file || typeof f !== 'number' || (f & constants.O_WRONLY) === 0) return;
       flags = f;
       rmSync(file);
-      if ((f & constants.O_NONBLOCK) !== 0) execFileSync('mkfifo', [file]);
+      if ((f & constants.O_NONBLOCK) !== 0) mkfifo(file);
     };
     expect(await run(['write', file, WIDER_ID, put('data.json', DATA), DATE])).toEqual({ code: 1, out: '', err: 'cannot write the memory file\n' });
     expect(typeof flags === 'number' && (flags & constants.O_NONBLOCK) !== 0 && (flags & constants.O_APPEND) !== 0 && (flags & constants.O_NOFOLLOW) !== 0).toBe(true);
@@ -482,14 +587,41 @@ describe('generate command: module', () => {
     const b = new PassThrough();
     ignoreStreamErrors(a, b);
     const epipe = () => Object.assign(new Error(`write EPIPE ${MARKER}`), { code: 'EPIPE' });
-    expect(() => a.emit('error', epipe())).not.toThrow();
-    expect(() => b.emit('error', epipe())).not.toThrow();
-    a.destroy();
-    b.destroy();
-    const r = await main(['show', put('memory.jsonl', VALID)], { stdout: (s) => void a.write(s), stderr: (s) => void b.write(s) });
-    const usage = await main([], { stdout: (s) => void a.write(s), stderr: (s) => void b.write(s) });
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect([r, usage]).toEqual([0, 2]);
+    // Nothing may reach the process streams: no message, no marker, no stack.
+    const processOut = vi.spyOn(process.stdout, 'write');
+    const processErr = vi.spyOn(process.stderr, 'write');
+    const out: string[] = [];
+    const err: string[] = [];
+    const io = (i: number) => ({
+      stdout: (s: string) => {
+        out[i] = (out[i] ?? '') + s;
+        a.write(s);
+      },
+      stderr: (s: string) => {
+        err[i] = (err[i] ?? '') + s;
+        b.write(s);
+      },
+    });
+    let codes: number[] = [];
+    try {
+      expect(() => a.emit('error', epipe())).not.toThrow();
+      expect(() => b.emit('error', epipe())).not.toThrow();
+      a.destroy();
+      b.destroy();
+      // Writing to the destroyed streams makes them fail again, later: that too must stay silent.
+      codes = [await main(['show', put('memory.jsonl', VALID)], io(0)), await main([], io(1))];
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(processOut).not.toHaveBeenCalled();
+      expect(processErr).not.toHaveBeenCalled();
+    } finally {
+      processOut.mockRestore();
+      processErr.mockRestore();
+    }
+    expect(codes).toEqual([0, 2]);
+    expect([out[0], err[0]]).toEqual([showOutput(VALID), undefined]);
+    expect(out[1]).toBeUndefined();
+    expect(err[1]).toMatch(/^Usage:\n/);
+    for (const s of [...out, ...err]) expectPrivate(s ?? '');
     expect(a.listenerCount('error')).toBe(1);
     expect(b.listenerCount('error')).toBe(1);
   });

@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, fstatSync, ftruncateSync, openSync, readSync, realpathSync, writeSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, openSync, readSync, realpathSync, writeSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { isRecord } from '../core/record';
 import { parseMemory, serializeRecord } from '../memory/store';
@@ -44,7 +44,9 @@ Build and run it with:
 const ARITY: Record<string, number> = { show: 1, write: 4 };
 const DATA_KEYS = ['source', 'from', 'to'] as const;
 
-type Read = { ok: true; text: string; dev: bigint; ino: bigint; size: bigint } | { ok: false; why: 'not-regular' | 'too-large' | 'cannot-read' };
+type Read =
+  | { ok: true; text: string; fd: number; dev: bigint; ino: bigint; size: bigint }
+  | { ok: false; why: 'not-regular' | 'too-large' | 'cannot-read' };
 
 const errorLine = (e: MemoryError) => `line ${e.line}: ${e.code}${e.field === undefined ? '' : ` (${e.field})`}\n`;
 /** Strict UTF-8 that keeps a byte order mark, so such a file fails JSON validation instead of passing unseen. */
@@ -53,12 +55,19 @@ const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 /**
  * A regular file of at most `limit` bytes, opened once without following a link and without blocking (a named pipe
  * cannot hang the open). Type and size are checked on that descriptor, at most limit + 1 bytes are read, and a file
- * whose size changed while it was read is refused.
+ * whose size changed while it was read is refused. Each chunk is filled before the next one is allocated, so short
+ * reads cannot pile up buffers. On success the descriptor stays open for the caller to close; otherwise it is closed.
  */
 function readInput(path: string, limit: number): Read {
-  let fd: number | undefined;
+  let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (e) {
+    // O_NOFOLLOW meeting a link fails with ELOOP; some kinds of file (a socket) cannot be opened at all.
+    return { ok: false, why: (e as { code?: unknown } | null)?.code === 'ELOOP' || notAFile(path) ? 'not-regular' : 'cannot-read' };
+  }
+  let keep = false;
+  try {
     const s = fstatSync(fd, { bigint: true });
     if (!s.isFile()) return { ok: false, why: 'not-regular' };
     if (s.size > BigInt(limit)) return { ok: false, why: 'too-large' };
@@ -66,25 +75,42 @@ function readInput(path: string, limit: number): Read {
     let total = 0;
     while (total <= limit) {
       const chunk = Buffer.alloc(Math.min(CHUNK, limit + 1 - total));
-      const got = readSync(fd, chunk, 0, chunk.length, null);
-      if (got === 0) break;
-      chunks.push(got === chunk.length ? chunk : chunk.subarray(0, got));
-      total += got;
+      let used = 0;
+      while (used < chunk.length) {
+        const got = readSync(fd, chunk, used, chunk.length - used, null);
+        if (got === 0) break;
+        used += got;
+      }
+      chunks.push(chunk.subarray(0, used));
+      total += used;
+      if (used < chunk.length) break;
     }
     if (total > limit) return { ok: false, why: 'too-large' };
     if (BigInt(total) !== s.size) return { ok: false, why: 'cannot-read' };
-    return { ok: true, text: decoder.decode(Buffer.concat(chunks, total)), dev: s.dev, ino: s.ino, size: s.size };
-  } catch (e) {
-    // O_NOFOLLOW meeting a link fails with ELOOP.
-    return { ok: false, why: (e as { code?: unknown } | null)?.code === 'ELOOP' ? 'not-regular' : 'cannot-read' };
+    const text = decoder.decode(Buffer.concat(chunks, total));
+    keep = true;
+    return { ok: true, text, fd, dev: s.dev, ino: s.ino, size: s.size };
+  } catch {
+    return { ok: false, why: 'cannot-read' };
   } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // Only read from: nothing is lost.
-      }
-    }
+    if (!keep) closeQuietly(fd);
+  }
+}
+
+function closeQuietly(fd: number): void {
+  try {
+    closeSync(fd);
+  } catch {
+    // Only read from: nothing is lost.
+  }
+}
+
+/** For the diagnostic only, after an open failed: whether the path names something other than a regular file. */
+function notAFile(path: string): boolean {
+  try {
+    return !lstatSync(path).isFile();
+  } catch {
+    return false;
   }
 }
 
@@ -148,10 +174,12 @@ export async function main(argv: readonly string[], io: CliIo = {}): Promise<num
     stderr(USAGE);
     return 2;
   }
+  const [memoryFile, planIdArg, dataFile, date] = args;
+  const input = readInput(memoryFile, MAX_MEMORY);
+  if (!input.ok) return fail(memoryMessage(input.why));
+  // The memory descriptor stays open until the append has passed its identity check: while it is open, the file
+  // system cannot give its inode number to a file that replaced it.
   try {
-    const [memoryFile, planIdArg, dataFile, date] = args;
-    const input = readInput(memoryFile, MAX_MEMORY);
-    if (!input.ok) return fail(memoryMessage(input.why));
     const parsed = parseMemory(input.text);
     if (!parsed.ok) return fail(parsed.errors.map(errorLine).join(''));
     const memory = parsed.memory;
@@ -166,6 +194,7 @@ export async function main(argv: readonly string[], io: CliIo = {}): Promise<num
     if (plan === undefined) return fail('no such plan\n');
     const dataInput = readInput(dataFile, MAX_DATA);
     if (!dataInput.ok) return fail(dataInput.why === 'too-large' ? 'data file: file-too-large\n' : 'cannot read the data file\n');
+    closeQuietly(dataInput.fd);
     let value: unknown;
     try {
       value = JSON.parse(dataInput.text);
@@ -196,6 +225,8 @@ export async function main(argv: readonly string[], io: CliIo = {}): Promise<num
     return 0;
   } catch {
     return fail('the command failed\n');
+  } finally {
+    closeQuietly(input.fd);
   }
 }
 
