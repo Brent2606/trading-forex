@@ -5,7 +5,7 @@
  */
 import { DEFAULT_LAB, LAB_STOP_SLIP_ATR } from '../../src/core/lab';
 import { STANDARD_SCORE } from '../../src/core/scoreSettings';
-import { DAY, HOUR, nyOffsetMs } from '../../src/core/time';
+import { DAY, HOUR, isFxOpen, nyOffsetMs } from '../../src/core/time';
 
 export const WEEK = 7 * DAY;
 /** Trading weeks in the window. */
@@ -70,6 +70,146 @@ export function decisionRules() {
     groupT: GROUP_T,
     holmT: holmThresholds(),
   };
+}
+
+// ---------------------------------------------------------------- inputs
+
+/**
+ * An input that is refused on purpose. Its message holds only fixed words, the input's role, a
+ * field name of this code, a counted position, a checked symbol, a count or limit, or the date
+ * of T: never a price, a bar time, a source label, an unverified id or a piece of the input.
+ */
+export class Refusal extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'Refusal';
+  }
+}
+
+/** Largest copy of the bot's saved state, in UTF-8 bytes (owner decision 2026-12-15). */
+export const MAX_LAB_STATUS_BYTES = 67_108_864;
+/** Largest file of development or test prices, in UTF-8 bytes. */
+export const MAX_PRICE_FILE_BYTES = 268_435_456;
+/** Largest financing table, in UTF-8 bytes. */
+export const MAX_FINANCING_BYTES = 1_048_576;
+/** Most pairs in development data and in the financing table. */
+export const MAX_PAIRS = 64;
+/** Deepest nesting of arrays and objects: keeps the key scan bounded (real inputs are far shallower). */
+export const MAX_JSON_DEPTH = 64;
+
+/**
+ * The leaderboard the bot keeps: three times its number of strategies, at least the lab's own
+ * size (bot/main.ts), and at most a third of it, at least two, per strategy family (Lab.addToHof).
+ */
+export function boardLimits(maxDeployments: number): { size: number; perFamily: number } {
+  const size = Math.max(DEFAULT_LAB.hofSize, 3 * maxDeployments);
+  return { size, perFamily: Math.max(2, Math.ceil(size / 3)) };
+}
+
+/**
+ * Strict JSON with a fixed message: the parser's own message can quote parts of the file. Refuses
+ * a text above `maxBytes` UTF-8 bytes, a key that appears twice in one object (JSON.parse would
+ * silently keep the last one, also when one is spelled with escapes) and nesting deeper than
+ * MAX_JSON_DEPTH. JSON.parse decodes the values.
+ */
+export function parseJson(text: string, what: string, maxBytes: number): unknown {
+  if (!(Buffer.byteLength(text, 'utf8') <= maxBytes)) throw new Refusal(`${what}: more than ${maxBytes} bytes`);
+  let value: unknown;
+  try {
+    value = JSON.parse(text) as unknown;
+  } catch {
+    throw new Refusal(`${what}: not valid JSON`);
+  }
+  scanKeys(text, what);
+  return value;
+}
+
+/**
+ * One pass over text that JSON.parse accepted, with an explicit stack: one set of decoded member
+ * names per open object (null for an array). Linear, without recursion.
+ */
+function scanKeys(text: string, what: string): void {
+  const stack: (Set<string> | null)[] = [];
+  let expectKey = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 0x22) {
+      // A string token: skip escaped characters, so \" and \\ never end or start one.
+      let j = i + 1;
+      let escaped = false;
+      for (;;) {
+        const d = text.charCodeAt(j);
+        if (d === 0x5c) {
+          escaped = true;
+          j += 2;
+        } else if (d === 0x22) break;
+        else j++;
+      }
+      const top = stack[stack.length - 1];
+      if (expectKey && top) {
+        // Decoded, so another spelling of the same name collides.
+        const key = escaped ? (JSON.parse(text.slice(i, j + 1)) as string) : text.slice(i + 1, j);
+        if (top.has(key)) throw new Refusal(`${what}: a key appears twice in one object`);
+        top.add(key);
+        expectKey = false;
+      }
+      i = j;
+    } else if (c === 0x7b || c === 0x5b) {
+      stack.push(c === 0x7b ? new Set<string>() : null);
+      if (stack.length > MAX_JSON_DEPTH) throw new Refusal(`${what}: nested more than ${MAX_JSON_DEPTH} levels deep`);
+      expectKey = c === 0x7b;
+    } else if (c === 0x7d || c === 0x5d) {
+      stack.pop();
+      expectKey = false;
+    } else if (c === 0x2c) expectKey = Boolean(stack[stack.length - 1]);
+  }
+}
+
+export const SOURCE_KINDS = ['history H1', 'live H1', 'files'] as const;
+export type SourceKind = (typeof SOURCE_KINDS)[number];
+
+/**
+ * The only source descriptions accepted, and the only part that is published: the bot's source is
+ * `history H1 · <broker label>`, `live H1 · <market label>` or `files`, and those labels can hold
+ * an account number. Anything else (another timeframe, simulated prices) is refused.
+ */
+export function sourceKind(source: string): SourceKind {
+  if (source === 'files') return 'files';
+  const m = /^(history H1|live H1) · ./.exec(source);
+  if (!m) throw new Refusal('development data: the source must be the H1 history, the H1 live prices or files');
+  return m[1] as SourceKind;
+}
+
+export interface PairMetaIn {
+  symbol: string;
+  pip: number;
+  spreadPips: number;
+  conv: { kind: 'one' } | { kind: 'inverse' } | { kind: 'const'; k: number };
+}
+
+/** Pair metadata with exactly the known fields; anything else is refused, never copied. */
+export function pairMeta(d: unknown, what: string, extra: readonly string[] = []): PairMetaIn {
+  const o = exactKeys(d, ['symbol', 'pip', 'spreadPips', 'conv', ...extra], what);
+  const { symbol, pip, spreadPips, conv } = o;
+  if (typeof symbol !== 'string' || !/^[A-Z0-9]{3,12}$/.test(symbol)) throw new Refusal(`${what}: symbol must be 3 to 12 capitals or digits`);
+  if (typeof pip !== 'number' || !Number.isFinite(pip) || !(pip > 0)) throw new Refusal(`${what} ${symbol}: pip must be a finite number above 0`);
+  if (typeof spreadPips !== 'number' || !Number.isFinite(spreadPips) || !(spreadPips >= 0)) throw new Refusal(`${what} ${symbol}: spreadPips must be a finite number of at least 0`);
+  if (!isPlain(conv)) throw new Refusal(`${what} ${symbol}: conv must be an object`);
+  if (conv.kind === 'const') {
+    exactKeys(conv, ['kind', 'k'], `${what} ${symbol} conv`);
+    if (typeof conv.k !== 'number' || !Number.isFinite(conv.k) || !(conv.k > 0)) throw new Refusal(`${what} ${symbol}: conv.k must be a finite number above 0`);
+    return { symbol, pip, spreadPips, conv: { kind: 'const', k: conv.k } };
+  }
+  if (conv.kind !== 'one' && conv.kind !== 'inverse') throw new Refusal(`${what} ${symbol}: conv.kind must be one, inverse or const`);
+  exactKeys(conv, ['kind'], `${what} ${symbol} conv`);
+  return { symbol, pip, spreadPips, conv: { kind: conv.kind } };
+}
+
+/** Start of the last H1 bar in market hours that has closed by T. */
+export function finalBarAt(T: number): number {
+  let t = Math.floor(T / HOUR) * HOUR - HOUR;
+  while (!isFxOpen(t)) t -= HOUR;
+  return t;
 }
 
 // ---------------------------------------------------------------- calendar
@@ -138,6 +278,68 @@ export function weekOf(cal: Pick<Calendar, 'weeks'>, t: number): number {
     else hi = mid;
   }
   return lo;
+}
+
+// ---------------------------------------------------------------- canonical encoding
+
+/**
+ * Canonical JSON: object keys sorted by UTF-16 code units, no whitespace, numbers as JavaScript's
+ * shortest round-trip form (-0 as 0), only finite numbers, no undefined values. A file is these
+ * UTF-8 bytes followed by one newline.
+ */
+export function canonical(v: unknown): string {
+  if (v === null || typeof v === 'boolean' || typeof v === 'string') return JSON.stringify(v);
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v)) throw new TypeError('canonical JSON holds only finite numbers');
+    return JSON.stringify(v);
+  }
+  if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
+  if (typeof v === 'object' && Object.getPrototypeOf(v) === Object.prototype) {
+    const o = v as Record<string, unknown>;
+    const keys = Object.keys(o).sort();
+    for (const k of keys) if (o[k] === undefined) throw new TypeError(`canonical JSON has no undefined (${k})`);
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`).join(',')}}`;
+  }
+  throw new TypeError(`canonical JSON cannot hold ${typeof v}`);
+}
+
+export const isPlain = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
+
+// ---------------------------------------------------------------- financing table
+
+export interface FinancingTable {
+  source: 'broker' | 'central-bank';
+  asOf: string;
+  note: string;
+  pairs: Record<string, { longPipsPerNight: number; shortPipsPerNight: number }>;
+}
+
+export function exactKeys(o: unknown, keys: readonly string[], what: string): Record<string, unknown> {
+  if (!isPlain(o)) throw new Refusal(`${what} must be an object`);
+  const got = Object.keys(o).sort();
+  const want = [...keys].sort();
+  if (got.length !== want.length || got.some((k, i) => k !== want[i])) throw new Refusal(`${what} must have exactly the keys ${want.join(', ')}`);
+  return o;
+}
+
+/** Strict check of the financing table. Returns it exactly as read. */
+export function parseFinancing(text: string, asOf: string, symbols: readonly string[], maxBytes = MAX_FINANCING_BYTES): FinancingTable {
+  const v = parseJson(text, 'financing', maxBytes);
+  const o = exactKeys(v, ['source', 'asOf', 'note', 'pairs'], 'financing');
+  if (o.source !== 'broker' && o.source !== 'central-bank') throw new Refusal("financing: source must be 'broker' or 'central-bank'");
+  if (typeof o.asOf !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(o.asOf)) throw new Refusal('financing: asOf must be YYYY-MM-DD');
+  if (o.asOf !== asOf) throw new Refusal(`financing: asOf must be ${asOf}, the UTC date of T`);
+  if (typeof o.note !== 'string') throw new Refusal('financing: note must be text');
+  if (isPlain(o.pairs) && Object.keys(o.pairs).length > MAX_PAIRS) throw new Refusal(`financing pairs: more than ${MAX_PAIRS} pairs`);
+  const pairs = exactKeys(o.pairs, symbols, 'financing pairs');
+  for (const s of symbols) {
+    const r = exactKeys(pairs[s], ['longPipsPerNight', 'shortPipsPerNight'], `financing ${s}`);
+    for (const k of ['longPipsPerNight', 'shortPipsPerNight']) {
+      const x = r[k];
+      if (typeof x !== 'number' || !Number.isFinite(x) || Math.abs(x) > 100) throw new Refusal(`financing ${s}.${k} must be a finite number with absolute value at most 100`);
+    }
+  }
+  return v as FinancingTable;
 }
 
 // ---------------------------------------------------------------- Student t
