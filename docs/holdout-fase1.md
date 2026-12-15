@@ -47,6 +47,165 @@ Brent.
   dus een lage ondergrens die alleen bij duidelijk te weinig handel ingrijpt.
 * Met 102 weken wordt de toets gevoeliger bij 0,15R, maar dan komt het antwoord een jaar later.
 
+## 2. Invoer
+
+Bouwstap R-12B2 controleert drie invoerteksten en maakt daaruit de keuze van een ronde: de acht
+regels en de 200 controles. Dat gebeurt in `chooseRound` (`scripts/holdout/selection.ts`), met de
+kalender van §1. Deze stap **schrijft niets**: geen bestand, geen register en geen record. Hij leest
+ook zelf geen bestanden, geen klok en geen Git; wie hem aanroept, geeft de teksten mee.
+
+### De drie invoerteksten
+
+* **Labstatus**: een kopie van de opgeslagen botstatus (`bot/savedState.ts`). Gelezen worden alleen
+  `version`, `lab.hof`, `lab.stats` (`tested`, `dataVersion`, `dataId`, `settingsId`, `bars`,
+  `lastBar`, `provisional`, `retest`, `dataKind`) en `autopilot` (`config.tf`,
+  `config.maxDeployments` en `blacklist`). `version` moet 1 zijn, `lab.stats.dataKind` moet `real`
+  zijn, `autopilot.config.tf` moet `H1` zijn en `autopilot.config.maxDeployments` moet een geheel
+  getal van 1 tot en met 12 zijn, zoals de bot dat getal inleest. Deze waarden moeten echt in de kopie
+  staan: een ontbrekende waarde wordt geweigerd en nooit aangevuld met een standaardwaarde. Ook de
+  lijst `blacklist` moet er echt staan; een ontbrekende of beschadigde lijst wordt nooit stil leeg
+  gemaakt. De rest van de autopilot moet de eigen controle van de bot (`parseAutopilotState`) doorstaan.
+* **Ontwikkeldata**: `{"source": "...", "datasets": [{"symbol", "pip", "spreadPips", "conv", "candles": [{t,o,h,l,c,v}]}]}`
+  met precies die sleutels, in de volgorde van de lab. `source` moet `history H1 · …`, `live H1 · …`
+  of `files` zijn; een andere tijdschaal of gesimuleerde koersen worden geweigerd. `conv` is precies
+  `{kind:'one'}`, `{kind:'inverse'}` of `{kind:'const', k}` met k eindig en groter dan 0. `pip` is
+  eindig en groter dan 0, `spreadPips` eindig en minstens 0. Elk paar komt één keer voor.
+* **Financiering**: precies `{source:'broker'|'central-bank', asOf:'YYYY-MM-DD', note, pairs:{SYMBOOL:{longPipsPerNight, shortPipsPerNight}}}`.
+  `asOf` moet de UTC-datum van T zijn. `note` is tekst. De paren moeten precies de paren zijn die de lab
+  gebruikt. Elk tarief is een eindig getal met een absolute waarde van hoogstens 100; precies +100 en
+  -100 mogen. Extra of ontbrekende sleutels, lijsten en tekst in plaats van getallen worden geweigerd.
+  De tabel wordt precies zo teruggegeven als hij binnenkwam.
+
+### Strikte JSON en grenzen
+
+* Alle drie de teksten moeten geldige JSON zijn. Een sleutel die twee keer in hetzelfde object staat,
+  wordt geweigerd, op elk niveau. Dat geldt ook als één van de twee anders gespeld is met
+  escapetekens: `longPipsPerNight` waarin de P geschreven is als de JSON-escape backslash-u-0050, is
+  dezelfde sleutel als `longPipsPerNight`. Gewone JSON
+  zou stil de laatste waarde houden.
+* De grootte telt in UTF-8-bytes, niet in tekens. Het middenpunt `·` in de bronlabels van de bot telt
+  dus als twee bytes. Een tekst van precies de grens mag, één byte meer niet:
+
+| Invoer | Grens |
+| --- | --- |
+| Labstatus | 67108864 bytes (64 MiB) |
+| Ontwikkeldata | 268435456 bytes (256 MiB) |
+| Financiering | 1048576 bytes (1 MiB) |
+| Paren | hoogstens 64 datasets in de ontwikkeldata en 64 paren in de financiering |
+
+* Arrays en objecten mogen hoogstens 64 niveaus diep in elkaar zitten. Dat is een interne grens: zo
+  blijft de controle op dubbele sleutels begrensd. Echte invoer is veel minder diep. Er is geen grens
+  op het aantal bars of de lengte van een notitie.
+
+### Controle van de koersen
+
+* Elke bar van elke dataset heeft precies `t, o, h, l, c, v` als eindige getallen, met `v` minstens 0.
+  Dat geldt ook voor lege en korte datasets.
+* Net als `Lab.load` gebruikt de lab alleen reeksen met minstens `minBars` (300) bars. Lege en korte
+  reeksen blijven in de invoer staan, maar tellen niet mee: de bruikbare reeksen, de identiteit, de
+  keuze en de controles zijn hetzelfde als zonder die reeksen.
+* Alleen de bruikbare reeksen krijgen de reekscontrole van de bot (`seriesProblem` op H1): mogelijke
+  prijzen, op het uurrooster, strikt oplopend, zonder prijssprong.
+* Bij de bron `files` komt daar de controle bij die de bot op prijsbestanden doet
+  (`bot/labData.ts`): geen gat langer dan vijf dagen en hoogstens 10% ontbrekende markturen. Die extra
+  controle geldt niet voor `history H1` en `live H1`, want de bot doet haar daar ook niet.
+* Geen enkele bar in geen enkele dataset mag later beginnen dan het laatste uur dat uiterlijk op T
+  gesloten is, ook niet midden in een reeks. Een bar die om T zelf begint, telt dus al als te laat.
+  Elke bruikbare reeks moet eindigen met precies dat uur: de vrijdagbar die om 16:00 New York begint
+  en om 17:00 New York sluit, precies op T. Een reeks die eerder ophoudt, is verouderd en wordt
+  geweigerd.
+* Een tijd die later ligt dan het laatste uur van de laatste ronde die de kalender toelaat (ongeveer
+  honderd jaar na 2027), wordt al bij het inlezen geweigerd, nog vóór de reekscontroles. Zo'n bar zou
+  later toch na T vallen; de vroege weigering houdt de telling van ontbrekende markturen begrensd.
+* Pas daarna wordt `scoreIdentity(dataIdentity(source, bruikbare reeksen), instellingen)` vergeleken
+  met `dataId`, `bars` en `lastBar` in de labstatus. De volledige identiteit bevat de brontekst en
+  wordt alleen binnen het script vergeleken.
+
+### Controle van de ranglijst
+
+De ranglijst wordt in drie stappen gecontroleerd, in de gegeven volgorde. Hij wordt nooit opnieuw
+gesorteerd of hersteld.
+
+1. Per plaats: geen dubbele ids, een strategienaam in de vorm van de lab, een score van de huidige
+   dataversie en data, en een genoom dat bij zijn id past en al in normale vorm staat. Regels van een
+   strategie die deze code niet kent, worden alleen geteld en apart gezet, ook als hun score oud is.
+2. De regels van de bot voor de ranglijst, alleen over bekende strategieën en zonder iets te scoren:
+   * grootte = max(12, 3 × `maxDeployments`), zoals `bot/main.ts` de lab start;
+   * per strategiefamilie hoogstens max(2, ⌈grootte / 3⌉), zoals `Lab.addToHof`;
+   * geen twee regels die volgens `similarSignal` dezelfde gok zijn (tweelingen).
+
+   Precies op de grens mag. Een ranglijst die hier niet aan voldoet, wordt geweigerd om die reden,
+   ook als er daarnaast een verkeerde score in staat. Onbekende regels tellen hier niet mee: de bot
+   zet ze ongewijzigd achter de lijst van de lab.
+3. Per regel: `scoreGenome()` geeft precies de opgeslagen score (het tijdstip telt niet mee), de score
+   en de gemiddelde R in train zijn groter dan 0, de volgorde klopt met `leaderboardOrder` (gelijke
+   regels mogen in elke volgorde staan), en `usableBoard` laat alle regels staan.
+
+### Keuze en controles
+
+* De acht zijn wat `Autopilot.sync()` kiest op een losse explore-autopilot met acht lege plaatsen,
+  met de `blacklist` en de `tested` uit de labstatus. Onder 150 geteste regels kiest de autopilot
+  niets en wordt de ronde geweigerd; bij precies 150 kiest hij wel. Kiest hij geen acht, dan volgt
+  een weigering.
+* De 200 controles zijn de eerste 200 trekkingen van `randomGenome` uit één `Rng` met als seed de
+  UTC-datum van T, met een eindige score die `scoreGenome()` valideert op dezelfde bruikbare reeksen.
+  Na 100000 trekkingen zonder 200 controles volgt een weigering. De financiering heeft geen invloed
+  op de acht of de controles.
+
+### Foutmeldingen
+
+Een weigering is altijd een `Refusal` met een vaste tekst. Die noemt alleen de rol van de invoer, een
+veldnaam uit de code, een plaats (`leaderboard entry k`, `bar k`), een gecontroleerd paar, een aantal
+of grens en de verwachte datum van T. Een melding herhaalt nooit een prijs, een bartijd, een
+percentage ontbrekende bars, een bronlabel (dat een rekeningnummer kan bevatten), een niet
+gecontroleerd id, een onbekende sleutel of een stuk van de invoer. Een JSON-fout heet alleen
+"not valid JSON". Elke soort reeksprobleem heeft één vaste omschrijving.
+
+### Wat gecontroleerd, vertrouwd en genegeerd wordt
+
+Deze lijst is gesloten.
+
+**Gecontroleerd**
+
+* De drie invoerformaten met precies hun sleutels, strikte JSON zonder dubbele sleutels, de
+  bytegrenzen, 64 paren en de interne grens van 64 niveaus.
+* `version` 1 en de controle van de autopilot zoals bij het laden van de bot (`stateProblem` en
+  `parseAutopilotState` in `bot/savedState.ts` en `src/core/autopilot.ts`), `config.tf` `H1`
+  zoals de bot die tijdschaal kiest, `config.maxDeployments` van 1 tot en met 12 zoals `bot/main.ts`
+  het inleest, de opgeslagen `blacklist` en `dataKind` `real` (`Lab.setData`).
+* De stand van de lab: niet voorlopig, geen open hertests, `tested` een geheel getal, `dataVersion`
+  een positief geheel getal en de score-instellingen van de lab (`usableBoard`, `scoreSettings`).
+* De bronsoort, de paargegevens, elke bar van elke dataset, de filtering op `minBars` zoals
+  `Lab.load`, de reekscontrole op de bruikbare reeksen, de extra controle op prijsbestanden zoals
+  `fileDatasets` in `bot/labData.ts`, de grens van de laatste kalenderronde en de grens T op elke
+  bar, de actualiteit van elke bruikbare reeks en de data-identiteit.
+* De ranglijst: ids, strategienamen, dataversie, genomen, grootte, familiegrens en tweelingen zoals
+  `bot/main.ts` en `Lab.addToHof`, de scores via `scoreGenome()`, de ondergrens van de score en de
+  volgorde van `leaderboardOrder`.
+* De keuze via `Autopilot.sync()`, de controles via `randomGenome` en `scoreGenome()`, en de
+  financieringstabel met datum, paren en tarieven.
+
+**Vertrouwd** (niet te controleren vanuit de kopie)
+
+* Dat de kopie ongewijzigd van de bot komt.
+* Dat `tested` klopt, voorbij de vorm die gecontroleerd wordt, en dat de autopilot pas vanaf 150
+  geteste regels kiest.
+* Dat `maxDeployments` niet veranderd is sinds de bot startte.
+* De volgorde van gelijke regels op de ranglijst.
+* Dat de bot die de kopie schreef dezelfde strategieën kent als deze code.
+* Dat de tarieven, de bron en de notitie van de financiering kloppen, voorbij hun vorm.
+
+**Genegeerd**
+
+* `account`, `market`, `equity`, `report`, `mirror` en `savedAt`.
+* `generation`, `bestScore`, `lastImprovement` en `dataLabel` in `lab.stats`.
+* `desc` en `at` van elke regel op de ranglijst.
+* Alle velden van de autopilot behalve `config.tf`, `config.maxDeployments` en `blacklist`; de rest
+  moet wel de controle `parseAutopilotState` doorstaan.
+* Onbekende velden bovenaan de labstatus, die voor andere versies bewaard blijven.
+* Ids op de `blacklist` die op de ranglijst staan: `Autopilot.sync()` slaat ze zelf over.
+* Regels van onbekende strategieën: die worden alleen geteld en apart gezet.
+
 ## 5. Backtest, financiering en rapport
 
 * Eén gedeelde `runBacktest`-configuratie voor de acht en de controles, zoals `genomeR()`. Eerdere
