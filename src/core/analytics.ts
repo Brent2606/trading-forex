@@ -30,11 +30,14 @@ export function currencyStrength(
   return out;
 }
 
-/** Log returns of closes keyed by bar time. */
-function returnsByTime(s: readonly Candle[], lookback: number): Map<number, number> {
-  const m = new Map<number, number>();
+/**
+ * Close-to-close log returns of the series' last `lookback` bars, keyed by the exact interval
+ * they cover: `${previous bar time}:${current bar time}`.
+ */
+function returnsByTime(s: readonly Candle[], lookback: number): Map<string, number> {
+  const m = new Map<string, number>();
   const start = Math.max(1, s.length - lookback);
-  for (let i = start; i < s.length; i++) m.set(s[i].t, Math.log(s[i].c / s[i - 1].c));
+  for (let i = start; i < s.length; i++) m.set(`${s[i - 1].t}:${s[i].t}`, Math.log(s[i].c / s[i - 1].c));
   return m;
 }
 
@@ -63,7 +66,10 @@ export function pearson(a: readonly number[], b: readonly number[]): number {
   return va === 0 || vb === 0 ? NaN : cov / Math.sqrt(va * vb);
 }
 
-/** Correlation matrix of bar returns, aligned on bar time. */
+/**
+ * Correlation matrix of bar returns. Each series is windowed independently; two returns are
+ * paired only when both their previous and current bar times match exactly (same interval).
+ */
 export function correlationMatrix(
   symbols: readonly string[],
   series: (symbol: string) => readonly Candle[],
@@ -75,8 +81,8 @@ export function correlationMatrix(
       if (i === j) return 1;
       const a: number[] = [];
       const b: number[] = [];
-      for (const [t, r] of rets[i]) {
-        const o = rets[j].get(t);
+      for (const [interval, r] of rets[i]) {
+        const o = rets[j].get(interval);
         if (o !== undefined) {
           a.push(r);
           b.push(o);
