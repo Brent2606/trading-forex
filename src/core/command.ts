@@ -87,11 +87,13 @@ export function parseCommand(input: string): Command {
     case 'cls':
       return { kind: 'clear' };
     case 'flatten':
+      if (tokens.length !== 0) return err('flatten takes no arguments; use "close <target>" to close one target');
       return { kind: 'close', target: 'all' };
     case 'close':
     case 'x': {
       const a = tokens[0];
       if (!a) return err('close what? e.g. "close all", "close 1004", "close eurusd"');
+      if (tokens.length !== 1) return err(`${head} takes exactly one target, e.g. "close all", "close 1004", "close eurusd"`);
       if (a === 'all') return { kind: 'close', target: 'all' };
       if (a === 'winners' || a === 'profit' || a === 'profits') return { kind: 'close', target: 'winners' };
       if (a === 'losers' || a === 'loss' || a === 'losses') return { kind: 'close', target: 'losers' };
@@ -103,12 +105,14 @@ export function parseCommand(input: string): Command {
     }
     case 'be':
     case 'breakeven': {
+      if (tokens.length > 1) return err(`${head} takes exactly one target: be <position id> or be all`);
       const a = tokens[0]?.replace(/^#/, '');
       if (a === 'all') return { kind: 'breakeven', target: 'all' };
       if (a && /^\d+$/.test(a)) return { kind: 'breakeven', target: { id: Number(a) } };
       return err('be <position id> or be all');
     }
     case 'cancel': {
+      if (tokens.length > 1) return err('cancel takes exactly one target: cancel <order id> or cancel all');
       const a = tokens[0]?.replace(/^#/, '');
       if (a === 'all') return { kind: 'cancel', target: 'all' };
       if (a && /^\d+$/.test(a)) return { kind: 'cancel', target: { id: Number(a) } };
@@ -116,6 +120,7 @@ export function parseCommand(input: string): Command {
     }
     case 'rev':
     case 'reverse': {
+      if (tokens.length > 1) return err(`${head} takes exactly one position id: rev <position id>`);
       const a = tokens[0]?.replace(/^#/, '');
       if (a && /^\d+$/.test(a)) return { kind: 'reverse', id: Number(a) };
       return err('rev <position id>');
