@@ -1,0 +1,559 @@
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { settingsIdentity } from '../src/core/dataId';
+import { genomeId, randomGenome } from '../src/core/genome';
+import { DEFAULT_LAB, scoreSettings } from '../src/core/lab';
+import { Rng } from '../src/core/rng';
+import { SCORE_RULES } from '../src/core/scoreSettings';
+import { HOUR, nyOffsetMs } from '../src/core/time';
+import { builtGit, type GitState } from '../scripts/holdout/git';
+import { calendar, DEFAULT_T, GROUP_T, holmThresholds, MAX_DRAWS, REQUIREMENTS, seal, sha256, TEST_COSTS, unseal, weekOf, ZERO_LINK } from '../scripts/holdout/protocol';
+import { checkHead, FORMAT, markerFile, readChain, recordFile, resultFile, writeExclusive, type Mode, type RoundRecord } from '../scripts/holdout/registry';
+import { runTest, verifyBeforeTest, type TestDeps } from '../scripts/holdout/test';
+
+const dirs: string[] = [];
+const fresh = () => {
+  const d = mkdtempSync(join(tmpdir(), 'holdout-reg-'));
+  dirs.push(d);
+  return d;
+};
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+const COMMIT = 'c'.repeat(40);
+const rng = new Rng(11);
+const rules = (n: number) => Array.from({ length: n }, () => {
+  const genome = randomGenome(rng);
+  return { id: genomeId(genome), genome };
+});
+const EIGHT = rules(8);
+const CONTROLS = { seed: 20270115, draws: 999, rules: rules(200) };
+
+/** A complete record body as record.ts writes it (selection tested in holdoutRecord.test.ts). */
+function body(round: number, previous: string, weekShift: number, mode: Mode = 'echt', over: Partial<RoundRecord> = {}): Record<string, unknown> {
+  const cal = calendar(weekShift);
+  const settings = scoreSettings(DEFAULT_LAB);
+  const r: Omit<RoundRecord, 'sha256'> = {
+    format: FORMAT,
+    mode,
+    round,
+    selection: 'selectie-1',
+    explore: true,
+    previousSha256: previous,
+    gitCommit: COMMIT,
+    scoreRules: SCORE_RULES,
+    settingsId: settingsIdentity(settings),
+    settings: { ...settings },
+    sourceKind: 'history H1',
+    data: { pairs: 1, bars: 3000, lastBar: cal.T - HOUR, hash: 'e'.repeat(64), commitment: 'd'.repeat(64) },
+    tested: 500,
+    timeframe: 'H1',
+    pairs: [{ symbol: 'EURUSD', pip: 0.0001, spreadPips: 1, conv: { kind: 'one' } }],
+    costs: { ...TEST_COSTS },
+    financing: { source: 'broker', asOf: cal.asOf, note: '', pairs: { EURUSD: { longPipsPerNight: 1, shortPipsPerNight: -1 } } },
+    decision: { requirements: [...REQUIREMENTS], weeks: 50, alpha: '0.0125', microPerR: 1e6, minTrades: 500, neweyWestLag: 4, baseGroupT: '2.313', groupT: GROUP_T, holmT: holmThresholds() },
+    dates: { weekShift, T: cal.T, start: cal.start, end: cal.end, TIso: new Date(cal.T).toISOString(), startIso: new Date(cal.start).toISOString(), endIso: new Date(cal.end).toISOString(), weeks: cal.weeks },
+    budget: { roundBp: mode === 'echt' ? 125 : 0, totalBp: 500, usedBeforeBp: mode === 'echt' ? (round - 1) * 125 : 0 },
+    eight: EIGHT,
+    controls: { ...CONTROLS, seed: cal.seed },
+    excluded: 0,
+    ...over,
+  };
+  return r as unknown as Record<string, unknown>;
+}
+
+/** A sealed consumption marker as runTest writes it. */
+const marker = (round: number, record: string, mode: Mode = 'echt') => seal({ kind: 'verbruikt', format: FORMAT, round, mode, record, at: 0 });
+
+/** Writes rounds 1..n, one year apart, each tested (consumed) except the last when `open`. */
+function chainOf(dir: string, n: number, open = true, mode: Mode = 'echt'): string[] {
+  let link = ZERO_LINK;
+  const files: string[] = [];
+  for (let k = 1; k <= n; k++) {
+    const text = seal(body(k, link, 53 * (k - 1), mode));
+    writeFileSync(join(dir, recordFile(k)), text);
+    if (k < n || !open) writeFileSync(join(dir, markerFile(k)), marker(k, sha256(text), mode));
+    link = sha256(text);
+    files.push(text);
+  }
+  return files;
+}
+
+describe('calendar', () => {
+  it('has the default dates in New York time', () => {
+    const c = calendar();
+    expect(new Date(c.T).toISOString()).toBe('2027-01-15T22:00:00.000Z');
+    expect(new Date(c.start).toISOString()).toBe('2027-01-31T22:00:00.000Z');
+    expect(new Date(c.end).toISOString()).toBe('2028-01-14T22:00:00.000Z');
+    expect(c.weeks.length).toBe(51);
+    expect(c.seed).toBe(20270115);
+    expect(c.asOf).toBe('2027-01-15');
+    expect(DEFAULT_T).toBe(c.T);
+  });
+  it('crosses both DST changes at 17:00 New York', () => {
+    const c = calendar();
+    for (const w of c.weeks.slice(0, 50)) {
+      const local = new Date(w + nyOffsetMs(w));
+      expect([local.getUTCDay(), local.getUTCHours()]).toEqual([0, 17]);
+    }
+    // March 2027 (EDT, 21:00 UTC) and November 2027 (EST, 22:00 UTC).
+    expect(c.weeks.some((w) => new Date(w).getUTCHours() === 21)).toBe(true);
+    const nov = c.weeks.find((w) => new Date(w).toISOString().startsWith('2027-11-07'));
+    expect(new Date(nov!).toISOString()).toBe('2027-11-07T22:00:00.000Z');
+    const mar = c.weeks.find((w) => new Date(w).toISOString().startsWith('2027-03-14'));
+    expect(new Date(mar!).toISOString()).toBe('2027-03-14T21:00:00.000Z');
+  });
+  it('shifts by whole local weeks only, also into summer time', () => {
+    const s = calendar(10);
+    expect(new Date(s.T).toISOString()).toBe('2027-03-26T21:00:00.000Z');
+    expect(s.seed).toBe(20270326);
+    expect(calendar(-1).asOf).toBe('2027-01-08');
+    expect(() => calendar(0.5)).toThrow();
+  });
+  it('places the week boundaries exactly', () => {
+    const c = calendar();
+    expect(weekOf(c, c.start - 1)).toBe(-1);
+    expect(weekOf(c, c.start)).toBe(0);
+    expect(weekOf(c, c.weeks[1] - HOUR)).toBe(0);
+    expect(weekOf(c, c.weeks[1])).toBe(1);
+    expect(weekOf(c, c.end - HOUR)).toBe(49);
+    expect(weekOf(c, c.end)).toBe(-1);
+  });
+});
+
+describe('sealed files', () => {
+  it('reject edits, re-serialization and a wrong digest', () => {
+    const text = seal({ a: 1, b: 'x' });
+    expect(unseal(text)).toMatchObject({ a: 1, b: 'x' });
+    expect(() => unseal(text.replace('"x"', '"y"'))).toThrow(/SHA-256/);
+    expect(() => unseal(JSON.stringify(JSON.parse(text), null, 1))).toThrow(/canonical/);
+    expect(() => unseal(text.trimEnd())).toThrow(/canonical/);
+  });
+  it('never overwrite', () => {
+    const d = fresh();
+    writeExclusive(join(d, 'f'), 'a');
+    expect(() => writeExclusive(join(d, 'f'), 'b')).toThrow();
+    expect(readFileSync(join(d, 'f'), 'utf8')).toBe('a');
+  });
+});
+
+describe('register chain', () => {
+  it('accepts a sound chain of four and its links', () => {
+    const d = fresh();
+    chainOf(d, 4);
+    const c = readChain(d, 'echt');
+    expect(c.map((e) => e.record.round)).toEqual([1, 2, 3, 4]);
+    expect(c.map((e) => e.record.budget.usedBeforeBp)).toEqual([0, 125, 250, 375]);
+  });
+  it('detects edited, rehashed, missing and swapped records', () => {
+    const d = fresh();
+    const files = chainOf(d, 3);
+    writeFileSync(join(d, recordFile(2)), files[1].replace('"tested":500', '"tested":501'));
+    expect(() => readChain(d, 'echt')).toThrow(/round 2.*SHA-256/);
+    // Rehashed: the record seals again, but round 3 no longer links to it.
+    const re = JSON.parse(files[1]);
+    delete re.sha256;
+    re.tested = 501;
+    writeFileSync(join(d, recordFile(2)), seal(re));
+    expect(() => readChain(d, 'echt')).toThrow(/round 3 does not link/);
+    writeFileSync(join(d, recordFile(2)), files[1]);
+    renameSync(join(d, recordFile(2)), join(d, 'elders'));
+    expect(() => readChain(d, 'echt')).toThrow(/round 2 is missing/);
+    renameSync(join(d, 'elders'), join(d, recordFile(2)));
+    renameSync(join(d, recordFile(1)), join(d, 'tmp'));
+    renameSync(join(d, recordFile(2)), join(d, recordFile(1)));
+    renameSync(join(d, 'tmp'), join(d, recordFile(2)));
+    expect(() => readChain(d, 'echt')).toThrow(/holds round/);
+  });
+  it('detects a changed last record only against the published digest', () => {
+    const d = fresh();
+    const [text] = chainOf(d, 1);
+    const re = JSON.parse(text);
+    delete re.sha256;
+    re.tested = 900;
+    writeFileSync(join(d, recordFile(1)), seal(re));
+    expect(readChain(d, 'echt')).toHaveLength(1);
+    const deps: TestDeps = { now: () => calendar().end, git: () => ({ commit: COMMIT, clean: true }), registerDir: d, mode: 'echt', round: 1, anchor: sha256(text), testData: () => '' };
+    expect(() => verifyBeforeTest(deps)).toThrow(/published/);
+  });
+  it('refuses overlap, a fifth round, wrong budget, open rounds and stray files', () => {
+    const d = fresh();
+    writeFileSync(join(d, recordFile(1)), seal(body(1, ZERO_LINK, 0)));
+    writeFileSync(join(d, markerFile(1)), marker(1, sha256(readFileSync(join(d, recordFile(1)), 'utf8'))));
+    writeFileSync(join(d, recordFile(2)), seal(body(2, sha256(readFileSync(join(d, recordFile(1)), 'utf8')), 30)));
+    expect(() => readChain(d, 'echt')).toThrow(/overlaps/);
+    const e = fresh();
+    chainOf(e, 4, false);
+    writeFileSync(join(e, recordFile(5)), 'x');
+    expect(() => readChain(e, 'echt')).toThrow(/more than 4/);
+    const f = fresh();
+    writeFileSync(join(f, recordFile(1)), seal(body(1, ZERO_LINK, 0, 'echt', { budget: { roundBp: 125, totalBp: 500, usedBeforeBp: 125 } })));
+    expect(() => readChain(f, 'echt')).toThrow(/budget/);
+    const g = fresh();
+    chainOf(g, 2);
+    rmSync(join(g, markerFile(1)));
+    expect(() => readChain(g, 'echt')).toThrow(/never tested/);
+    const h = fresh();
+    chainOf(h, 1);
+    writeFileSync(join(h, resultFile(1)), 'x');
+    expect(() => readChain(h, 'echt')).toThrow(/without its consumption/);
+    writeFileSync(join(h, 'ronde-1.kopie'), 'x');
+    expect(() => readChain(h, 'echt')).toThrow(/unknown file/);
+  });
+  it('keeps rehearsal records out of a real register and the other way round', () => {
+    const d = fresh();
+    chainOf(d, 1, true, 'repetitie');
+    expect(() => readChain(d, 'echt')).toThrow(/repetitie/);
+    expect(readChain(d, 'repetitie')[0].record.budget.roundBp).toBe(0);
+    const e = fresh();
+    chainOf(e, 1);
+    expect(() => readChain(e, 'repetitie')).toThrow(/not a rehearsal/);
+  });
+});
+
+describe('the one-time test', () => {
+  function setup(over: Partial<RoundRecord> = {}) {
+    const d = fresh();
+    const text = seal(body(1, ZERO_LINK, 0, 'echt', over));
+    writeFileSync(join(d, recordFile(1)), text);
+    const deps: TestDeps = { now: () => calendar().end, git: () => ({ commit: COMMIT, clean: true }), registerDir: d, mode: 'echt', round: 1, anchor: sha256(text), testData: () => 'not json' };
+    return { d, deps };
+  }
+  it('refuses before the end, dirty or other code, and a rehearsal marker', () => {
+    const { d, deps } = setup();
+    expect(() => verifyBeforeTest({ ...deps, now: () => calendar().end - 1 })).toThrow(/too early/);
+    expect(() => verifyBeforeTest({ ...deps, git: () => ({ commit: COMMIT, clean: false }) })).toThrow(/uncommitted/);
+    expect(() => verifyBeforeTest({ ...deps, git: () => ({ commit: 'd'.repeat(40), clean: true }) })).toThrow(/HEAD/);
+    expect(() => verifyBeforeTest({ ...deps, round: 2 })).toThrow(/no record/);
+    expect(() => verifyBeforeTest({ ...deps, mode: 'repetitie' })).toThrow(/not a rehearsal/);
+    expect(readdirSync(d)).toEqual([recordFile(1)]);
+  });
+  it('refuses any change in the frozen rules, ids, SCORE_RULES or settings', () => {
+    const changedGenome = EIGHT.map((e, k) => (k === 3 ? { ...e, genome: { ...e.genome, slAtr: e.genome.slAtr + 0.5 } } : e));
+    for (const [over, why] of [
+      [{ scoreRules: 'neonfx-rules-0' }, /SCORE_RULES/],
+      [{ settingsId: 'other' }, /score settings/],
+      [{ settings: { ...scoreSettings(DEFAULT_LAB), minSqn: 9 } }, /score settings/],
+      [{ eight: changedGenome }, /no longer means/],
+      [{ eight: EIGHT.slice(0, 7) }, /eight/],
+      [{ costs: { ...TEST_COSTS, allowShort: false } }, /costs/],
+      [{ decision: { ...body(1, ZERO_LINK, 0).decision as RoundRecord['decision'], groupT: '2.000' } }, /thresholds/],
+    ] as [Partial<RoundRecord>, RegExp][]) {
+      const { deps } = setup(over);
+      expect(() => verifyBeforeTest(deps)).toThrow(why);
+    }
+    // An unverified id is never repeated: the error names the rule's place.
+    const { deps } = setup({ eight: EIGHT.map((e, k) => (k === 5 ? { ...e, id: 'ACC98765432' } : e)) });
+    expect(() => verifyBeforeTest(deps)).toThrow(/^register: round 1 eight: rule 5 no longer means the same/);
+    expect(() => verifyBeforeTest(deps)).not.toThrow(/98765432/);
+  });
+  it('consumes the one look first, then refuses every further attempt', () => {
+    const { d, deps } = setup();
+    const r = runTest(deps);
+    expect(r.outcome).toBe('ongeldig');
+    expect(existsSync(join(d, markerFile(1)))).toBe(true);
+    expect(unseal(readFileSync(join(d, resultFile(1)), 'utf8')).outcome).toBe('ongeldig');
+    expect(() => runTest(deps)).toThrow(/tested already/);
+    // A racing attempt that passed the checks still cannot create the marker.
+    expect(() => writeExclusive(join(d, markerFile(1)), 'x')).toThrow();
+    // The register stays valid and the round's window and budget are used up.
+    expect(readChain(d, 'echt')[0]).toMatchObject({ consumed: true, result: true });
+  });
+  it('reports a round with missing prices as not assessable, consumed, with every table', () => {
+    const { d, deps } = setup();
+    const r = runTest({ ...deps, testData: () => '{"pairs":{}}' });
+    expect(r).toMatchObject({ outcome: 'niet te beoordelen', problems: ['EURUSD: no prices'] });
+    const t = r.tables!;
+    expect(t.rules).toHaveLength(208);
+    expect(t.rules.every((x) => x.vast.trades === 0 && x.variabel.trades === 0 && x.verschil.usd === 0)).toBe(true);
+    expect(t.weekly.vast).toHaveLength(50);
+    expect(t.weeklyControls.variabel).toHaveLength(50);
+    expect(t.controls.vast.trades.median).toBe(0);
+    expect(t.decision!.variants.vast.assess).toEqual({ eightFloor: false, controlsFloor: false, complete: false });
+    expect(Object.keys(t.financing)).toEqual(['vast', 'variabel', 'vast-dubbel', 'variabel-dubbel']);
+    expect(readChain(d, 'echt')[0]).toMatchObject({ consumed: true, result: true });
+    expect(unseal(readFileSync(join(d, resultFile(1)), 'utf8')).outcome).toBe('niet te beoordelen');
+  });
+  it('treats an empty list of bars as missing prices, like an absent or partly supplied pair; malformed bars stay invalid', () => {
+    const start = calendar().start;
+    const bar = (t: number) => ({ t, o: 1.1, h: 1.1, l: 1.1, c: 1.1, v: 0 });
+    for (const [prices, outcome, problem] of [
+      ['{"pairs":{}}', 'niet te beoordelen', /^EURUSD: no prices$/],
+      ['{"pairs":{"EURUSD":[]}}', 'niet te beoordelen', /^EURUSD: no prices$/],
+      [JSON.stringify({ pairs: { EURUSD: [bar(start), bar(start + HOUR)] } }), 'niet te beoordelen', /^EURUSD: /],
+      ['{"pairs":{"EURUSD":[{"t":1}]}}', 'ongeldig', /^test prices: EURUSD bar must have exactly the keys/],
+      ['{"pairs":{"EURUSD":{}}}', 'ongeldig', /^test prices: EURUSD: bars must be a list$/],
+    ] as [string, string, RegExp][]) {
+      const { d, deps } = setup();
+      const r = runTest({ ...deps, testData: () => prices });
+      expect(r.outcome, prices).toBe(outcome);
+      expect(r.problems).toHaveLength(1);
+      expect(r.problems[0]).toMatch(problem);
+      expect(readChain(d, 'echt')[0]).toMatchObject({ consumed: true, result: true });
+      expect(() => runTest({ ...deps, testData: () => prices })).toThrow(/tested already/);
+      if (outcome === 'ongeldig') expect(r.tables).toBeUndefined();
+      else {
+        expect(r.tables!.rules).toHaveLength(208);
+        expect(r.tables!.weekly.vast).toHaveLength(50);
+        expect(r.tables!.decision!.variants.variabel.assess.complete).toBe(false);
+      }
+    }
+  });
+
+  it('keeps all eight and 200 frozen rules whatever the leaderboard does later', () => {
+    const { deps } = setup();
+    const r = verifyBeforeTest(deps);
+    expect(r.eight.map((e) => e.id)).toEqual(EIGHT.map((e) => e.id));
+    expect(r.controls.rules).toHaveLength(200);
+    expect(MAX_DRAWS).toBe(100_000);
+  });
+});
+
+describe('sealed markers, published history, complete records and durable writes', () => {
+  it('refuses false, empty, swapped or foreign markers and results', () => {
+    const files = (() => {
+      const d = fresh();
+      return { d, texts: chainOf(d, 2) };
+    })();
+    const { d, texts } = files;
+    const good = readFileSync(join(d, markerFile(1)), 'utf8');
+    for (const bad of ['x', '', marker(2, sha256(texts[0])), marker(1, sha256(texts[1])), marker(1, sha256(texts[0]), 'repetitie'), seal({ kind: 'uitslag', format: FORMAT, round: 1, mode: 'echt', record: sha256(texts[0]) })]) {
+      writeFileSync(join(d, markerFile(1)), bad);
+      expect(() => readChain(d, 'echt'), bad).toThrow(/ronde-1.verbruikt (is damaged|belongs to another)/);
+    }
+    writeFileSync(join(d, markerFile(1)), good);
+    expect(readChain(d, 'echt')).toHaveLength(2);
+    writeFileSync(join(d, resultFile(1)), good); // a marker copied over as a result
+    expect(() => readChain(d, 'echt')).toThrow(/uitslag.json belongs to another/);
+  });
+
+  it('extends only the published history: no altered last record, missing suffix or budget reset', () => {
+    const d = fresh();
+    const texts = chainOf(d, 2);
+    const head = { round: 2, sha256: sha256(texts[1]) };
+    expect(() => checkHead(readChain(d, 'echt'), head)).not.toThrow();
+    // A locally rehashed last record still chains, but differs from the published digest.
+    const re = JSON.parse(texts[1]);
+    delete re.sha256;
+    re.tested = 777;
+    writeFileSync(join(d, recordFile(2)), seal(re));
+    expect(() => checkHead(readChain(d, 'echt'), head)).toThrow(/round 2 differs from the published one/);
+    writeFileSync(join(d, recordFile(2)), texts[1]);
+    // Round 2 (and its marker) gone: the published history says 2.
+    rmSync(join(d, recordFile(2)));
+    expect(existsSync(join(d, markerFile(2)))).toBe(false);
+    expect(() => checkHead(readChain(d, 'echt'), head)).toThrow(/holds 1 rounds, the published history 2/);
+    // A deleted register would offer four fresh rounds: refused against the published head.
+    expect(() => checkHead(readChain(join(d, 'gone'), 'echt'), head)).toThrow(/holds 0 rounds/);
+    expect(() => checkHead(readChain(d, 'echt'), { round: 0 })).toThrow(/holds 1 rounds, the published history 0/);
+    expect(() => checkHead([], { round: 0 })).not.toThrow();
+  });
+
+  it('refuses incomplete or changed decision rules, selection invariants, dates, financing and encodings, without a marker', () => {
+    const dec = body(1, ZERO_LINK, 0).decision as RoundRecord['decision'];
+    const base = body(1, ZERO_LINK, 0) as unknown as RoundRecord;
+    const cases: [Record<string, unknown>, RegExp][] = [
+      [{ decision: { ...dec, requirements: [] } }, /decision rules/],
+      [{ decision: { ...dec, minTrades: 400 } }, /decision rules/],
+      [{ decision: { ...dec, neweyWestLag: 3 } }, /decision rules/],
+      [{ decision: { ...dec, alpha: '0.05' } }, /decision rules/],
+      [{ decision: { ...dec, microPerR: 1000 } }, /decision rules/],
+      [{ decision: { ...dec, baseGroupT: '2.000' } }, /decision rules/],
+      [{ decision: { ...dec, extra: 1 } }, /exactly the keys/],
+      [{ selection: 'selectie-2' }, /selectie-1/],
+      [{ explore: false }, /explore/],
+      [{ timeframe: 'M15' }, /H1/],
+      [{ controls: { ...CONTROLS, seed: 20270116 } }, /control seed/],
+      [{ controls: { ...CONTROLS, draws: MAX_DRAWS + 1 } }, /draw count/],
+      [{ controls: { ...CONTROLS, draws: 199 } }, /draw count/],
+      [{ dates: { ...base.dates, TIso: '' } }, /dates other/],
+      [{ financing: { ...base.financing, extra: 1 } }, /financing/],
+      [{ financing: { ...base.financing, asOf: '2027-01-14' } }, /financing/],
+      [{ pairs: [{ ...base.pairs[0], conv: { kind: 'one', x: 1 } }] }, /conv/],
+      [{ sourceKind: 'live H1 · ICM 123' }, /source kind/],
+      [{ tested: 149 }, /tested/],
+      [{ eight: [...EIGHT.slice(0, 7), EIGHT[0]] }, /twice/],
+      [{ extra: 1 }, /exactly the keys/],
+    ];
+    for (const [over, why] of cases) {
+      const d = fresh();
+      const text = seal({ ...base, ...over } as unknown as Record<string, unknown>);
+      writeFileSync(join(d, recordFile(1)), text);
+      const deps: TestDeps = { now: () => calendar().end, git: () => ({ commit: COMMIT, clean: true }), registerDir: d, mode: 'echt', round: 1, anchor: sha256(text), testData: () => '' };
+      expect(() => runTest(deps), JSON.stringify(over)).toThrow(why);
+      expect(readdirSync(d)).toEqual([recordFile(1)]);
+    }
+    // Exact bytes: a byte order mark or invalid UTF-8 is refused, the hash is over the raw bytes.
+    const text = seal(base as unknown as Record<string, unknown>);
+    const d = fresh();
+    writeFileSync(join(d, recordFile(1)), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(text)]));
+    expect(() => readChain(d, 'echt')).toThrow(/not valid JSON|canonical/);
+    writeFileSync(join(d, recordFile(1)), Buffer.concat([Buffer.from(text.slice(0, 10)), Buffer.from([0xff]), Buffer.from(text.slice(10))]));
+    expect(() => readChain(d, 'echt')).toThrow(/UTF-8/);
+  });
+
+  it('writes every byte through short writes and stays used after a failed marker or result write', () => {
+    const d = fresh();
+    const text = 'é'.repeat(5000);
+    let calls = 0;
+    writeExclusive(join(d, 'short'), text, (fd, buf, off, len) => (calls++, writeSync(fd, buf as Uint8Array, off as number, Math.min(len as number, 7))));
+    expect(readFileSync(join(d, 'short'), 'utf8')).toBe(text);
+    expect(calls).toBeGreaterThan(1000);
+    expect(() => writeExclusive(join(d, 'zero'), 'abc', () => 0)).toThrow(/could not write/);
+    // An interrupted marker: the file exists partially; the round can never be tested again.
+    const r = fresh();
+    const rec = seal(body(1, ZERO_LINK, 0));
+    writeFileSync(join(r, recordFile(1)), rec);
+    const deps: TestDeps = { now: () => calendar().end, git: () => ({ commit: COMMIT, clean: true }), registerDir: r, mode: 'echt', round: 1, anchor: sha256(rec), testData: () => '{}' };
+    const half: TestDeps['write'] = (p, t) => writeExclusive(p, t, (fd, buf, off) => {
+      writeSync(fd, buf as Uint8Array, off as number, 10);
+      throw new Error('disk full');
+    });
+    expect(() => runTest({ ...deps, write: half })).toThrow(/disk full/);
+    expect(() => readChain(r, 'echt')).toThrow(/verbruikt is damaged/);
+    expect(() => runTest(deps)).toThrow(/damaged/);
+    // A failed result write: the marker is there, nothing can be computed a second time.
+    const s = fresh();
+    writeFileSync(join(s, recordFile(1)), rec);
+    let n = 0;
+    const failResult: TestDeps['write'] = (p, t) => {
+      if (n++ === 1) throw new Error('result write failed');
+      writeExclusive(p, t);
+    };
+    expect(() => runTest({ ...deps, registerDir: s, write: failResult })).toThrow(/result write failed/);
+    expect(readChain(s, 'echt')[0]).toMatchObject({ consumed: true, result: false });
+    expect(() => runTest({ ...deps, registerDir: s })).toThrow(/tested already/);
+  });
+
+  it('keeps no account text or parser fragments in results', () => {
+    const d = fresh();
+    const rec = seal(body(1, ZERO_LINK, 0));
+    writeFileSync(join(d, recordFile(1)), rec);
+    const res = runTest({ now: () => calendar().end, git: () => ({ commit: COMMIT, clean: true }), registerDir: d, mode: 'echt', round: 1, anchor: sha256(rec), testData: () => '{"pairs": SENTINEL 98765432' });
+    expect(res).toMatchObject({ outcome: 'ongeldig', problems: ['test prices: not valid JSON'] });
+    expect(readFileSync(join(d, resultFile(1)), 'utf8')).not.toMatch(/SENTINEL|98765432/);
+  });
+});
+
+describe('the built commands (Vite SSR bundles)', () => {
+  it('the command entry modules run nothing when imported: no output, no exit status, no files', async () => {
+    const log = vi.spyOn(console, 'log');
+    const err = vi.spyOn(console, 'error');
+    const code = process.exitCode;
+    const argv = process.argv;
+    // Arguments every command would act on if it ran: a rehearsal seed, a measurement, a register.
+    const d = fresh();
+    process.argv = [argv[0], argv[1], join(d, 'reg'), '1', 'a'.repeat(64), join(d, 'p.json')];
+    try {
+      const mods = [await import('../scripts/holdout/power-cli'), await import('../scripts/holdout/record-cli'), await import('../scripts/holdout/rehearsal-cli'), await import('../scripts/holdout/test-cli')];
+      for (const m of mods) expect(typeof m.main).toBe('function');
+    } finally {
+      process.argv = argv;
+    }
+    expect(log).not.toHaveBeenCalled();
+    expect(err).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(code);
+    expect(readdirSync(d)).toEqual([]);
+    log.mockRestore();
+    err.mockRestore();
+  });
+
+  const run = (bundle: string, args: string[]) => spawnSync(process.execPath, [bundle, ...args], { encoding: 'utf8', cwd: join(__dirname, '..') });
+  it('start only their own command, refuse code built from another commit, and keep the rehearsal away from record and test', async () => {
+    const { buildCommand } = (await import('../scripts/holdout/run.mjs' as string)) as { buildCommand: (c: string, out: string, s: GitState) => Promise<string> };
+    const out = fresh();
+    const other = { commit: 'b'.repeat(40), clean: true };
+    const test = await buildCommand('test', join(out, 't'), other);
+    const record = await buildCommand('record', join(out, 'r'), other);
+    const rehearsal = await buildCommand('rehearsal', join(out, 'h'), other);
+    const t0 = run(test, []);
+    expect(t0.status).toBe(1);
+    expect(t0.stderr).toMatch(/^refused: usage: test/);
+    expect(t0.stderr + t0.stdout).not.toMatch(/lab status|usage: record/);
+    const r0 = run(record, []);
+    expect(r0.status).toBe(1);
+    expect(r0.stderr).toMatch(/^refused: usage: record/);
+    expect(r0.stderr + r0.stdout).not.toMatch(/usage: test/);
+    const h = readFileSync(rehearsal, 'utf8');
+    expect(h).not.toMatch(/usage: record|usage: test|process\.argv\[[13]\]|__HOLDOUT_BUILD__|run\.mjs/);
+    expect(run(rehearsal, ['x', 'y']).status).toBe(1);
+    // A bundle built from another commit, started in the right checkout: refused before the look.
+    const reg = fresh();
+    const rec = seal(body(1, ZERO_LINK, 0));
+    writeFileSync(join(reg, recordFile(1)), rec);
+    writeFileSync(join(reg, 'prices.json'), '{"pairs":{}}');
+    const stale = run(test, [reg, '1', sha256(rec), join(reg, 'prices.json')]);
+    expect(stale.status).toBe(1);
+    expect(stale.stderr).toMatch(/HEAD is not the recorded commit/);
+    expect(readdirSync(reg).sort()).toEqual(['prices.json', recordFile(1)]);
+    // Code that the launcher did not build has no Git state at all.
+    expect(() => builtGit()).toThrow(/not built by scripts\/holdout\/run.mjs/);
+  }, 40_000);
+});
+
+/**
+ * A reference to the holdout scripts, register or results: as one path, as separate path parts
+ * (join/resolve('research', 'holdout')), or as a round file name built from pieces ('ronde-' + n).
+ * Generic holdout words (the lab's holdout split, 'holdout' alone) are not references.
+ */
+const q = `['"\`]`;
+const HOLDOUT_REF = new RegExp(
+  [
+    String.raw`(scripts|research)[\\/]+holdout\b`,
+    String.raw`${q}(scripts|research)${q}\s*,\s*${q}holdout\b`,
+    String.raw`${q}(scripts|research)[\\/]*${q}\s*\+\s*${q}[\\/]*holdout\b`,
+    String.raw`${q}ronde-`,
+    String.raw`ronde-(\d|\$\{)`,
+    String.raw`\.verbruikt\b`,
+    String.raw`uitslag\.json`,
+  ].join('|'),
+);
+const refersToHoldout = (source: string) => HOLDOUT_REF.test(source);
+
+describe('isolation from the bot', () => {
+  it('the scan recognizes joined, resolved and concatenated register paths, not generic holdout words', () => {
+    for (const s of [
+      "import { recordRound } from '../../scripts/holdout/record';",
+      "readFileSync(join('research', 'holdout', 'ronde-' + n + '.json'))",
+      'readdirSync(join("research", "holdout"))',
+      'readdirSync(resolve(root, `research`,  `holdout`))',
+      "const dir = path.resolve('research' + '/holdout');",
+      "readFileSync(`research/holdout/ronde-${n}.json`)",
+      "existsSync(join(dir, 'ronde-3.verbruikt'))",
+      "readFileSync(join(dir, name + '.verbruikt'))",
+      "readFileSync(join(dir, 'ronde-1.uitslag.json'))",
+      "import('..\\\\..\\\\scripts\\\\holdout\\\\test')",
+    ])
+      expect(refersToHoldout(s), s).toBe(true);
+    for (const s of [
+      'robust: strategies that also passed the holdout first',
+      "const split = { train: 0.6, val: 0.2, holdout: 0.2 };",
+      "log('holdout-tested rules', e.hold.meanR)",
+      "join('research', 'labcheck.ts')",
+      "const scripts = 'holdouts are tested in research';",
+      "const ronde = 3; // ronde",
+    ])
+      expect(refersToHoldout(s), s).toBe(false);
+  });
+
+  it('nothing under src/ or bot/ imports the holdout scripts or reads their register or results', () => {
+    const root = join(__dirname, '..');
+    const files: string[] = [];
+    const walk = (p: string) => {
+      for (const f of readdirSync(p)) {
+        const q = join(p, f);
+        if (statSync(q).isDirectory()) walk(q);
+        else if (/\.(ts|tsx|js|mjs|cjs|json)$/.test(f)) files.push(q);
+      }
+    };
+    walk(join(root, 'src'));
+    walk(join(root, 'bot'));
+    expect(files.length).toBeGreaterThan(10);
+    const bad = files.filter((f) => refersToHoldout(readFileSync(f, 'utf8')));
+    expect(bad.map((f) => relative(root, f))).toEqual([]);
+  });
+});
