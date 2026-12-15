@@ -10,7 +10,7 @@ import { financeTrades, rolloverNights, type FinancingRates, type TradeFinancing
 import { entryAllowed, strategyById, type Genome } from '../../src/core/genome';
 import { convFn, featuresFor, type QuoteConv } from '../../src/core/lab';
 import { DAY, HOUR, isFxOpen } from '../../src/core/time';
-import { weekOf, type Calendar } from './protocol';
+import { weekOf, type Calendar, type Closure } from './protocol';
 import { microR, type TradeU, type Variant } from './decision';
 
 export interface PairMeta {
@@ -37,9 +37,11 @@ export const RUNS: readonly RunKind[] = ['vast', 'variabel', 'vast-dubbel', 'var
 /**
  * Problems with the prices of one pair, '' when complete: every bar the backtester sees (warm-up
  * included) must be a possible H1 bar in order and in market hours, and the window must hold
- * exactly the market hours.
+ * exactly the market hours. Hours inside the scheduled closures (choice A) need no bar; optional
+ * bars there are used as supplied.
  */
-export function coverageProblem(candles: readonly Candle[], cal: Pick<Calendar, 'start' | 'end'>): string {
+export function coverageProblem(candles: readonly Candle[], cal: Pick<Calendar, 'start' | 'end'>, closures: readonly Closure[] = []): string {
+  const outside = (t: number) => !closures.some(([from, to]) => from <= t && t < to);
   const sq = seriesProblem(candles, 'H1');
   if (sq) return sq;
   const inside = candles.filter((c) => c.t >= cal.start && c.t < cal.end);
@@ -50,13 +52,13 @@ export function coverageProblem(candles: readonly Candle[], cal: Pick<Calendar, 
   let missing = 0;
   let first = -1;
   for (let t = cal.start; t < cal.end; t += HOUR) {
-    if (isFxOpen(t) && !have.has(t)) {
+    if (isFxOpen(t) && outside(t) && !have.has(t)) {
       if (first < 0) first = t;
       missing++;
     }
   }
   if (missing) return `${missing} market hours without a bar, first ${new Date(first).toISOString()}`;
-  if (inside[0].t !== cal.start) return 'the first bar is not at the start of the window';
+  if (outside(cal.start) && inside[0].t !== cal.start) return 'the first bar is not at the start of the window';
   return '';
 }
 

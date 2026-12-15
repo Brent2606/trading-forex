@@ -7,9 +7,9 @@ import { join } from 'node:path';
 import type { Dataset } from '../../src/core/lab';
 import { SCORE_RULES } from '../../src/core/scoreSettings';
 import type { GitState } from './git';
-import { calendar, dataCommitment, decisionRules, MAX_ROUNDS, parseFinancing, ROUND_BUDGET_BP, seal, TEST_COSTS, TOTAL_BUDGET_BP, unseal, ZERO_LINK } from './protocol';
-import { checkHead, checkRecord, FORMAT, readChain, recordFile, writeExclusive, type Head, type Mode, type RoundRecord } from './registry';
-import { checkSnapshot, drawControls, labScorer, parseDevData, parseSnapshot, selectEight, type Scorer } from './selection';
+import { calendar, dataCommitment, decisionRules, marketHours, MAX_ROUNDS, Refusal, ROUND_BUDGET_BP, seal, TEST_COSTS, TOTAL_BUDGET_BP, unseal, ZERO_LINK, type Calendar } from './protocol';
+import { checkHead, checkRecord, FORMAT, readChain, recordFile, safeCode, writeExclusive, type Head, type Mode, type RoundRecord } from './registry';
+import { chooseRound, type Scorer } from './selection';
 
 export interface RecordDeps {
   now(): number;
@@ -29,26 +29,27 @@ export interface RecordDeps {
 
 /** Builds and writes the sealed record; writes nothing when any check fails. */
 export function recordRound(deps: RecordDeps): { path: string; record: RoundRecord; text: string } {
-  const cal = calendar(deps.weekShift ?? 0);
-  if (!(deps.now() < cal.start)) throw new Error('too late: the window has started');
+  let cal: Calendar;
+  try {
+    cal = calendar(deps.weekShift ?? 0);
+  } catch {
+    throw new Refusal('week shift must be a whole number of weeks');
+  }
+  // One clock read for both bounds, before Git, the register or any input.
+  const now = deps.now();
+  if (!(cal.T <= now)) throw new Refusal('too early: the development data must be complete through T');
+  if (!(now < cal.start)) throw new Refusal('too late: the window has started');
   const git = deps.git();
-  if (!/^[0-9a-f]{40}$/.test(git.commit)) throw new Error('git: no valid commit');
-  if (!git.clean) throw new Error('git: the code checkout has uncommitted changes');
+  if (!/^[0-9a-f]{40}$/.test(git.commit)) throw new Refusal('git: no valid commit');
+  if (!git.clean) throw new Refusal('git: the code checkout has uncommitted changes');
   const chain = readChain(deps.registerDir, deps.mode);
   checkHead(chain, deps.head);
   const round = chain.length + 1;
-  if (round > MAX_ROUNDS) throw new Error('budget: all four rounds are used');
+  if (round > MAX_ROUNDS) throw new Refusal('budget: all four rounds are used');
   const prev = chain.at(-1);
-  if (prev && !prev.consumed) throw new Error(`round ${prev.record.round} is still going on`);
-  if (prev && !(cal.T >= prev.record.dates.end)) throw new Error('this window overlaps an earlier round');
-  const snap = parseSnapshot(deps.snapshotText);
-  const dev = parseDevData(deps.devText);
-  const checked = checkSnapshot(snap, dev, cal.T);
-  const eight = selectEight(checked.board, snap.stats.tested, snap.blacklist);
-  const symbols = checked.usable.map((d) => d.symbol);
-  const financing = parseFinancing(deps.financingText, cal.asOf, symbols);
-  const scorer = deps.scorer ? deps.scorer(checked.usable) : labScorer(checked.usable, checked.settings);
-  const controls = drawControls(cal.seed, scorer, deps.maxDraws);
+  if (prev && !prev.consumed) throw new Refusal(`round ${prev.record.round} is still going on`);
+  if (prev && !(cal.T >= prev.record.dates.end)) throw new Refusal('this window overlaps an earlier round');
+  const { snap, checked, eight, financing, controls } = chooseRound({ snapshotText: deps.snapshotText, devText: deps.devText, financingText: deps.financingText, cal, maxDraws: deps.maxDraws, scorer: deps.scorer });
   const rehearsal = deps.mode === 'repetitie';
   const body: Omit<RoundRecord, 'sha256'> = {
     format: FORMAT,
@@ -68,6 +69,7 @@ export function recordRound(deps: RecordDeps): { path: string; record: RoundReco
     timeframe: 'H1',
     // Only the known fields, rebuilt by the validator (never copied objects).
     pairs: checked.usable.map((d) => ({ symbol: d.symbol, pip: d.pip, spreadPips: d.spreadPips, conv: d.conv.kind === 'const' ? { kind: 'const', k: d.conv.k } : { kind: d.conv.kind } })),
+    marketHours: marketHours(cal, checked.usable.map((d) => d.symbol)),
     costs: { ...TEST_COSTS },
     financing,
     decision: decisionRules(),
@@ -89,8 +91,13 @@ export function recordRound(deps: RecordDeps): { path: string; record: RoundReco
   const text = seal(body as unknown as Record<string, unknown>);
   checkRecord(unseal(text), round, deps.mode);
   // Generation can be slow: check the clock again just before the record exists.
-  if (!(deps.now() < cal.start)) throw new Error('too late: the window started while recording');
-  mkdirSync(deps.registerDir, { recursive: true });
+  if (!(deps.now() < cal.start)) throw new Refusal('too late: the window started while recording');
+  try {
+    mkdirSync(deps.registerDir, { recursive: true });
+  } catch (e) {
+    const code = safeCode(e);
+    throw new Refusal(`register: cannot create the register folder${code ? ` (${code})` : ''}`);
+  }
   const path = join(deps.registerDir, recordFile(round));
   writeExclusive(path, text);
   return { path, record: JSON.parse(text) as RoundRecord, text };

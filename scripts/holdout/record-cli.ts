@@ -4,44 +4,49 @@
  * <head> is the published state of the register: `eerste` for the very first round, otherwise
  * `N:<SHA-256 of ronde-N.json as published>`.
  */
-import { readFileSync } from 'node:fs';
-import { builtGit } from './git';
-import { sha256 } from './protocol';
+import { builtGit, type GitState } from './git';
+import { MAX_FINANCING_BYTES, MAX_LAB_STATUS_BYTES, MAX_PRICE_FILE_BYTES, Refusal, sha256 } from './protocol';
 import { recordRound } from './record';
-import type { Head } from './registry';
+import { cliMessage, readInput, recordFile, type Head } from './registry';
 
 function head(s: string): Head {
   if (s === 'eerste') return { round: 0 };
   const m = /^([1-4]):([0-9a-f]{64})$/.exec(s);
-  if (!m) throw new Error('head must be eerste or N:<published SHA-256 of ronde-N.json>');
+  if (!m) throw new Refusal('head must be eerste or N:<published SHA-256 of ronde-N.json>');
   return { round: Number(m[1]), sha256: m[2] };
 }
 
 declare const __HOLDOUT_COMMAND__: string | undefined;
 
-function record(argv: string[]): void {
+/** The command itself, with the clock and Git passed in: returns what it prints, throws on refusal. */
+export function recordCommand(argv: string[], env: { now(): number; git(): GitState }): string {
   const [snapshot, dev, financing, registerDir, top, shift] = argv;
-  if (!snapshot || !dev || !financing || !registerDir || !top || argv.length > 6) throw new Error('usage: record <lab status.json> <development data.json> <financing.json> <register folder> <eerste|N:sha256> [week shift]');
-  if (shift !== undefined && !/^-?\d{1,4}$/.test(shift)) throw new Error('week shift must be a whole number');
+  if (!snapshot || !dev || !financing || !registerDir || !top || argv.length > 6) throw new Refusal('usage: record <lab status.json> <development data.json> <financing.json> <register folder> <eerste|N:sha256> [week shift]');
+  if (shift !== undefined && !/^-?\d{1,4}$/.test(shift)) throw new Refusal('week shift must be a whole number');
+  const published = head(top);
+  const snapshotText = readInput(snapshot, 'lab status', MAX_LAB_STATUS_BYTES);
+  const devText = readInput(dev, 'development data', MAX_PRICE_FILE_BYTES);
+  const financingText = readInput(financing, 'financing', MAX_FINANCING_BYTES);
   const out = recordRound({
-    now: () => Date.now(),
-    git: builtGit,
+    now: env.now,
+    git: env.git,
     registerDir,
     mode: 'echt',
-    head: head(top),
-    snapshotText: readFileSync(snapshot, 'utf8'),
-    devText: readFileSync(dev, 'utf8'),
-    financingText: readFileSync(financing, 'utf8'),
+    head: published,
+    snapshotText,
+    devText,
+    financingText,
     weekShift: shift === undefined ? 0 : Number(shift),
   });
-  console.log(`recorded ${out.path}\nSHA-256 of the file (publish before ${out.record.dates.startIso}): ${sha256(out.text)}`);
+  // Only the controlled file name, never the register path.
+  return `recorded ${recordFile(out.record.round)}\nSHA-256 of the file (publish before ${out.record.dates.startIso}): ${sha256(out.text)}`;
 }
 
 export function main(argv: string[]): void {
   try {
-    record(argv);
+    console.log(recordCommand(argv, { now: () => Date.now(), git: builtGit }));
   } catch (e) {
-    console.error(`refused: ${(e as Error).message}`);
+    console.error(cliMessage(e, 'record'));
     process.exitCode = 1;
   }
 }

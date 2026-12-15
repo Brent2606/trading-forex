@@ -1,6 +1,11 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { SCORE_RULES } from '../src/core/scoreSettings';
+import { dataCommitment, decisionRules, holmThresholds, sha256, TEST_COSTS, unseal, ZERO_LINK } from '../scripts/holdout/protocol';
+import { recordRound, type RecordDeps } from '../scripts/holdout/record';
+import { recordCommand } from '../scripts/holdout/record-cli';
 import type { TradingEngine } from '../src/core/account';
 import { Autopilot, DEFAULT_AUTOPILOT, freshAutopilotState, MIN_TESTED_BEFORE_DEPLOY } from '../src/core/autopilot';
 import { dataIdentity, scoreIdentity, settingsIdentity } from '../src/core/dataId';
@@ -528,4 +533,153 @@ describe('choosing a round', () => {
     }
     expect(readFileSync(join(__dirname, '..', 'scripts', 'holdout', 'selection.ts'), 'utf8')).toContain('JSON.parse(JSON.stringify(');
   });
+});
+
+describe('recording a round', () => {
+  const tmp: string[] = [];
+  const folder = () => {
+    const d = mkdtempSync(join(tmpdir(), 'holdout-rec-98765432-'));
+    tmp.push(d);
+    return d;
+  };
+  afterEach(() => {
+    for (const d of tmp.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+  const COMMIT = 'a'.repeat(40);
+  const deps = (over: Partial<RecordDeps> = {}): RecordDeps => ({ now: () => cal.T, git: () => ({ commit: COMMIT, clean: true }), registerDir: join(folder(), 'register'), mode: 'echt', head: { round: 0 }, snapshotText: snapshot, devText: dev, financingText: financing(), scorer: quick, ...over });
+  const nothingWritten = (d: RecordDeps) => expect(existsSync(d.registerDir) ? readdirSync(d.registerDir) : []).toEqual([]);
+  const hour = (s: string) => Date.parse(s);
+  const HOURS_2027 = { rule: 'FX-NY-1700-v1', closures: [[hour('2027-12-24T17:00:00.000Z'), hour('2027-12-25T22:00:00.000Z')], [hour('2027-12-31T17:00:00.000Z'), hour('2028-01-01T22:00:00.000Z')]], expected: 5990 };
+
+  it('freezes the autopilot choice, real controls and every rule, as a sealed first link', () => {
+    const snap = parseSnapshot(snapshot);
+    const d = deps({ scorer: undefined });
+    const { record, text, path } = recordRound(d);
+    expect(path.endsWith('ronde-1.json')).toBe(true);
+    expect(readFileSync(path, 'utf8')).toBe(text);
+    expect(unseal(text).sha256).toBe(record.sha256);
+    expect(record).toMatchObject({ round: 1, mode: 'echt', selection: 'selectie-1', explore: true, previousSha256: ZERO_LINK, gitCommit: COMMIT, scoreRules: SCORE_RULES, settingsId: settingsIdentity(settings0), tested: 5000, timeframe: 'H1', sourceKind: 'live H1', excluded: 0 });
+    const full = scoreIdentity(dataIdentity(SOURCE, usable0), settings0);
+    expect(record.data).toEqual({ pairs: 4, bars: full.bars, lastBar: full.lastBar, hash: full.hash, commitment: dataCommitment(snapshot, full.id) });
+    expect(text).not.toMatch(/98765432|cTrader|ICM/);
+    expect(record.decision).toEqual(decisionRules());
+    expect(record.decision).toMatchObject({ weeks: 50, alpha: '0.0125', groupT: '2.313', baseGroupT: '2.313', minTrades: 500, neweyWestLag: 4, holmT: holmThresholds() });
+    expect(record.dates).toEqual({ weekShift: 0, T: cal.T, start: cal.start, end: cal.end, TIso: '2027-01-15T22:00:00.000Z', startIso: '2027-01-31T22:00:00.000Z', endIso: '2028-01-14T22:00:00.000Z', weeks: cal.weeks });
+    expect(record.controls).toEqual({ seed: 20270115, ...expectedControls() });
+    expect(record.settings).toEqual({ ...settings0 });
+    expect(record.costs).toEqual({ ...TEST_COSTS });
+    const c = record.costs;
+    expect([c.startBalance, c.riskPct, c.leverage, c.fixedLots, c.allowLong, c.allowShort, c.commissionPerLot, c.stopSlipAtr]).toEqual([100000, 0.5, 500, 0.1, true, true, 3.5, 0.2]);
+    expect(record.pairs.map((p) => p.symbol)).toEqual(SYMBOLS);
+    expect(record.pairs[3].conv).toEqual({ kind: 'const', k: 1.25 });
+    // Choice A, per pair in the order of pairs: the two closures of December 2027 and 5990 hours.
+    expect(record.marketHours).toEqual(SYMBOLS.map((symbol) => ({ symbol, ...HOURS_2027 })));
+    expect(record.budget).toEqual({ roundBp: 125, totalBp: 500, usedBeforeBp: 0 });
+    expect(record.financing).toEqual(JSON.parse(financing()));
+    // Real sync parity: an isolated explore pilot with eight empty places picks exactly these.
+    const state = freshAutopilotState({ enabled: true, maxDeployments: 8, mode: 'explore' });
+    const pilot = new Autopilot(state, { engine: { state: { positions: [] } } as unknown as TradingEngine, series: () => [], quote: () => undefined, mid: () => undefined, now: () => 0, validate: async () => ({ ok: false, detail: '' }), log: () => {} });
+    pilot.sync(usableBoard(snap.hof, snap.stats), snap.stats.tested);
+    expect(record.eight).toEqual(state.deployments.map((x) => ({ id: x.id, genome: x.genome })));
+    expect(new Set(record.eight.map((e) => e.id)).size).toBe(8);
+    // No overwrite: a second recording in the same register is refused while round 1 is open.
+    expect(refusal(() => recordRound({ ...d, scorer: quick, head: { round: 1, sha256: sha256(text) } })).message).toBe('round 1 is still going on');
+    expect(readdirSync(d.registerDir)).toEqual(['ronde-1.json']);
+  }, 30_000);
+
+  it('refuses every input of INPUT_REFUSALS through recordRound as well, writing nothing', () => {
+    for (const { name, change, message } of INPUT_REFUSALS) {
+      const i = input(change);
+      const c = i.cal;
+      const d = deps({ snapshotText: i.snapshotText, devText: i.devText, financingText: i.financingText, weekShift: c.weekShift, now: () => c.T, scorer: i.scorer, maxDraws: i.maxDraws });
+      const r = refusal(() => recordRound(d));
+      if (typeof message === 'string') expect(r.message, name).toBe(message);
+      else expect(r.message, name).toMatch(message);
+      quotesNothing(r.message);
+      nothingWritten(d);
+    }
+  });
+
+  it('binds the full development dataId: another source label gives another record without showing it', () => {
+    const full = scoreIdentity(dataIdentity(OTHER, usable0), settings0);
+    const s = JSON.parse(snapshot);
+    s.lab.stats.dataId = full.id;
+    for (const e of s.lab.hof) e.dataId = full.id;
+    const otherSnap = JSON.stringify(s);
+    const otherDev = JSON.stringify({ ...JSON.parse(dev), source: OTHER });
+    const a = recordRound(deps());
+    const b = recordRound(deps({ snapshotText: otherSnap, devText: otherDev }));
+    expect(b.record.data.hash).toBe(a.record.data.hash);
+    expect(b.record.data.commitment).not.toBe(a.record.data.commitment);
+    expect(b.record.data.commitment).toBe(dataCommitment(otherSnap, full.id));
+    expect(b.text).not.toMatch(/11223344|98765432|cTrader|ICM/);
+    const mixed = deps({ devText: otherDev });
+    expect(() => recordRound(mixed)).toThrow(/not made on these development data/);
+    nothingWritten(mixed);
+    // The accepted financing table is sealed exactly as supplied, the +100 and -100 edge included.
+    const edge = financing({ pairs: { ...RATES, NEOUSD: { longPipsPerNight: 100, shortPipsPerNight: -100 } } });
+    expect(recordRound(deps({ financingText: edge })).record.financing).toEqual(JSON.parse(edge));
+  });
+
+  it('records only from T until the window starts, with one clock read for both bounds and one before the write', () => {
+    for (const [k, fix, asOf] of [[0, { snapshot, dev }, cal.asOf], [3, fix3, cal3.asOf]] as const) {
+      const c = calendar(k);
+      const at = (now: () => number, over: Partial<RecordDeps> = {}) => deps({ weekShift: k, now, snapshotText: fix.snapshot, devText: fix.dev, financingText: financing({ asOf }), ...over });
+      // Refused on the clock alone: before Git, the register (a regular file here) or any input.
+      for (const [now, why] of [[c.T - 1, 'too early: the development data must be complete through T'], [c.start, 'too late: the window has started']] as const) {
+        const reads: string[] = [];
+        const file = join(folder(), 'file');
+        writeFileSync(file, 'x');
+        const d = at(() => (reads.push('now'), now), { registerDir: file, snapshotText: '', git: () => (reads.push('git'), { commit: COMMIT, clean: true }) });
+        expect(refusal(() => recordRound(d)).message).toBe(why);
+        expect(reads).toEqual(['now']);
+        const e = at(() => now);
+        expect(refusal(() => recordRound(e)).message).toBe(why);
+        nothingWritten(e);
+      }
+      const reads: string[] = [];
+      const ok = recordRound(at(() => (reads.push('now'), c.T), { git: () => (reads.push('git'), { commit: COMMIT, clean: true }) })).record;
+      expect(reads).toEqual(['now', 'git', 'now']);
+      expect(ok.data.lastBar).toBe(c.T - HOUR);
+      expect(ok.dates.start).toBe(c.start);
+      expect(ok.controls.seed).toBe(k ? 20270205 : 20270115);
+      let calls = 0;
+      const slow = at(() => (calls++ === 0 ? c.start - 1 : c.start));
+      expect(refusal(() => recordRound(slow)).message).toBe('too late: the window started while recording');
+      nothingWritten(slow);
+    }
+    const dirty = deps({ git: () => ({ commit: COMMIT, clean: false }) });
+    expect(refusal(() => recordRound(dirty)).message).toBe('git: the code checkout has uncommitted changes');
+    nothingWritten(dirty);
+    // A shifted round needs development data up to its own T: the unshifted data are stale there.
+    const stale = deps({ weekShift: 3, now: () => cal3.T, financingText: financing({ asOf: cal3.asOf }) });
+    expect(refusal(() => recordRound(stale)).message).toMatch(/stale/);
+    nothingWritten(stale);
+    const half = deps({ weekShift: 0.5 });
+    expect(refusal(() => recordRound(half)).message).toBe('week shift must be a whole number of weeks');
+    nothingWritten(half);
+  });
+
+  it('writes nothing when the controls run out of draws', () => {
+    const d = deps({ scorer: undefined, maxDraws: 40 });
+    expect(refusal(() => recordRound(d)).message).toMatch(/^only \d+ of 200 controls after 40 draws$/);
+    nothingWritten(d);
+  });
+
+  it('cannot create a register below a regular file, and names no path', () => {
+    const file = join(folder(), 'x98765432');
+    writeFileSync(file, 'x');
+    const d = deps({ registerDir: join(file, 'register') });
+    expect(refusal(() => recordRound(d)).message).toBe('register: cannot create the register folder (ENOTDIR)');
+  });
+
+  it('the record command reads its inputs by role and prints only the file name and its digest', () => {
+    const base = join(folder(), 'in98765432');
+    mkdirSync(base);
+    const paths = ['lab98765432.json', 'dev98765432.json', 'fin98765432.json'].map((f, k) => (writeFileSync(join(base, f), [snapshot, dev, financing()][k]), join(base, f)));
+    const reg = join(base, 'reg98765432');
+    const out = recordCommand([...paths, reg, 'eerste'], { now: () => cal.T, git: () => ({ commit: COMMIT, clean: true }) });
+    expect(readdirSync(reg)).toEqual(['ronde-1.json']);
+    expect(out).toBe(`recorded ronde-1.json\nSHA-256 of the file (publish before 2027-01-31T22:00:00.000Z): ${sha256(readFileSync(join(reg, 'ronde-1.json')))}`);
+  }, 30_000);
 });

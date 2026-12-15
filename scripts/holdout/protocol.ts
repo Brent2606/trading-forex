@@ -3,6 +3,7 @@
  * canonical encoding with SHA-256, the strict financing table and the Student-t thresholds.
  * Nothing here reads the clock, the disk or Git: callers pass those in.
  */
+import { createHash, createHmac } from 'node:crypto';
 import { DEFAULT_LAB, LAB_STOP_SLIP_ATR } from '../../src/core/lab';
 import { STANDARD_SCORE } from '../../src/core/scoreSettings';
 import { DAY, HOUR, isFxOpen, nyOffsetMs } from '../../src/core/time';
@@ -280,6 +281,49 @@ export function weekOf(cal: Pick<Calendar, 'weeks'>, t: number): number {
   return lo;
 }
 
+// ---------------------------------------------------------------- expected market hours (choice A)
+
+/** Rule of the expected market hours frozen in every record. */
+export const MARKET_HOURS_RULE = 'FX-NY-1700-v1';
+/** A scheduled closure [from, to) in UTC ms. */
+export type Closure = [number, number];
+export interface PairHours {
+  symbol: string;
+  rule: string;
+  closures: Closure[];
+  expected: number;
+}
+
+/**
+ * The scheduled early closes: every year 24 December 12:00 to 25 December 17:00 and 31 December
+ * 12:00 to 1 January 17:00, New York time, half-open. Those that intersect [start, end),
+ * unclipped and in time order. Bars inside them are optional; outside market hours never allowed.
+ */
+export function scheduledClosures(start: number, end: number): Closure[] {
+  const out: Closure[] = [];
+  for (let y = new Date(start).getUTCFullYear() - 1; y <= new Date(end).getUTCFullYear(); y++) {
+    const year: Closure[] = [
+      [nyLocal(y, 11, 24, 12), nyLocal(y, 11, 25, 17)],
+      [nyLocal(y, 11, 31, 12), nyLocal(y + 1, 0, 1, 17)],
+    ];
+    for (const c of year) if (c[0] < end && c[1] > start) out.push(c);
+  }
+  return out;
+}
+
+/** A whole UTC hour that needs a bar: the market is open and no scheduled closure holds it. */
+export function expectedHour(h: number, closures: readonly Closure[]): boolean {
+  return isFxOpen(h) && !closures.some(([from, to]) => from <= h && h < to);
+}
+
+/** The expected market hours of every pair, in argument order, each entry with its own copies. */
+export function marketHours(cal: Pick<Calendar, 'start' | 'end'>, symbols: readonly string[]): PairHours[] {
+  const closures = scheduledClosures(cal.start, cal.end);
+  let expected = 0;
+  for (let h = cal.start; h < cal.end; h += HOUR) if (expectedHour(h, closures)) expected++;
+  return symbols.map((symbol) => ({ symbol, rule: MARKET_HOURS_RULE, closures: closures.map(([a, b]): Closure => [a, b]), expected }));
+}
+
 // ---------------------------------------------------------------- canonical encoding
 
 /**
@@ -301,6 +345,33 @@ export function canonical(v: unknown): string {
     return `{${keys.map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`).join(',')}}`;
   }
   throw new TypeError(`canonical JSON cannot hold ${typeof v}`);
+}
+
+export const sha256 = (data: string | Uint8Array): string => createHash('sha256').update(data).digest('hex');
+
+/**
+ * Commitment to the full development dataId, which holds the source text (possibly an account
+ * label) and so is never published itself: HMAC-SHA256 of the UTF-8 dataId, keyed with the hex
+ * SHA-256 of the copied lab status read as UTF-8 text. Someone holding that private copy recomputes it; a
+ * guessed label cannot be checked against it without the copy.
+ */
+export const dataCommitment = (snapshotText: string, dataId: string): string => createHmac('sha256', sha256(snapshotText)).update(dataId, 'utf8').digest('hex');
+
+/** File bytes of a sealed object: `sha256` covers the canonical bytes of everything else. */
+export function seal<T extends Record<string, unknown>>(body: T): string {
+  if ('sha256' in body) throw new Refusal('the body already has a digest');
+  const digest = sha256(canonical(body));
+  return `${canonical({ ...body, sha256: digest })}\n`;
+}
+
+/** Parses sealed file text and checks both its encoding and its digest. */
+export function unseal(text: string): Record<string, unknown> {
+  const v = parseJson(text, 'sealed file', MAX_PRICE_FILE_BYTES);
+  if (!isPlain(v)) throw new Refusal('not an object');
+  if (`${canonical(v)}\n` !== text) throw new Refusal('not in canonical form (edited or re-serialized)');
+  const { sha256: digest, ...body } = v;
+  if (typeof digest !== 'string' || digest !== sha256(canonical(body))) throw new Refusal('its own SHA-256 does not match');
+  return v;
 }
 
 export const isPlain = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
