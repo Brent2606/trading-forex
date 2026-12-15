@@ -13,6 +13,7 @@ import { MAX_HOLE, MAX_MISSING, seriesProblem, type SeriesRules } from '../../sr
 import type { ScoreSettings } from '../../src/core/scoreSettings';
 import {
   boardLimits,
+  calendar,
   canonical,
   CONTROLS,
   exactKeys,
@@ -49,6 +50,9 @@ export interface DevData {
   /** The datasets the lab uses (at least minBars bars, as Lab.load), in the given order. */
   usable: Dataset[];
 }
+
+/** Start of the last bar any holdout round can use: the largest week shift calendar() accepts. */
+const LATEST_BAR = finalBarAt(calendar(5200).T);
 
 const num = (o: Record<string, unknown>, k: string): number => {
   const v = o[k];
@@ -117,6 +121,12 @@ export function parseDevData(text: string, maxBytes = MAX_PRICE_FILE_BYTES): Dev
   // Every bar of every dataset, also of the short ones the lab leaves out, has the bot's form.
   const datasets = metas.map((meta, k): Dataset => ({ ...meta, candles: barShapes((o.datasets as Record<string, unknown>[])[k].candles, `development data: ${meta.symbol}`) }));
   if (new Set(datasets.map((d) => d.symbol)).size !== datasets.length) throw new Refusal('development data: a pair appears twice');
+  // No bar after the last one of any round: such a bar fails the cutoff of T anyway, and refusing it
+  // first keeps the hour-by-hour count of the files gate finite and small.
+  for (const d of datasets) {
+    const i = d.candles.findIndex((c) => !(c.t <= LATEST_BAR));
+    if (i >= 0) throw new Refusal(`development data: ${d.symbol} has a bar later than any holdout round allows (bar ${i})`);
+  }
   // As Lab.load: only series with enough bars are used, and only those are checked as series.
   const { minBars } = scoreSettings(DEFAULT_LAB);
   const usable = datasets.filter((d) => d.candles.length >= minBars);

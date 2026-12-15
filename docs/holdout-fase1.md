@@ -109,9 +109,14 @@ ook zelf geen bestanden, geen klok en geen Git; wie hem aanroept, geeft de tekst
 * Bij de bron `files` komt daar de controle bij die de bot op prijsbestanden doet
   (`bot/labData.ts`): geen gat langer dan vijf dagen en hoogstens 10% ontbrekende markturen. Die extra
   controle geldt niet voor `history H1` en `live H1`, want de bot doet haar daar ook niet.
-* Geen enkele bar in geen enkele dataset mag na T beginnen, ook niet midden in een reeks. Elke
-  bruikbare reeks moet eindigen op precies de laatste bar die vóór T sloot (vrijdag 16:00 New York);
-  een verouderde reeks wordt geweigerd.
+* Geen enkele bar in geen enkele dataset mag later beginnen dan het laatste uur dat uiterlijk op T
+  gesloten is, ook niet midden in een reeks. Een bar die om T zelf begint, telt dus al als te laat.
+  Elke bruikbare reeks moet eindigen met precies dat uur: de vrijdagbar die om 16:00 New York begint
+  en om 17:00 New York sluit, precies op T. Een reeks die eerder ophoudt, is verouderd en wordt
+  geweigerd.
+* Een tijd die later ligt dan het laatste uur van de laatste ronde die de kalender toelaat (ongeveer
+  honderd jaar na 2027), wordt al bij het inlezen geweigerd, nog vóór de reekscontroles. Zo'n bar zou
+  later toch na T vallen; de vroege weigering houdt de telling van ontbrekende markturen begrensd.
 * Pas daarna wordt `scoreIdentity(dataIdentity(source, bruikbare reeksen), instellingen)` vergeleken
   met `dataId`, `bars` en `lastBar` in de labstatus. De volledige identiteit bevat de brontekst en
   wordt alleen binnen het script vergeleken.
@@ -172,8 +177,8 @@ Deze lijst is gesloten.
   een positief geheel getal en de score-instellingen van de lab (`usableBoard`, `scoreSettings`).
 * De bronsoort, de paargegevens, elke bar van elke dataset, de filtering op `minBars` zoals
   `Lab.load`, de reekscontrole op de bruikbare reeksen, de extra controle op prijsbestanden zoals
-  `fileDatasets` in `bot/labData.ts`, de grens T op elke bar, de actualiteit van elke bruikbare
-  reeks en de data-identiteit.
+  `fileDatasets` in `bot/labData.ts`, de grens van de laatste kalenderronde en de grens T op elke
+  bar, de actualiteit van elke bruikbare reeks en de data-identiteit.
 * De ranglijst: ids, strategienamen, dataversie, genomen, grootte, familiegrens en tweelingen zoals
   `bot/main.ts` en `Lab.addToHof`, de scores via `scoreGenome()`, de ondergrens van de score en de
   volgorde van `leaderboardOrder`.

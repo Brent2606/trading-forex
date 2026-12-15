@@ -121,6 +121,10 @@ const cal3 = calendar(3);
 const fix3 = inventedSnapshot(9, series(cal3), SOURCE);
 const unknownRule = (k: number) => ({ ...HOF[0], id: `old${k}`, dataVersion: 0, dataId: 'an older data set', genome: { ...HOF[0].genome, strategy: 'retired-strategy' } });
 const SENT = 'ACC98765432';
+// Increasing whole times so large that adding an hour leaves them unchanged.
+const FAR = (source: string) => devWith((v) => ((v.source = source), (v.datasets[0].candles = v.datasets[0].candles.slice(0, 300).map((c: J, k: number) => ({ ...c, t: 2 ** 80 + k * 2 ** 62 })))));
+const LATEST = finalBarAt(calendar(5200).T);
+let drawn = 0;
 
 /** Every refusal of chooseRound in this build: a change to genuine input and the message it gives. */
 export const INPUT_REFUSALS: { name: string; change: Partial<ChooseInput>; message: string | RegExp }[] = [
@@ -196,6 +200,9 @@ export const INPUT_REFUSALS: { name: string; change: Partial<ChooseInput>; messa
   { name: 'malformed bar in a short dataset', change: { devText: mixedDev((v) => (v.datasets[3].candles[3].v = -1)) }, message: 'development data: SHRUSD bar 3: v must be at least 0' },
   { name: 'future middle bar in a short dataset', change: { devText: mixedDev((v) => (v.datasets[3].candles[1].t = cal.T + HOUR)) }, message: 'development data: SHRUSD has bars after T (bar 1)' },
   { name: 'stale', change: { devText: devWith((v) => v.datasets.forEach((d: J) => d.candles.pop())) }, message: 'development data: NEOUSD does not run up to the last bar before T (stale)' },
+  { name: 'one stale pair among fresh ones', change: { devText: devWith((v) => v.datasets[2].candles.pop()) }, message: 'development data: USDZED does not run up to the last bar before T (stale)' },
+  { name: 'times beyond every round in price files', change: { devText: FAR('files') }, message: 'development data: NEOUSD has a bar later than any holdout round allows (bar 0)' },
+  { name: 'a time beyond every round mid-series', change: { devText: devWith((v) => (v.datasets[1].candles[5].t = Number.MAX_SAFE_INTEGER)) }, message: 'development data: FOXUSD has a bar later than any holdout round allows (bar 5)' },
   { name: 'future last bar', change: { devText: devWith((v) => v.datasets[2].candles.push({ ...v.datasets[2].candles.at(-1), t: cal.T })) }, message: `development data: USDZED has bars after T (bar ${datasets[2].candles.length})` },
   { name: 'unordered', change: { devText: devWith((v) => ([v.datasets[1].candles[5], v.datasets[1].candles[6]] = [v.datasets[1].candles[6], v.datasets[1].candles[5]])) }, message: 'development data: FOXUSD: a bar that comes after a later one at bar 6' },
   { name: 'off the grid', change: { devText: devWith((v) => (v.datasets[0].candles[10].t += 60_000)) }, message: 'development data: NEOUSD: a bar off the H1 grid at bar 10' },
@@ -235,6 +242,7 @@ export const INPUT_REFUSALS: { name: string; change: Partial<ChooseInput>; messa
   { name: 'a pair the lab does not use', change: { devText: mixedDev(), financingText: financing({ pairs: { ...RATES, ZEROUSD: RATES.NEOUSD } }) }, message: 'financing pairs must have exactly the keys FOXUSD, KAPLUM, NEOUSD, USDZED' },
   // controls
   { name: 'too few draws', change: { scorer: undefined, maxDraws: 40 }, message: /^only \d+ of 200 controls after 40 draws$/ },
+  { name: 'no control in 100000 draws', change: { scorer: () => () => (drawn++, { score: -Infinity, validated: false }) }, message: 'only 0 of 200 controls after 100000 draws' },
   { name: 'no valid control', change: { scorer: () => () => ({ score: Number.NaN, validated: true }) }, message: 'only 0 of 200 controls after 100000 draws' },
 ];
 
@@ -346,6 +354,15 @@ describe('choosing a round', () => {
     expect(refusal(() => parseDevData(fourFiles.dev)).message).toMatch(/^development data: [A-Z]+ \(price files\): too many missing market hours$/);
   });
 
+  it('refuses bar times beyond the last round before counting market hours, for every source', () => {
+    // An hour added to these times leaves them unchanged: the hour-by-hour count would never end.
+    expect(2 ** 80 + HOUR).toBe(2 ** 80);
+    for (const source of ['files', REHEARSAL_SOURCE, SOURCE]) expect(refusal(() => parseDevData(FAR(source))).message).toBe('development data: NEOUSD has a bar later than any holdout round allows (bar 0)');
+    // The bound is the last bar of the latest calendar, in any dataset, also a short unused one.
+    expect(parseDevData(mixedDev((v) => (v.datasets[3].candles[49].t = LATEST))).usable).toHaveLength(4);
+    expect(refusal(() => parseDevData(mixedDev((v) => (v.datasets[3].candles[49].t = LATEST + HOUR)))).message).toBe('development data: SHRUSD has a bar later than any holdout round allows (bar 49)');
+  });
+
   it('ignores empty and short datasets as Lab.load does, but checks every bar of them', () => {
     const c = chooseRound(input({ devText: mixedDev(), scorer: undefined }));
     const a = realChoice();
@@ -422,9 +439,10 @@ describe('choosing a round', () => {
   });
 
   it('runs out of draws as a refusal, with 100000 as the production limit', () => {
-    let n = 0;
-    expect(refusal(() => chooseRound(input({ scorer: () => () => (n++, { score: -Infinity, validated: false }) }))).message).toBe('only 0 of 200 controls after 100000 draws');
-    expect(n).toBe(100_000);
+    drawn = 0;
+    const exhausted = INPUT_REFUSALS.find((x) => x.name === 'no control in 100000 draws')!;
+    expect(refusal(() => chooseRound(input(exhausted.change))).message).toBe('only 0 of 200 controls after 100000 draws');
+    expect(drawn).toBe(100_000);
     expect(MAX_DRAWS).toBe(100_000);
     let m = 0;
     expect(refusal(() => drawControls(1, () => (m++, { score: Number.NaN, validated: true }), 10)).message).toBe('only 0 of 200 controls after 10 draws');
