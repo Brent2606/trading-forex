@@ -6,7 +6,7 @@ import { ALL_SESSIONS, genomeId, normalize, type Genome } from '../src/core/geno
 import { HOUR, isFxOpen } from '../src/core/time';
 import { combine, countedTrades, coverageProblem, cutSeries, drawdown, hourlyDeviation, runPair, runPopulation, testConfig, type Costs, type PairMeta, type PairRun, type RuleRun } from '../scripts/holdout/backtest';
 import { decide } from '../scripts/holdout/decision';
-import { calendar, GROUP_T, holmThresholds, nyLocal, TEST_COSTS } from '../scripts/holdout/protocol';
+import { calendar, GROUP_T, holmThresholds, nyLocal, scheduledClosures, TEST_COSTS } from '../scripts/holdout/protocol';
 import { inventedSeries } from '../scripts/holdout/invented';
 import { buildTables } from '../scripts/holdout/tables';
 
@@ -321,5 +321,26 @@ describe('tables for an unassessable round', () => {
       expect(row.verschil).toEqual(zero);
     }
     expect(tables.decision).toBe(decision);
+  });
+});
+
+describe('scheduled closures (choice A)', () => {
+  const outside = (cs: [number, number][]) => (c: Candle) => !cs.some(([a, b]) => a <= c.t && c.t < b);
+  it('need no bar inside a closure, and use optional bars there as supplied', () => {
+    const cal = calendar(0);
+    const cs = scheduledClosures(cal.start, cal.end);
+    const all = bars(cal.start - 48 * HOUR, cal.end);
+    const open = all.filter(outside(cs));
+    expect(coverageProblem(open, cal)).toBe('10 market hours without a bar, first 2027-12-24T17:00:00.000Z');
+    expect(coverageProblem(open, cal, cs)).toBe('');
+    expect(coverageProblem(open.filter((c) => c.t !== Date.parse('2027-12-24T16:00:00.000Z')), cal, cs)).toBe('1 market hours without a bar, first 2027-12-24T16:00:00.000Z');
+    expect(coverageProblem(all, cal, cs)).toBe('');
+  });
+  it('skips the first-bar check only for a start inside a closure', () => {
+    const cal = { start: nyLocal(2028, 11, 24, 17), end: nyLocal(2028, 11, 29, 17) };
+    const cs = scheduledClosures(cal.start, cal.end);
+    const open = bars(cal.start - 120 * HOUR, cal.end).filter(outside(cs));
+    expect(coverageProblem(open, cal, cs)).toBe('');
+    expect(coverageProblem(open, cal)).toBe('24 market hours without a bar, first 2028-12-24T22:00:00.000Z');
   });
 });

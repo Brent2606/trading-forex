@@ -5,8 +5,8 @@ toetsperiode bestaat, en die keuze na afloop precies één keer beoordelen. Het 
 bouwstappen, die elk apart worden beoordeeld. Deze stap, R-12B1, levert alleen de rekenkern in
 `scripts/holdout/`: de kalender, de exacte beslissing met Holm, de gedeelde backtest met kosten en
 financiering, en de tabellen. Er is nog **geen commando** om iets vast te leggen of te toetsen.
-De controle van de invoer (§2) volgt in R-12B2, het register en de eenmalige toets (§4) in R-12B3,
-en de commando's (§3), de repetitie en de meting (§7) en de beperkingen (§8) in R-12B4.
+De controle van de invoer (§2) volgt in R-12B2, en het register en de eenmalige toets (§4), de
+commando's (§3), de repetitie en de meting (§7) en de beperkingen (§8) in R-12B4.
 
 Alles werkt uitsluitend in PAPER/DEMO. Er zijn geen brokerverzoeken, geen echte orders en geen
 netwerk. De tests gebruiken alleen verzonnen koersen en trades. Er is geen echte ronde vastgelegd,
@@ -214,10 +214,13 @@ Deze lijst is gesloten.
   week van een trade is de week van de signaalbar `candles[entryIdx - 1].t`.
 * Vóór elke vaste run wordt gecontroleerd dat `spreadMult: () => 1` exact dezelfde trades geeft. Bij
   een verschil breekt de toets af.
-* Volledigheid: `seriesProblem(..., 'H1')` op de hele reeks die de backtester ziet (ook de
-  opwarmbars), geen enkele bar terwijl de markt dicht is, ook niet in de opwarmperiode, elk uur waarin
-  `isFxOpen` geldt tussen start en einde, en een eerste bar precies op de start. Een ontbrekend paar,
-  een gat of een extra bar bij gesloten markt geeft `niet te beoordelen`.
+* Volledigheid (keuze A): het koersbestand wordt helemaal gecontroleerd vóórdat de ronde als gebruikt
+  telt. Elk paar heeft in elk verwacht marktuur een geldige H1-bar, in tijdvolgorde. Verwacht is elk
+  open uur, behalve elk jaar 24 en 31 december van 12:00 tot 17:00 de volgende dag (New Yorkse tijd);
+  een bar in die sluitingen mag, maar hoeft niet. Een bar terwijl de markt dicht is, mag nooit, ook
+  niet in de opwarmperiode. Een onvolledig bestand wordt geweigerd; de melding noemt alleen het paar
+  en het eerste uur zonder bar. Na de markering controleert de backtester de dekking opnieuw met de
+  sluitingen uit het vastgelegde record.
 * `financeTrades` wordt op elke run toegepast, ook die met dubbele spread. Een trade met `r = null`
   telt niet mee in R-cijfers of tradeaantallen, maar zijn dollars en equity wel.
 * Uurlijkse equity per paar: `equity[i]` min de cumulatieve financiering. Voor open trades geldt
