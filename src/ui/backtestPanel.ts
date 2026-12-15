@@ -188,6 +188,7 @@ export function initBacktest(app: App): { onChartChange(): void } {
       try {
         const res = parseCsv(String(reader.result ?? ''), file.name);
         app.csv = { ...res, name: file.name };
+        if (app.marks?.key === 'csv') app.marks = null;
         const opt = src.querySelector<HTMLOptionElement>('option[value="csv"]')!;
         opt.disabled = false;
         opt.textContent = `Imported: ${file.name}`;
