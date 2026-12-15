@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, openSync, readSync, realpathSync, writeSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, openSync, readSync, realpathSync, writeSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { isRecord } from '../core/record';
 import { parseMemory, serializeRecord } from '../memory/store';
@@ -122,12 +122,15 @@ class WriteFailed {}
 
 /**
  * Appends all of `bytes` to the memory file, which must still be the very regular file that was validated, at the
- * size it had. After a partial write that then fails, the file is cut back to that size on the same descriptor (one
- * writer is assumed). A file that fails the identity check is never written or cut.
+ * size it had (`expect.fd` is the read descriptor of that file, still open). The append is complete once every byte
+ * is written and flushed; a write or flush that fails before that cuts the file back to that size on the same
+ * descriptor (one writer is assumed). A file that fails the identity check is never written or cut. A close that
+ * fails after a complete append is checked against the validated file through `expect.fd`: the append counts as done
+ * only when that file is exactly its original size plus `bytes` and ends in `bytes`.
  */
-function appendAll(path: string, bytes: Uint8Array, expect: { dev: bigint; ino: bigint; size: bigint }): void {
+function appendAll(path: string, bytes: Uint8Array, expect: { fd: number; dev: bigint; ino: bigint; size: bigint }): void {
   const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  let failed = false;
+  let complete = false;
   try {
     const s = fstatSync(fd, { bigint: true });
     if (!s.isFile() || s.dev !== expect.dev || s.ino !== expect.ino || s.size !== expect.size) throw new WriteFailed();
@@ -139,6 +142,7 @@ function appendAll(path: string, bytes: Uint8Array, expect: { dev: bigint; ino: 
         if (!(n > 0)) throw new WriteFailed();
         done += n;
       }
+      fsyncSync(fd);
     } catch (e) {
       if (done > 0) {
         try {
@@ -149,16 +153,32 @@ function appendAll(path: string, bytes: Uint8Array, expect: { dev: bigint; ino: 
       }
       throw e;
     }
-  } catch (e) {
-    failed = true;
-    throw e;
+    complete = true;
   } finally {
     try {
       closeSync(fd);
     } catch {
-      // A close that fails after the data was written may have lost it: report the write as failed.
-      if (!failed) throw new WriteFailed();
+      // The descriptor is gone either way: it is never closed again. After a complete append, the command fails only
+      // when the validated file does not hold it.
+      if (complete && !holdsAppend(expect, bytes)) throw new WriteFailed();
     }
+  }
+}
+
+/** Whether the validated file, read through its still open descriptor, is its original size plus `bytes`, ending in them. */
+function holdsAppend(expect: { fd: number; size: bigint }, bytes: Uint8Array): boolean {
+  try {
+    if (fstatSync(expect.fd, { bigint: true }).size !== expect.size + BigInt(bytes.length)) return false;
+    const back = Buffer.alloc(bytes.length);
+    let used = 0;
+    while (used < back.length) {
+      const got = readSync(expect.fd, back, used, back.length - used, Number(expect.size) + used);
+      if (got === 0) return false;
+      used += got;
+    }
+    return back.equals(bytes);
+  } catch {
+    return false;
   }
 }
 
@@ -217,11 +237,16 @@ export async function main(argv: readonly string[], io: CliIo = {}): Promise<num
     if (input.size + BigInt(bytes.length) > BigInt(MAX_MEMORY)) return fail(errorLine({ line: 0, code: 'file-too-large' }));
     io.beforeAppend?.();
     try {
-      appendAll(memoryFile, bytes, { dev: input.dev, ino: input.ino, size: input.size });
+      appendAll(memoryFile, bytes, { fd: input.fd, dev: input.dev, ino: input.ino, size: input.size });
     } catch {
       return fail('cannot write the memory file\n');
     }
-    stdout(`added ${plan.id} (records: ${made.records.length})\n`);
+    // The plan is written and its tries count: a report of that which fails cannot change the outcome.
+    try {
+      stdout(`added ${plan.id} (records: ${made.records.length})\n`);
+    } catch {
+      // Nothing to undo: the records are in the memory.
+    }
     return 0;
   } catch {
     return fail('the command failed\n');

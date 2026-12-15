@@ -22,6 +22,9 @@ const fsSpy = vi.hoisted(() => ({
   truncates: [] as number[],
   failTruncate: false,
   failClose: false,
+  /** Runs just before the append descriptor is closed (a test can lose the appended bytes there). */
+  onClose: undefined as (() => void) | undefined,
+  failFsync: false,
   writeFd: -1,
   /** Every open and close in order, with the path of each open, so a test can see which descriptor stayed open. */
   events: [] as string[],
@@ -45,6 +48,7 @@ vi.mock('node:fs', async (importOriginal) => {
     }) as typeof fs.readSync,
     closeSync: ((fd: number) => {
       fsSpy.events.push(`close ${fd}`);
+      if (fd === fsSpy.writeFd) fsSpy.onClose?.();
       fs.closeSync(fd);
       if (fsSpy.failClose && fd === fsSpy.writeFd) throw new Error(`EIO ${MARKER}`);
     }) as typeof fs.closeSync,
@@ -70,6 +74,10 @@ vi.mock('node:fs', async (importOriginal) => {
       if (fsSpy.failTruncate) throw new Error(`EIO ${MARKER}`);
       return fs.ftruncateSync(fd, len);
     }) as typeof fs.ftruncateSync,
+    fsyncSync: ((fd: number) => {
+      if (fsSpy.failFsync) throw new Error(`EIO ${MARKER}`);
+      return fs.fsyncSync(fd);
+    }) as typeof fs.fsyncSync,
   };
 });
 
@@ -87,6 +95,8 @@ afterEach(() => {
   fsSpy.truncates = [];
   fsSpy.failTruncate = false;
   fsSpy.failClose = false;
+  fsSpy.onClose = undefined;
+  fsSpy.failFsync = false;
   fsSpy.writeFd = -1;
   fsSpy.events = [];
   fsSpy.readMax = 0;
@@ -529,11 +539,61 @@ describe('generate command: write', () => {
     expect(fsSpy.truncates).toEqual([Buffer.byteLength(VALID)]);
   });
 
-  it('reports a failed write when closing the appended file fails', async () => {
+  /** The memory after a plain successful write of the wider plan. */
+  const writtenWider = async () => {
+    const expected = put('expected.jsonl', VALID);
+    expect(await run(['write', expected, WIDER_ID, put('data.json', DATA), DATE])).toMatchObject({ code: 0 });
+    fsSpy.writeFd = -1;
+    return readFileSync(expected);
+  };
+
+  it('reports a complete append as done when only closing the appended file fails', async () => {
+    const expected = await writtenWider();
     fsSpy.failClose = true;
     const file = put('memory.jsonl', VALID);
-    expect(await run(['write', file, WIDER_ID, put('data.json', DATA), DATE])).toEqual({ code: 1, out: '', err: 'cannot write the memory file\n' });
+    expect(await run(['write', file, WIDER_ID, put('data.json', DATA), DATE])).toEqual({ code: 0, out: `added ${WIDER_ID} (records: 2)\n`, err: '' });
     expect(fsSpy.writeFd).toBeGreaterThanOrEqual(0);
+    expect(readFileSync(file).equals(expected)).toBe(true);
+    expect(fsSpy.truncates).toEqual([]);
+    fsSpy.failClose = false;
+    const show = await run(['show', file]);
+    expect(show.out).toContain('| ema-cross | hour | fx-12 | 2 | 2 | 1.18 | waiting for a result |');
+    expect(show.out).not.toContain(WIDER_ID);
+  });
+
+  it('reports a failed write when closing fails and the file does not hold the append', async () => {
+    fsSpy.failClose = true;
+    const file = put('memory.jsonl', VALID);
+    fsSpy.onClose = () => truncateSync(file, Buffer.byteLength(VALID));
+    expect(await run(['write', file, WIDER_ID, put('data.json', DATA), DATE])).toEqual({ code: 1, out: '', err: 'cannot write the memory file\n' });
+    expect(readFileSync(file, 'utf8')).toBe(VALID);
+    // Nothing was written, so the plan is still on offer.
+    fsSpy.failClose = false;
+    fsSpy.onClose = undefined;
+    expect((await run(['show', file])).out).toContain(WIDER_ID);
+  });
+
+  it('cuts a complete append back when flushing it fails', async () => {
+    fsSpy.failFsync = true;
+    await refused({}, 'cannot write the memory file\n');
+    expect(fsSpy.truncates).toEqual([Buffer.byteLength(VALID)]);
+  });
+
+  it('keeps a complete append and exit code 0 when printing the success line fails', async () => {
+    const expected = await writtenWider();
+    const file = put('memory.jsonl', VALID);
+    let err = '';
+    const code = await main(['write', file, WIDER_ID, put('data.json', DATA), DATE], {
+      stdout: () => {
+        throw new Error(`EPIPE ${MARKER}`);
+      },
+      stderr: (s) => void (err += s),
+    });
+    expect({ code, err }).toEqual({ code: 0, err: '' });
+    expect(readFileSync(file).equals(expected)).toBe(true);
+    const show = await run(['show', file]);
+    expect(show.out).toContain('| ema-cross | hour | fx-12 | 2 | 2 | 1.18 | waiting for a result |');
+    expect(show.out).not.toContain(WIDER_ID);
   });
 
   it('still reports a failed write when cutting back fails too', async () => {
