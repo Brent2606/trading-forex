@@ -36,14 +36,15 @@ export const RUNS: readonly RunKind[] = ['vast', 'variabel', 'vast-dubbel', 'var
 
 /**
  * Problems with the prices of one pair, '' when complete: every bar the backtester sees (warm-up
- * included) must be a possible H1 bar in order, and the window must hold exactly the market hours.
+ * included) must be a possible H1 bar in order and in market hours, and the window must hold
+ * exactly the market hours.
  */
 export function coverageProblem(candles: readonly Candle[], cal: Pick<Calendar, 'start' | 'end'>): string {
   const sq = seriesProblem(candles, 'H1');
   if (sq) return sq;
   const inside = candles.filter((c) => c.t >= cal.start && c.t < cal.end);
   if (!inside.length) return 'no bars in the window';
-  const closed = inside.find((c) => !isFxOpen(c.t));
+  const closed = candles.find((c) => !isFxOpen(c.t));
   if (closed) return `a bar while the market is closed, ${new Date(closed.t).toISOString()}`;
   const have = new Set(inside.map((c) => c.t));
   let missing = 0;

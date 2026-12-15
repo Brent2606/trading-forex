@@ -5,8 +5,9 @@ import { financeTrades } from '../src/core/financing';
 import { ALL_SESSIONS, genomeId, normalize, type Genome } from '../src/core/genome';
 import { HOUR, isFxOpen } from '../src/core/time';
 import { combine, countedTrades, coverageProblem, cutSeries, drawdown, hourlyDeviation, runPair, runPopulation, testConfig, type Costs, type PairMeta, type PairRun, type RuleRun } from '../scripts/holdout/backtest';
-import { calendar, nyLocal, TEST_COSTS } from '../scripts/holdout/protocol';
-import { inventedSeries } from '../scripts/holdout/rehearsal';
+import { decide } from '../scripts/holdout/decision';
+import { calendar, GROUP_T, holmThresholds, nyLocal, TEST_COSTS } from '../scripts/holdout/protocol';
+import { inventedSeries } from '../scripts/holdout/invented';
 import { buildTables } from '../scripts/holdout/tables';
 
 const cal = calendar();
@@ -289,5 +290,36 @@ describe('bars the backtester must never see', () => {
     const warm = cutSeries(full.map((x, k) => (k === 3 ? { ...x, h: x.c * 0.5 } : x)), cal.end);
     expect(warm[3].t).toBeLessThan(cal.start);
     expect(coverageProblem(warm, cal)).toMatch(/impossible prices/);
+  });
+  it('refuses a valid-looking Saturday bar in the warm-up before the window', () => {
+    const saturday = nyLocal(2027, 0, 30, 12);
+    expect(saturday).toBeGreaterThan(full[0].t);
+    expect(saturday).toBeLessThan(cal.start);
+    expect(isFxOpen(saturday)).toBe(false);
+    const withSaturday = [...full.filter((x) => x.t < saturday), { t: saturday, o: 1.1, h: 1.1, l: 1.1, c: 1.1, v: 1 }, ...full.filter((x) => x.t > saturday)];
+    expect(coverageProblem(cutSeries(withSaturday, cal.end), cal)).toMatch(/market is closed/);
+    expect(coverageProblem(cutSeries(full, cal.end), cal)).toBe('');
+  });
+});
+
+describe('tables for an unassessable round', () => {
+  it("gives all 8 + 200 rows with zero figures for a 'niet te beoordelen' decision", () => {
+    const rr = (rule: number): RuleRun => ({ rule, id: `r${rule}`, trades: [], usd: 0, allTrades: 0, financing: { costUsd: 0, creditUsd: 0, wednesdayTrades: 0 }, equity: { t: [], dev: [] } });
+    const runs = (list: RuleRun[]) => ({ vast: list, variabel: list, 'vast-dubbel': list, 'variabel-dubbel': list });
+    const eight = runs(Array.from({ length: 8 }, (_, k) => rr(k)));
+    const controls = runs(Array.from({ length: 200 }, (_, k) => rr(8 + k)));
+    const none = { eight: [], eightDouble: [], controls: { n: 0, sum: 0n }, complete: false };
+    const decision = decide({ W: 50, groupT: GROUP_T, holmT: holmThresholds(), rules: 8, variants: { vast: none, variabel: none } });
+    expect(decision.outcome).toBe('niet te beoordelen');
+    const tables = buildTables(eight, controls, costs, 50, decision);
+    expect(tables.rules).toHaveLength(208);
+    expect(tables.rules.map((r) => r.group)).toEqual([...Array.from({ length: 8 }, () => 'acht'), ...Array.from({ length: 200 }, () => 'controle')]);
+    const zero = { trades: 0, sumR: 0, meanR: 0, usd: 0, ddPct: 0, ddR: 0, unmatched: 0 };
+    for (const row of tables.rules) {
+      expect(row.vast).toEqual(zero);
+      expect(row.variabel).toEqual(zero);
+      expect(row.verschil).toEqual(zero);
+    }
+    expect(tables.decision).toBe(decision);
   });
 });

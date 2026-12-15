@@ -192,46 +192,33 @@ describe('the group decision', () => {
       expect(Object.entries(n.c).filter(([, ok]) => !ok).map(([k]) => k)).toEqual(['neweyWest']);
       expect(Object.entries(o.c).filter(([, ok]) => !ok).map(([k]) => k)).toEqual(['ordinary']);
     });
-    it(`${v}: halves, largest trade, pair and rule`, () => {
-      // First half exactly zero / one by moving whole sums between weeks of the halves.
-      const half = (delta: bigint) => {
-        const first = pass.slice(0, 25).reduce((a, b) => a + b, 0n);
-        const x = [...pass];
-        x[0] -= first - delta;
-        x[30] += first - delta;
-        return tradesFor(x);
-      };
-      expect(at({ eight: half(0n) }).c.firstHalf).toBe(false);
-      expect(at({ eight: half(1n) }).c.firstHalf).toBe(true);
-      const second = (delta: bigint) => {
-        const x = [...pass];
-        const rest = pass.slice(25).reduce((a, b) => a + b, 0n);
-        x[49] -= rest - delta;
-        x[1] += rest - delta;
-        return tradesFor(x);
-      };
-      expect(at({ eight: second(0n) }).c.secondHalf).toBe(false);
-      expect(at({ eight: second(1n) }).c.secondHalf).toBe(true);
-      // 500 trades: the group under test holds 10^9 in pieces; everything else sums to delta.
-      const M = 1_000_000_000n;
-      const shaped = (what: 'trade' | 'pair' | 'rule', delta: bigint): TradeU[] =>
-        Array.from({ length: 500 }, (_, k): TradeU => {
-          const week = k % W;
-          if (what === 'trade') return { rule: k % 8, pair: PAIRS[k % 4], week, u: k === 0 ? M : k === 1 ? delta : 0n };
-          // Ten trades of M/10 on pair AAA (rule 0); one trade of delta elsewhere; the rest zero elsewhere.
-          const inGroup = k < 10;
-          const u = inGroup ? M / 10n : k === 10 ? delta : 0n;
-          return what === 'pair'
-            ? { rule: k % 8, pair: inGroup ? 'AAA' : 'BBB', week, u }
-            : { rule: inGroup ? 0 : 1 + (k % 7), pair: PAIRS[k % 4], week, u };
-        });
-      for (const [what, name] of [['trade', 'withoutLargestTrade'], ['pair', 'withoutLargestPair'], ['rule', 'withoutLargestRule']] as const) {
-        expect(at({ eight: shaped(what, 0n) }).c[name]).toBe(false);
-        expect(at({ eight: shaped(what, 1n) }).c[name]).toBe(true);
-        expect(at({ eight: shaped(what, -1n) }).c[name]).toBe(false);
+    it(`${v}: halves, largest trade, pair and rule each decide alone through decide()`, () => {
+      // BASE: weekly sums 90 000 (even weeks) and 110 000 (odd weeks), 500 trades, S = 5 000 000.
+      const BASE = Array.from({ length: W }, (_, t) => (t % 2 === 0 ? 90_000n : 110_000n));
+      const S = BASE.reduce((a, b) => a + b, 0n);
+      expect([tradesFor(BASE).length, S]).toEqual([500, 5_000_000n]);
+      // Only this variant gets the fixture; the other keeps plain BASE, and eightDouble stays BASE.
+      const decideWith = (fixture: TradeU[]) => run(BASE, p, v === 'vast' ? { eight: fixture } : {}, v === 'variabel' ? { eight: fixture } : {});
+      const failing = (d: ReturnType<typeof run>) =>
+        [...Object.entries(d.variants.vast.checks), ...Object.entries(d.variants.variabel.checks)].filter(([, ok]) => !ok).map(([k]) => k);
+      const base = run(BASE, p);
+      expect([base.outcome, failing(base)]).toEqual(['gehaald', []]);
+      // Weeks from..to (inclusive) zeroed except +100 000 + delta in week `plus` and -100 000 in week `minus`.
+      const zeroed = (from: number, to: number, plus: number, minus: number, delta: bigint) =>
+        BASE.map((x, t) => (t < from || t > to ? x : t === plus ? 100_000n + delta : t === minus ? -100_000n : 0n));
+      const fixtures: readonly (readonly [string, (delta: bigint) => TradeU[]])[] = [
+        ['firstHalf', (delta) => tradesFor(zeroed(0, 24, 3, 8, delta))],
+        ['secondHalf', (delta) => tradesFor(zeroed(25, 49, 30, 35, delta))],
+        ['withoutLargestTrade', (delta) => [...tradesFor(BASE), { rule: 0, pair: 'AAA', week: 0, u: S - delta }, { rule: 0, pair: 'AAA', week: 0, u: -(S - delta) }]],
+        ['withoutLargestPair', (delta) => [...tradesFor(BASE).map((t) => ({ ...t, pair: 'AAA' })), { rule: 0, pair: 'BBB', week: 0, u: delta }, { rule: 0, pair: 'AAA', week: 0, u: -delta }]],
+        ['withoutLargestRule', (delta) => [...tradesFor(BASE).map((t) => ({ ...t, rule: 0 })), { rule: 1, pair: 'AAA', week: 0, u: delta }, { rule: 0, pair: 'AAA', week: 0, u: -delta }]],
+      ];
+      for (const [target, make] of fixtures) {
+        const zero = decideWith(make(0n));
+        expect([target, zero.outcome, failing(zero)]).toEqual([target, 'niet gehaald', [target]]);
+        const one = decideWith(make(1n));
+        expect([target, one.outcome, failing(one)]).toEqual([target, 'gehaald', []]);
       }
-      // A failing condition alone turns a pass into a failure.
-      expect(at({ eight: half(0n) }).d.outcome).toBe('niet gehaald');
     });
   }
 });
