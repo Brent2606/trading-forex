@@ -1,0 +1,386 @@
+import { luckBar } from '../core/evidence';
+import { SESSION_NAMES, sessionBucket } from '../core/genome';
+import { isRecord } from '../core/record';
+import { REASONS, type ReasonCode, type ResultRecord } from '../memory/types';
+
+/**
+ * Failure analysis of one strategy test (PAPER research only). It reads synthetic or recorded trade results, never
+ * prices, and places no order. Every decision (verdict, reasons, border) is made on whole micro-R units with exact
+ * integer and BigInt arithmetic; the doubles it returns are for display only.
+ */
+
+export type Segment = 'selection' | 'test';
+
+export interface Trade {
+  time: number;
+  symbol: string;
+  segment: Segment;
+  rBefore: number;
+  rAfter: number;
+  regime: string | null;
+}
+
+export interface Input {
+  tries: number;
+  targetR: number;
+  checksFailed: boolean;
+  trades: Trade[];
+}
+
+export type InputErrorCode = 'not-object' | 'unknown-field' | 'missing-field' | 'bad-type' | 'bad-value';
+export interface InputError {
+  code: InputErrorCode;
+  field?: string;
+  index?: number;
+}
+export type ParseResult = { ok: true; input: Input } | { ok: false; error: InputError };
+
+const TOP_KEYS: ReadonlySet<string> = new Set(['tries', 'targetR', 'checksFailed', 'trades']);
+const TRADE_KEYS: ReadonlySet<string> = new Set(['time', 'symbol', 'segment', 'rBefore', 'rAfter', 'regime']);
+const MAX_TRIES = 1_000_000_000;
+const MAX_TRADES = 1_000_000;
+const MAX_TIME = 4_102_444_799_999;
+const SYMBOL = /^[A-Z0-9]{3,12}$/;
+const REGIME = /^[a-z]{1,20}(-[a-z]{1,20})?$/;
+const DAY = 86_400_000;
+const UNIT = 1e6;
+const MIN_TRADES = 30;
+
+class Stop {
+  constructor(readonly error: InputError) {}
+}
+
+function fail(code: InputErrorCode, field?: string, index?: number): never {
+  const error: InputError = { code };
+  if (field !== undefined) error.field = field;
+  if (index !== undefined) error.index = index;
+  throw new Stop(error);
+}
+
+const hasUnknown = (o: Record<string, unknown>, keys: ReadonlySet<string>) => Reflect.ownKeys(o).some((k) => typeof k !== 'string' || !keys.has(k));
+
+function own(o: Record<string, unknown>, key: string, field: string, index?: number): unknown {
+  if (!Object.hasOwn(o, key)) fail('missing-field', field, index);
+  return o[key];
+}
+
+/** A JSON number within [min, max] (an integer when `int`); -0 becomes 0. */
+function num(v: unknown, field: string, min: number, max: number, int: boolean, index?: number): number {
+  if (typeof v !== 'number') fail('bad-type', field, index);
+  if (!Number.isFinite(v) || (int && !Number.isInteger(v)) || v < min || v > max) fail('bad-value', field, index);
+  return v === 0 ? 0 : v;
+}
+
+function str(v: unknown, field: string, index?: number): string {
+  if (typeof v !== 'string') fail('bad-type', field, index);
+  return v;
+}
+
+function trade(v: unknown, index: number): Trade {
+  if (!isRecord(v)) fail('bad-type', 'trades', index);
+  if (hasUnknown(v, TRADE_KEYS)) fail('unknown-field', 'trades', index);
+  const time = num(own(v, 'time', 'trades.time', index), 'trades.time', 0, MAX_TIME, true, index);
+  const symbol = str(own(v, 'symbol', 'trades.symbol', index), 'trades.symbol', index);
+  if (!SYMBOL.test(symbol)) fail('bad-value', 'trades.symbol', index);
+  const segment = str(own(v, 'segment', 'trades.segment', index), 'trades.segment', index);
+  if (segment !== 'selection' && segment !== 'test') fail('bad-value', 'trades.segment', index);
+  const rBefore = num(own(v, 'rBefore', 'trades.rBefore', index), 'trades.rBefore', -1000, 1000, false, index);
+  const rAfter = num(own(v, 'rAfter', 'trades.rAfter', index), 'trades.rAfter', -1000, 1000, false, index);
+  const rawRegime = own(v, 'regime', 'trades.regime', index);
+  const regime = rawRegime === null ? null : str(rawRegime, 'trades.regime', index);
+  if (regime !== null && !REGIME.test(regime)) fail('bad-value', 'trades.regime', index);
+  return { time, symbol, segment, rBefore, rAfter, regime };
+}
+
+/** Checks any value JSON.parse can return; the first problem found, in schema order, is the answer. */
+export function parseInput(value: unknown): ParseResult {
+  try {
+    if (!isRecord(value)) fail('not-object');
+    if (hasUnknown(value, TOP_KEYS)) fail('unknown-field');
+    const tries = num(own(value, 'tries', 'tries'), 'tries', 1, MAX_TRIES, true);
+    const targetR = num(own(value, 'targetR', 'targetR'), 'targetR', 0.001, 1000, false);
+    const checksFailed = own(value, 'checksFailed', 'checksFailed');
+    if (typeof checksFailed !== 'boolean') fail('bad-type', 'checksFailed');
+    const list = own(value, 'trades', 'trades');
+    if (!Array.isArray(list)) fail('bad-type', 'trades');
+    if (list.length > MAX_TRADES) fail('bad-value', 'trades');
+    const trades: Trade[] = [];
+    for (let i = 0; i < list.length; i++) trades.push(trade(list[i], i));
+    return { ok: true, input: { tries, targetR, checksFailed, trades } };
+  } catch (e) {
+    if (e instanceof Stop) return { ok: false, error: e.error };
+    throw e;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Exact statistics
+// ---------------------------------------------------------------------------
+
+/** Exact sums of one series in micro-R: count, sum, populated UTC days and the clustered spread Q. */
+interface Exact {
+  n: number;
+  S: number;
+  G: number;
+  Q: bigint;
+}
+
+export interface Stat {
+  meanR: number | null;
+  se: number | null;
+  t: number | null;
+}
+
+const units = (r: number) => Math.round(r * UNIT);
+
+function exact(items: readonly { time: number; u: number }[]): Exact {
+  let S = 0;
+  const days = new Map<number, { s: number; c: number }>();
+  for (const { time, u } of items) {
+    S += u;
+    const d = Math.floor(time / DAY);
+    const g = days.get(d);
+    if (g) {
+      g.s += u;
+      g.c += 1;
+    } else days.set(d, { s: u, c: 1 });
+  }
+  const n = items.length;
+  const bn = BigInt(n);
+  const bS = BigInt(S);
+  let Q = 0n;
+  for (const g of days.values()) {
+    const x = bn * BigInt(g.s) - BigInt(g.c) * bS;
+    Q += x * x;
+  }
+  return { n, S, G: days.size, Q };
+}
+
+const computable = (e: Exact) => e.n > 0 && e.G >= 2 && e.Q > 0n;
+
+function stat(e: Exact): Stat {
+  const meanR = e.n === 0 ? null : e.S / e.n / UNIT;
+  if (!computable(e) || meanR === null) return { meanR, se: null, t: null };
+  const se = Math.sqrt(Number(BigInt(e.G) * e.Q) / (e.G - 1)) / e.n / e.n / UNIT;
+  return { meanR, se, t: meanR / se };
+}
+
+/** The sign of t - q/r for a computable series and a positive threshold q/r, decided exactly. */
+function cmpT(e: Exact, q: bigint, r: bigint): -1 | 0 | 1 {
+  if (e.S <= 0) return -1;
+  const S = BigInt(e.S);
+  const n = BigInt(e.n);
+  const left = S * S * n * n * (BigInt(e.G) - 1n) * r * r;
+  const right = q * q * BigInt(e.G) * e.Q;
+  return left > right ? 1 : left < right ? -1 : 0;
+}
+
+/** A positive finite double as exactly q / r with whole q and r (r a power of two when the value has a fraction). */
+export function dyadic(x: number): { q: bigint; r: bigint } {
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, x);
+  const bits = view.getBigUint64(0);
+  const e = Number((bits >> 52n) & 0x7ffn);
+  const frac = bits & ((1n << 52n) - 1n);
+  const M = e === 0 ? frac : frac | (1n << 52n);
+  const shift = (e === 0 ? 1 : e) - 1075;
+  return shift >= 0 ? { q: M << BigInt(shift), r: 1n } : { q: M, r: 1n << BigInt(-shift) };
+}
+
+// ---------------------------------------------------------------------------
+// Breakdowns
+// ---------------------------------------------------------------------------
+
+export interface Row {
+  /** The UTC year (a number), symbol, regime or session. */
+  name: string | number;
+  count: number;
+  meanBeforeR: number;
+  meanAfterR: number;
+  meanCostR: number;
+  sumAfterR: number;
+  /** This row's part of the summed negative rows (0..1), null unless its after-cost sum is negative. */
+  lossShare: number | null;
+}
+
+export interface Breakdowns {
+  year: Row[];
+  symbol: Row[];
+  regime: Row[];
+  session: Row[];
+}
+
+interface Acc {
+  name: string | number;
+  count: number;
+  before: number;
+  after: number;
+}
+
+type Unit = { time: number; symbol: string; regime: string | null; b: number; a: number };
+
+function group(items: readonly Unit[], key: (x: Unit) => string | number): Acc[] {
+  const map = new Map<string | number, Acc>();
+  for (const x of items) {
+    const k = key(x);
+    const acc = map.get(k) ?? { name: k, count: 0, before: 0, after: 0 };
+    acc.count += 1;
+    acc.before += x.b;
+    acc.after += x.a;
+    map.set(k, acc);
+  }
+  return [...map.values()];
+}
+
+function rows(accs: Acc[]): Row[] {
+  let negative = 0;
+  for (const a of accs) if (a.after < 0) negative += a.after;
+  return accs.map((a) => ({
+    name: a.name,
+    count: a.count,
+    meanBeforeR: a.before / a.count / UNIT,
+    meanAfterR: a.after / a.count / UNIT,
+    meanCostR: (a.before - a.after) / a.count / UNIT,
+    sumAfterR: a.after / UNIT,
+    lossShare: a.after < 0 ? a.after / negative : null,
+  }));
+}
+
+const byLoss = (x: Acc, y: Acc) => (x.after !== y.after ? (x.after < y.after ? -1 : 1) : x.name < y.name ? -1 : x.name > y.name ? 1 : 0);
+
+function breakdowns(items: readonly Unit[]): Breakdowns {
+  const year = group(items, (x) => new Date(x.time).getUTCFullYear()).sort((x, y) => (x.name as number) - (y.name as number));
+  const symbol = group(items, (x) => x.symbol).sort(byLoss);
+  const regime = group(items, (x) => x.regime ?? 'unknown').sort(byLoss);
+  const sessions = group(items, (x) => SESSION_NAMES[sessionBucket(x.time)]);
+  const session = SESSION_NAMES.flatMap((s) => sessions.filter((a) => a.name === s));
+  return { year: rows(year), symbol: rows(symbol), regime: rows(regime), session: rows(session) };
+}
+
+// ---------------------------------------------------------------------------
+// Verdict
+// ---------------------------------------------------------------------------
+
+export interface Analysis {
+  verdict: 'passed' | 'failed';
+  primary: ReasonCode | null;
+  /** Every reason, in REASONS order: none for a pass, one, or two for a border case. */
+  reasons: ReasonCode[];
+  border: boolean;
+  targetR: number;
+  checksFailed: boolean;
+  tries: number;
+  testCount: number;
+  selectionCount: number;
+  testBefore: Stat;
+  testAfter: Stat;
+  selectionAfter: Stat;
+  selectionT: number | null;
+  luckBar: number;
+  minDetectableR: number | null;
+  secondHalfMeanR: number | null;
+  breakdowns: Breakdowns;
+}
+
+const ORDER: readonly ReasonCode[] = REASONS.map((r) => r.code);
+
+export function analyse(input: Input): Analysis {
+  const T = units(input.targetR);
+  const test: Unit[] = [];
+  const selection: { time: number; u: number }[] = [];
+  for (const t of input.trades) {
+    const b = units(t.rBefore);
+    const a = units(t.rAfter);
+    if (t.segment === 'test') test.push({ time: t.time, symbol: t.symbol, regime: t.regime, b, a });
+    else selection.push({ time: t.time, u: a });
+  }
+  const before = exact(test.map((x) => ({ time: x.time, u: x.b })));
+  const after = exact(test.map((x) => ({ time: x.time, u: x.a })));
+  const sel = exact(selection);
+
+  // Chronological halves; Array.prototype.sort is stable, so equal times keep their input order.
+  const sorted = [...test].sort((x, y) => x.time - y.time);
+  const late = sorted.slice(Math.ceil(sorted.length / 2));
+  let lateSum = 0;
+  for (const x of late) lateSum += x.a;
+
+  const n = BigInt(after.n);
+  const bT = BigInt(T);
+  const afterOk = computable(after);
+  const beforeOk = computable(before);
+  const selOk = computable(sel);
+  const meanAtTarget = BigInt(after.S) >= n * bT;
+  const mdrAbove = afterOk && 784n * BigInt(after.G) * after.Q > 100n * bT * bT * (BigInt(after.G) - 1n) * n * n * n * n;
+  const bar = luckBar(input.tries);
+  const { q: barQ, r: barR } = dyadic(bar);
+  const selLuck = input.tries > 1 && selOk && cmpT(sel, barQ, barR) <= 0;
+  const afterVs = (q: bigint, r: bigint) => (afterOk ? cmpT(after, q, r) : null);
+  const beforeVs = (q: bigint, r: bigint) => (beforeOk ? cmpT(before, q, r) : null);
+  const a2 = afterVs(2n, 1n);
+  const a6 = afterVs(6n, 1n);
+  const a17 = afterVs(17n, 10n);
+  const b2 = beforeVs(2n, 1n);
+  const b17 = beforeVs(17n, 10n);
+  const b23 = beforeVs(23n, 10n);
+
+  const passed =
+    !input.checksFailed && a2 !== null && a6 !== null && a2 >= 0 && a6 <= 0 && meanAtTarget && after.n >= MIN_TRADES && lateSum > 0;
+
+  let primary: ReasonCode | null = null;
+  let second: ReasonCode | null = null;
+  if (!passed) {
+    if (input.checksFailed || (a6 !== null && a6 > 0)) primary = 'measurement-error';
+    else if (selLuck) primary = 'selection-luck';
+    else if (after.n < MIN_TRADES || !afterOk || mdrAbove) primary = 'too-little-evidence';
+    else if (b2 === null || b2 < 0) primary = 'no-signal-before-costs';
+    else if (a2 !== null && a2 < 0) primary = 'signal-below-costs';
+    else if (lateSum <= 0) primary = 'not-persistent';
+    else primary = 'real-but-thin';
+
+    if (primary === 'no-signal-before-costs' && b17 !== null && b17 >= 0 && b2 !== null && b2 < 0 && a2 !== null && a2 < 0) second = 'signal-below-costs';
+    else if (primary === 'signal-below-costs' && b2 !== null && b2 >= 0 && b23 !== null && b23 <= 0) second = 'no-signal-before-costs';
+    else if (primary === 'signal-below-costs' && a17 !== null && a17 >= 0 && a2 !== null && a2 < 0) second = 'real-but-thin';
+  }
+  const reasons = ORDER.filter((c) => c === primary || c === second);
+  const testAfter = stat(after);
+  const selectionAfter = stat(sel);
+  return {
+    verdict: passed ? 'passed' : 'failed',
+    primary,
+    reasons,
+    border: second !== null,
+    targetR: T / UNIT,
+    checksFailed: input.checksFailed,
+    tries: input.tries,
+    testCount: after.n,
+    selectionCount: sel.n,
+    testBefore: stat(before),
+    testAfter,
+    selectionAfter,
+    selectionT: selectionAfter.t,
+    luckBar: bar,
+    minDetectableR: testAfter.se === null ? null : 2.8 * testAfter.se,
+    secondHalfMeanR: late.length === 0 ? null : lateSum / late.length / UNIT,
+    breakdowns: breakdowns(test),
+  };
+}
+
+/** The research-memory result for an analysis; the caller still validates it with the W-12 validator. */
+export function toResultRecord(analysis: Analysis, ids: { id: string; test: string; at: string }): ResultRecord {
+  return {
+    kind: 'result',
+    id: ids.id,
+    at: ids.at,
+    test: ids.test,
+    outcome: analysis.verdict,
+    reasons: [...analysis.reasons],
+    border: analysis.border,
+    metrics: {
+      trades: analysis.testCount,
+      beforeCosts: { meanR: analysis.testBefore.meanR, t: analysis.testBefore.t },
+      afterCosts: { meanR: analysis.testAfter.meanR, t: analysis.testAfter.t },
+      minDetectableR: analysis.minDetectableR,
+    },
+    note: null,
+  };
+}
