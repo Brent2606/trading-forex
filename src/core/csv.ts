@@ -182,6 +182,11 @@ export function parseCsv(text: string, filename = ''): CsvImport {
   let skipped = 0;
   for (let i = start; i < lines.length; i++) {
     const cells = lines[i].split(delim).map((s) => s.trim().replace(/^"|"$/g, ''));
+    // A separate time column needs a real time; a blank cell would default to midnight.
+    if (map.time >= 0 && !cells[map.time]?.trim()) {
+      skipped++;
+      continue;
+    }
     const t = parseDateTime(cells[map.date] ?? '', map.time >= 0 ? (cells[map.time] ?? '') : '');
     const o = Number(cells[map.o]);
     const h = Number(cells[map.h]);
