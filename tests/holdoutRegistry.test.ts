@@ -11,6 +11,7 @@ import { HOUR, nyOffsetMs } from '../src/core/time';
 import { builtGit } from '../scripts/holdout/git';
 import { calendar, DEFAULT_T, expectedHour, GROUP_T, holmThresholds, MARKET_HOURS_RULE, marketHours, MAX_DRAWS, MAX_FINANCING_BYTES, MAX_LAB_STATUS_BYTES, MAX_PAIRS, MAX_PRICE_FILE_BYTES, nyLocal, Refusal, REQUIREMENTS, scheduledClosures, seal, sha256, TEST_COSTS, unseal, weekOf, ZERO_LINK } from '../scripts/holdout/protocol';
 import { recordRound } from '../scripts/holdout/record';
+import { parseBars } from '../scripts/holdout/selection';
 import { main as recordMain } from '../scripts/holdout/record-cli';
 import { checkHead, cliMessage, FORMAT, markerFile, readChain, readInput, recordFile, resultFile, writeExclusive, type Mode, type RoundRecord } from '../scripts/holdout/registry';
 import { computeResult, runTest, validateTestPrices, verifyBeforeTest, type TestDeps } from '../scripts/holdout/test';
@@ -721,13 +722,13 @@ describe('closed output channels (sentinel 98765432)', () => {
       ['65 pairs', pairs65, 'test prices: more than 64 pairs'],
       ['unknown pair', '{"pairs":{"GBPUSD":[]}}', 'test prices: a pair that is not in the record'],
       ['not a list', '{"pairs":{"EURUSD":{}}}', 'test prices: EURUSD: bars must be a list'],
-      ['missing field', withBars((b) => [{ t: cal.start, o: 1, h: 1, l: 1, c: 1 }, ...b.slice(1)]), malformed],
-      ['text field', withBars((b) => [{ ...flat(cal.start), o: '98765432' }, ...b.slice(1)]), malformed],
+      ['missing field', withBars((b) => [{ t: good[0].t, o: 1, h: 1, l: 1, c: 1 }, ...b.slice(1)]), malformed],
+      ['text field', withBars((b) => [{ ...flat(good[0].t), o: '98765432' }, ...b.slice(1)]), malformed],
       ['infinite', `{"pairs":{"EURUSD":[{"t":${cal.start},"o":1e400,"h":1,"l":1,"c":1,"v":0}]}}`, malformed],
-      ['off the grid', withBars((b) => [{ ...flat(cal.start + 1) }, ...b.slice(1)]), malformed],
-      ['a jump', withBars((b) => b.map((x, k) => (k === 300 ? { ...(x as object), o: 98765432, h: 98765432 } : x))), malformed],
+      ['off the grid', withBars((b) => [flat(good[0].t + 1), ...b.slice(1)]), malformed],
+      ['a jump', withBars((b) => b.map((x, k) => (k === 300 ? flat(good[300].t, 98765432) : x))), malformed],
       ['no valid Date', insert(flat(8640000003600000)), malformed],
-      ['structure before coverage', withBars((b) => [flat(nyLocal(2027, 0, 30, 12)), ...b.slice(0, 5), { ...flat(cal.start + 1) }]), malformed],
+      ['structure before coverage', withBars((b) => [...b.slice(0, 5), flat(nyLocal(2027, 0, 30, 12)), flat(cal.start + 1)]), malformed],
       ['no pairs', '{"pairs":{}}', noBar('2027-01-31T22:00:00.000Z')],
       ['an empty list', '{"pairs":{"EURUSD":[]}}', noBar('2027-01-31T22:00:00.000Z')],
       ['two bars', JSON.stringify({ pairs: { EURUSD: [flat(cal.start), flat(cal.start + HOUR)] } }), noBar('2027-02-01T00:00:00.000Z')],
@@ -752,6 +753,9 @@ describe('closed output channels (sentinel 98765432)', () => {
       expect(want).not.toMatch(S);
       expect(readdirSync(reg), name).toEqual([recordFile(1)]);
     }
+    // The jump row fails on the jump between bars, not on another fault.
+    const jump = JSON.parse(rows.find((x) => x[0] === 'a jump')![1]!).pairs.EURUSD;
+    expect(() => parseBars(jump, 'x')).toThrow('x: a price jump at bar 300');
     // An open bar after the end is allowed (cut later); optional bars inside a closure are kept.
     const r = unseal(rec) as unknown as RoundRecord;
     const inClosure = Date.parse('2027-12-24T18:00:00.000Z');
@@ -763,4 +767,34 @@ describe('closed output channels (sentinel 98765432)', () => {
     expect(readdirSync(reg).sort()).toEqual([recordFile(1), markerFile(1), resultFile(1)].sort());
     expect(refused(() => testCommand([reg, '1', sha256(rec), p], env))).toBe('this round was tested already');
   }, 30_000);
+  it('with two pairs checks the structure of every pair first, then the coverage in record order', () => {
+    const reg = join(fresh(), 'reg');
+    mkdirSync(reg);
+    const cal = calendar(0);
+    const two = ['EURUSD', 'GBPUSD'];
+    const rec = seal(body(1, ZERO_LINK, 0, 'echt', {
+      data: { pairs: 2, bars: 3000, lastBar: cal.T - HOUR, hash: 'e'.repeat(64), commitment: 'd'.repeat(64) },
+      pairs: two.map((symbol) => ({ symbol, pip: 0.0001, spreadPips: 1, conv: { kind: 'one' } })),
+      marketHours: marketHours(cal, two),
+      financing: { source: 'broker', asOf: cal.asOf, note: '', pairs: Object.fromEntries(two.map((s) => [s, { longPipsPerNight: 1, shortPipsPerNight: -1 }])) },
+    }));
+    writeFileSync(join(reg, recordFile(1)), rec);
+    const env = { now: () => cal.end, git: () => ({ commit: COMMIT, clean: true }) };
+    const bars = (drop?: number) => JSON.parse(complete(0, 1, drop)).pairs.EURUSD as ReturnType<typeof flat>[];
+    const g16 = Date.parse('2027-12-24T16:00:00.000Z');
+    const gap = bars(g16);
+    const closedAfterEnd = [...bars(), flat(cal.end + 14 * HOUR)];
+    const rows: [string, Record<string, unknown>, string][] = [
+      ['a gap in the first, bad bars in the second', { EURUSD: gap, GBPUSD: [{ t: gap[0].t, o: 1, h: 1, l: 1, c: 1 }, ...gap.slice(1)] }, 'test prices: GBPUSD: malformed bars'],
+      ['the second pair first, closed after the end', { GBPUSD: closedAfterEnd, EURUSD: gap }, 'test prices: EURUSD: no bar at 2027-12-24T16:00:00.000Z'],
+      ['the second pair first, empty', { GBPUSD: [], EURUSD: gap }, 'test prices: EURUSD: no bar at 2027-12-24T16:00:00.000Z'],
+      ['only the second pair incomplete', { GBPUSD: closedAfterEnd, EURUSD: bars() }, 'test prices: GBPUSD: a bar while the market is closed at 2028-01-15T12:00:00.000Z'],
+    ];
+    for (const [name, pairs, want] of rows) {
+      const p = join(fresh(), 'p.json');
+      writeFileSync(p, JSON.stringify({ pairs }));
+      expect(refused(() => testCommand([reg, '1', sha256(rec), p], env)), name).toBe(want);
+      expect(readdirSync(reg), name).toEqual([recordFile(1)]);
+    }
+  });
 });
