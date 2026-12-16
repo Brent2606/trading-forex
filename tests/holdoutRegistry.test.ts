@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -8,7 +9,7 @@ import { DEFAULT_LAB, scoreSettings } from '../src/core/lab';
 import { Rng } from '../src/core/rng';
 import { SCORE_RULES } from '../src/core/scoreSettings';
 import { HOUR, nyOffsetMs } from '../src/core/time';
-import { builtGit } from '../scripts/holdout/git';
+import { builtGit, type GitState } from '../scripts/holdout/git';
 import { calendar, DEFAULT_T, expectedHour, GROUP_T, holmThresholds, MARKET_HOURS_RULE, marketHours, MAX_DRAWS, MAX_FINANCING_BYTES, MAX_LAB_STATUS_BYTES, MAX_PAIRS, MAX_PRICE_FILE_BYTES, nyLocal, Refusal, REQUIREMENTS, scheduledClosures, seal, sha256, TEST_COSTS, unseal, weekOf, ZERO_LINK } from '../scripts/holdout/protocol';
 import { recordRound } from '../scripts/holdout/record';
 import { parseBars } from '../scripts/holdout/selection';
@@ -613,6 +614,144 @@ describe('the built commands (Vite SSR bundles)', () => {
   it('refuses code that the launcher did not build', () => {
     expect(refused(() => builtGit())).toBe('git: this code was not built by scripts/holdout/run.mjs');
   });
+  it('the measurement and rehearsal entry modules run nothing when imported: no output, no exit status, no files', async () => {
+    vi.resetModules();
+    const log = vi.spyOn(console, 'log');
+    const err = vi.spyOn(console, 'error');
+    const code = process.exitCode;
+    const argv = process.argv;
+    const d = fresh();
+    const tmp = process.env.TMPDIR;
+    // Every temporary folder the rehearsal could create is counted, and tmpdir() points into d.
+    const made: unknown[] = [];
+    vi.doMock('node:fs', async (importOriginal) => {
+      const fs = await importOriginal<typeof import('node:fs')>();
+      return { ...fs, mkdtempSync: (...a: unknown[]) => (made.push(a), Reflect.apply(fs.mkdtempSync, fs, a)) };
+    });
+    try {
+      process.env.TMPDIR = d;
+      expect((await import('node:fs')).mkdtempSync).not.toBe(mkdtempSync);
+      // Arguments each command would act on if it ran: a small measurement, a valid rehearsal seed.
+      process.argv = [argv[0], argv[1], '7', '12', '4'];
+      const power = await import('../scripts/holdout/power-cli');
+      process.argv = [argv[0], argv[1], '20270115'];
+      const rehearsal = await import('../scripts/holdout/rehearsal-cli');
+      for (const m of [power, rehearsal]) expect(typeof m.main).toBe('function');
+      expect(log).not.toHaveBeenCalled();
+      expect(err).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(code);
+      expect(made).toEqual([]);
+      expect(readdirSync(d)).toEqual([]);
+    } finally {
+      if (tmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = tmp;
+      vi.doUnmock('node:fs');
+      vi.resetModules();
+      process.argv = argv;
+      process.exitCode = code;
+      log.mockRestore();
+      err.mockRestore();
+    }
+  });
+  it('invalid arguments give only the usage text and exit status 1; an unknown launcher command builds nothing', async () => {
+    const power = await import('../scripts/holdout/power-cli');
+    const rehearsal = await import('../scripts/holdout/rehearsal-cli');
+    const call = (main: (argv: string[]) => void, args: string[]) => {
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const code = process.exitCode;
+      try {
+        process.exitCode = undefined;
+        main(args);
+        return { out: log.mock.calls.map((c) => c.join(' ')), err: err.mock.calls.map((c) => c.join(' ')), status: process.exitCode };
+      } finally {
+        process.exitCode = code;
+        log.mockRestore();
+        err.mockRestore();
+      }
+    };
+    expect(call(power.main, ['x'])).toEqual({ out: [], err: ['usage: power [seed] [null periods] [periods per edge]'], status: 1 });
+    expect(call(rehearsal.main, ['1', '2'])).toEqual({ out: [], err: ['usage: rehearsal [seed]'], status: 1 });
+    const root = join(__dirname, '..');
+    const l = spawnSync(process.execPath, [join(root, 'scripts', 'holdout', 'run.mjs'), 'unknown'], { encoding: 'utf8', cwd: root });
+    expect(l.status).toBe(1);
+    expect(l.stdout).toBe('');
+    expect(l.stderr).toBe('usage: node scripts/holdout/run.mjs <record|test|rehearsal|power> [arguments...]\n');
+  });
+  it('the launcher keeps Git messages off the screen and refuses Git that reports another checkout', () => {
+    const root = join(__dirname, '..');
+    const launch = (git: string) => {
+      const bin = fresh();
+      writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "fatal: /private/98765432" >&2\n${git}\n`, { mode: 0o755 });
+      return spawnSync(process.execPath, [join(root, 'scripts', 'holdout', 'run.mjs'), 'rehearsal', 'x', 'y'], { encoding: 'utf8', cwd: root, env: { ...process.env, PATH: bin, HOLDOUT_TEST_OTHER: fresh() } });
+    };
+    // A failing Git read, and a Git that answers for another (clean) checkout. The path reaches the
+    // stand-in Git through the environment, so no folder name becomes part of the shell source.
+    for (const git of ['exit 128', `printf '%s\\n' "$HOLDOUT_TEST_OTHER"\necho ${'b'.repeat(40)}`]) {
+      const l = launch(git);
+      expect(l.status).toBe(1);
+      expect(l.stdout).toBe('');
+      expect(l.stderr).toBe('refused: the command could not be built\n');
+    }
+  });
+  it('the launcher reads Git only for its own checkout, whatever GIT_DIR or GIT_WORK_TREE say', () => {
+    const root = join(__dirname, '..');
+    const elsewhere = join(fresh(), '98765432');
+    // A stand-in Git, so the host's Git and the state of this checkout play no part: it fails when it
+    // sees GIT_DIR or GIT_WORK_TREE or runs outside the checkout, and otherwise reports this checkout,
+    // a fixed commit and a clean tree.
+    const bin = fresh();
+    const git = [
+      '#!/bin/sh',
+      'if [ -n "${GIT_DIR+x}" ] || [ -n "${GIT_WORK_TREE+x}" ]; then exit 128; fi',
+      'if [ "$(pwd -P)" != "$HOLDOUT_TEST_ROOT" ]; then exit 128; fi',
+      'case "$1" in',
+      `  rev-parse) printf '%s\\n' "$HOLDOUT_TEST_ROOT"; echo ${'b'.repeat(40)} ;;`,
+      '  status) ;;',
+      '  *) exit 128 ;;',
+      'esac',
+      '',
+    ].join('\n');
+    writeFileSync(join(bin, 'git'), git, { mode: 0o755 });
+    const env = { ...process.env, PATH: bin, GIT_DIR: elsewhere, GIT_WORK_TREE: elsewhere, HOLDOUT_TEST_ROOT: realpathSync(root) };
+    const l = spawnSync(process.execPath, [join(root, 'scripts', 'holdout', 'run.mjs'), 'rehearsal', 'x', 'y'], { encoding: 'utf8', cwd: root, env });
+    // Git still read this checkout, so the rehearsal was built and refused only its arguments.
+    expect(l.status).toBe(1);
+    expect(l.stdout).toBe('');
+    expect(l.stderr).toBe('usage: rehearsal [seed]\n');
+  }, 40_000);
+
+  const run = (bundle: string, args: string[]) => spawnSync(process.execPath, [bundle, ...args], { encoding: 'utf8', cwd: join(__dirname, '..') });
+  it('start only their own command, refuse code built from another commit, and keep the rehearsal away from record and test', async () => {
+    const { buildCommand } = (await import('../scripts/holdout/run.mjs' as string)) as { buildCommand: (c: string, out: string, s: GitState) => Promise<string> };
+    const out = fresh();
+    const other = { commit: 'b'.repeat(40), clean: true };
+    const test = await buildCommand('test', join(out, 't'), other);
+    const record = await buildCommand('record', join(out, 'r'), other);
+    const rehearsal = await buildCommand('rehearsal', join(out, 'h'), other);
+    const t0 = run(test, []);
+    expect(t0.status).toBe(1);
+    expect(t0.stderr).toMatch(/^refused: usage: test/);
+    expect(t0.stderr + t0.stdout).not.toMatch(/lab status|usage: record/);
+    const r0 = run(record, []);
+    expect(r0.status).toBe(1);
+    expect(r0.stderr).toMatch(/^refused: usage: record/);
+    expect(r0.stderr + r0.stdout).not.toMatch(/usage: test/);
+    const h = readFileSync(rehearsal, 'utf8');
+    expect(h).not.toMatch(/usage: record|usage: test|process\.argv\[[13]\]|__HOLDOUT_BUILD__|run\.mjs/);
+    expect(run(rehearsal, ['x', 'y']).status).toBe(1);
+    // A bundle built from another commit, started in the right checkout: refused before the look.
+    const reg = fresh();
+    const rec = seal(body(1, ZERO_LINK, 0));
+    writeFileSync(join(reg, recordFile(1)), rec);
+    writeFileSync(join(reg, 'prices.json'), '{"pairs":{}}');
+    const stale = run(test, [reg, '1', sha256(rec), join(reg, 'prices.json')]);
+    expect(stale.status).toBe(1);
+    expect(stale.stderr).toMatch(/HEAD is not the recorded commit/);
+    expect(readdirSync(reg).sort()).toEqual(['prices.json', recordFile(1)]);
+    // Code that the launcher did not build has no Git state at all.
+    expect(() => builtGit()).toThrow(/not built by scripts\/holdout\/run.mjs/);
+  }, 40_000);
 });
 
 describe('closed output channels (sentinel 98765432)', () => {
