@@ -483,7 +483,11 @@ export function runBacktest(cfg: BacktestConfig): BacktestResult {
     if (peak > 0 && dd / peak > maxDdPct) maxDdPct = dd / peak;
   }
   const stats = computeStats(
-    trades.map((t) => ({ net: t.net, closeTime: c[t.exitIdx].t })),
+    trades.map((t) => {
+      // R multiple as in lab.ts genomeR: only with a stop (risk > 0) and a finite quotient.
+      const ratio = t.risk > 0 ? t.net / t.risk : NaN;
+      return { net: t.net, closeTime: c[t.exitIdx].t, r: Number.isFinite(ratio) ? ratio : null };
+    }),
     cfg.startBalance,
   );
   return {
