@@ -35,6 +35,11 @@ const REASON: Record<string, string> = {
   signal: 'Strategy exit',
 };
 
+type EditField = 'sl' | 'tp' | 'trail';
+type EditValues = Record<EditField, string>;
+const EDIT_FIELDS: readonly EditField[] = ['sl', 'tp', 'trail'];
+const isEditField = (f: string | undefined): f is EditField => (EDIT_FIELDS as readonly (string | undefined)[]).includes(f);
+
 export function initDesk(app: App): Desk {
   const posBody = $('pos-body');
   const ordBody = $('ord-body');
@@ -43,7 +48,10 @@ export function initDesk(app: App): Desk {
   const cells = new Map<number, { price: HTMLElement; pips: HTMLElement; pl: HTMLElement; sl: HTMLElement }>();
   const ordCells = new Map<number, HTMLElement>();
   const alCells = new Map<number, HTMLElement>();
-  let editing: { id: number; sl: string; tp: string; trail: string } | null = null;
+  // `base` holds the values shown when EDIT was opened; `draft` holds what is typed. Save only
+  // sends the fields whose draft differs from the base, so a stop that a trailing stop moved
+  // while the editor was open is not overwritten with the stale displayed value.
+  let editing: { id: number; base: EditValues; draft: EditValues } | null = null;
 
   const sideHtml = (s: 'buy' | 'sell') => `<span class="side-${s}">${s.toUpperCase()}</span>`;
   const px = (symbol: string, v: number | null) => (v === null ? '<span class="dim">—</span>' : fmtPrice(v, getInstrument(symbol).digits));
@@ -78,9 +86,9 @@ export function initDesk(app: App): Desk {
           return (
             row +
             `<tr class="edit-row" data-edit="${p.id}"><td colspan="11"><span class="inl">
-              <label>S/L <input type="number" step="any" data-f="sl" value="${escapeHtml(editing.sl)}" /></label>
-              <label>T/P <input type="number" step="any" data-f="tp" value="${escapeHtml(editing.tp)}" /></label>
-              <label>Trail pips <input type="number" step="0.1" min="0" data-f="trail" value="${escapeHtml(editing.trail)}" /></label>
+              <label>S/L <input type="number" step="any" data-f="sl" value="${escapeHtml(editing.draft.sl)}" /></label>
+              <label>T/P <input type="number" step="any" data-f="tp" value="${escapeHtml(editing.draft.tp)}" /></label>
+              <label>Trail pips <input type="number" step="0.1" min="0" data-f="trail" value="${escapeHtml(editing.draft.trail)}" /></label>
               <button type="button" class="btn ok" data-a="save">Save</button>
               <button type="button" class="btn" data-a="cancel">Cancel</button>
               <span class="dim">Empty = none</span></span></td></tr>`
@@ -118,8 +126,9 @@ export function initDesk(app: App): Desk {
 
   posBody.addEventListener('input', (e) => {
     const inp = e.target as HTMLInputElement;
-    if (!editing || !inp.dataset.f) return;
-    editing[inp.dataset.f as 'sl' | 'tp' | 'trail'] = inp.value;
+    const f = inp.dataset.f;
+    if (!editing || !isEditField(f)) return;
+    editing.draft[f] = inp.value;
   });
   posBody.addEventListener('click', (e) => {
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-a]');
@@ -148,28 +157,39 @@ export function initDesk(app: App): Desk {
     } else if (a === 'rev') report(app.engine.reverse(id));
     else if (a === 'edit') {
       const inst = getInstrument(p.symbol);
-      editing = {
-        id,
+      const shown: EditValues = {
         sl: p.sl === null ? '' : fmtPrice(p.sl, inst.digits),
         tp: p.tp === null ? '' : fmtPrice(p.tp, inst.digits),
         trail: p.trailPips === null ? '' : String(p.trailPips),
       };
+      editing = { id, base: { ...shown }, draft: { ...shown } };
       renderPositions();
       return;
     } else if (a === 'cancel') {
       editing = null;
       renderPositions();
       return;
-    } else if (a === 'save' && editing) {
+    } else if (a === 'save' && editing && editing.id === id) {
       const parse = (s: string) => (s.trim() === '' ? null : Number(s));
-      const sl = parse(editing.sl);
-      const tp = parse(editing.tp);
-      const trail = parse(editing.trail);
-      if ([sl, tp, trail].some((v) => v !== null && (!Number.isFinite(v) || v <= 0))) {
+      const draft = { sl: parse(editing.draft.sl), tp: parse(editing.draft.tp), trail: parse(editing.draft.trail) };
+      if (EDIT_FIELDS.some((f) => draft[f] !== null && (!Number.isFinite(draft[f]) || draft[f] <= 0))) {
         report({ ok: false, error: 'Enter positive numbers or leave a field empty' });
         return;
       }
-      const r = app.engine.modify(id, { sl, tp, trailPips: trail });
+      // Only fields that differ (as numbers) from the value shown when EDIT opened are sent;
+      // omitted fields keep the engine's current value, null clears a field.
+      const base = editing.base;
+      const changed = (f: EditField) => draft[f] !== parse(base[f]);
+      const changes: Parameters<typeof app.engine.modify>[1] = {};
+      if (changed('sl')) changes.sl = draft.sl;
+      if (changed('tp')) changes.tp = draft.tp;
+      if (changed('trail')) changes.trailPips = draft.trail;
+      if (Object.keys(changes).length === 0) {
+        editing = null;
+        renderPositions();
+        return;
+      }
+      const r = app.engine.modify(id, changes);
       report(r);
       if (r.ok) {
         editing = null;
