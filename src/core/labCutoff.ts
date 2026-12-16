@@ -179,6 +179,8 @@ const BAR_KEYS = ['t', 'o', 'h', 'l', 'c', 'v'] as const;
 /**
  * Reads an export as it is on disk: the bytes themselves, strictly. Bars after T are refused and
  * never cut away. The text must be exactly what exportText makes of what it holds.
+ * Right after the structural check the source is compared first, before the universe and the
+ * label: a readable export of another source is always foreign, also under an invalid label or universe.
  */
 export function readExport(bytes: Uint8Array, universe: readonly string[], label: string, o: ExportOptions = {}): ExportResult {
   if (!(bytes.length <= limitOf(o))) return { ok: false, reason: 'de export is te groot' };
@@ -197,11 +199,11 @@ export function readExport(bytes: Uint8Array, universe: readonly string[], label
   }
   const shape = 'de export heeft niet de vaste opbouw';
   if (!keysAre(v, ['source', 'datasets']) || typeof v.source !== 'string' || !Array.isArray(v.datasets)) return { ok: false, reason: shape };
+  const source = exportSource(label);
+  if (v.source !== source) return { ok: false, reason: 'export hoort bij een andere bron', foreign: true };
   const bad = universeProblem(universe);
   if (bad) return { ok: false, reason: bad };
   if (!validLabel(label)) return { ok: false, reason: 'het bronlabel is ongeldig' };
-  const source = exportSource(label);
-  if (v.source !== source) return { ok: false, reason: 'export hoort bij een andere bron', foreign: true };
   if (v.datasets.length !== universe.length) return { ok: false, reason: 'de export heeft andere paren' };
   const series: { symbol: string; candles: Candle[] }[] = [];
   for (let k = 0; k < universe.length; k++) {

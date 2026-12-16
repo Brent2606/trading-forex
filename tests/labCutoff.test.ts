@@ -61,6 +61,7 @@ describe('T, S and the last bar', () => {
     expect(LAB_CUTOFF_T).toBe(Date.UTC(2027, 0, 15, 22, 0, 0));
     expect(LAB_CUTOFF_S).toBe(Date.UTC(2027, 0, 31, 22, 0, 0));
     expect(LAB_CUTOFF_S).toBe(nyLocal(2027, 0, 31, 17));
+    expect(LAB_CUTOFF_S).toBe(calendar(0).start);
     expect(new Date(finalBarStart(T)).toISOString()).toBe('2027-01-15T21:00:00.000Z');
     expect(finalBarStart(T)).toBe(finalBarAt(cal.T));
     expect(finalBarStart(T)).toBe(nyLocal(2027, 0, 15, 16));
@@ -116,6 +117,23 @@ describe('cutAtT', () => {
     expect(cutAtT(monday, FINAL)).toEqual(good[sym]);
     const r = { ...good, [sym]: monday };
     expect(built(r).ok && new TextDecoder().decode(must(built(r)).bytes)).toBe(TEXT);
+  });
+
+  it('a Sunday 17:30 New York history with the forming 17:00 bar and later 18:00 and 19:00 bars cuts to the Saturday history', () => {
+    const opening = nyLocal(2027, 0, 17, 17);
+    const fetched = opening + 30 * MIN;
+    const hist = series(sym, fetched);
+    expect(hist.at(-1)!.t).toBe(opening);
+    const forming = hist.at(-1)!;
+    const sunday = [...hist, { ...forming, t: nyLocal(2027, 0, 17, 18) }, { ...forming, t: nyLocal(2027, 0, 17, 19) }];
+    const late = [opening, nyLocal(2027, 0, 17, 18), nyLocal(2027, 0, 17, 19)];
+    expect(late[1]).toBe(opening + HOUR);
+    expect(late[2]).toBe(opening + 2 * HOUR);
+    for (const t of late) expect(sunday.map((c) => c.t)).toContain(t);
+    const cut = cutAtT(sunday, finalBarStart(T));
+    expect(cut).toEqual(cutAtT(good[sym], finalBarStart(T)));
+    expect(cut.at(-1)!.t).toBe(FINAL);
+    for (const t of late) expect(cut.some((c) => c.t === t), new Date(t).toISOString()).toBe(false);
   });
 
   it('keeps original values and order, and a series complete through T with one later bar stays complete', () => {
@@ -243,6 +261,7 @@ describe('the canonical export and its reader', () => {
     add('changed spread', edited((v) => (v.datasets[0].spreadPips = 0.7)), 'accepts');
     add('changed conversion', edited((v) => (v.datasets[3].conv.k *= 1.01)), 'accepts');
     add('changed kind', edited((v) => (v.datasets[1].conv = { kind: 'one' })), 'accepts');
+    add('altered pip', edited((v) => (v.datasets[0].pip = 0.0002)), 'accepts');
     add('bar after T', edited((v) => v.datasets[0].candles.push({ t: nyLocal(2027, 0, 17, 17), o: 1.1, h: 1.1, l: 1.1, c: 1.1, v: 1 })), 'accepts');
     add('missing final bar', edited((v) => v.datasets.forEach((d: { candles: unknown[] }) => d.candles.pop())), 'accepts');
     add('reordered pairs', edited((v) => v.datasets.reverse()), 'accepts');
@@ -266,6 +285,24 @@ describe('the canonical export and its reader', () => {
     expect(fromText(TEXT.replace(/"v":1\}/, '"v":-0}'))).toEqual({ ok: false, reason: 'EURUSD: een bar heeft een ongeldige waarde' });
     expect(read(EXP.bytes, 'cTrader demo · other 9')).toEqual({ ok: false, reason: 'export hoort bij een andere bron', foreign: true });
     expect(readExport(EXP.bytes, [...UNI].reverse(), LABEL).ok).toBe(false);
+  });
+
+  it('compares the source first: a foreign source stays foreign under any label or an invalid universe', () => {
+    const foreign = { ok: false, reason: 'export hoort bij een andere bron', foreign: true };
+    const B = 'cTrader demo · OTHER-ACCOUNT-456';
+    const dup = [...UNI, 'EURUSD'];
+    expect(EXP.datasets[0].pip).toBe(0.0001);
+    for (const label of ['', 'a\nb', `a${String.fromCharCode(0x2028)}b`, B]) expect(read(EXP.bytes, label), JSON.stringify(label)).toStrictEqual(foreign);
+    const other = must(built(good, UNI, B));
+    expect(other.source).toBe(`history H1 · ${B}`);
+    expect(readExport(other.bytes, dup, LABEL)).toStrictEqual(foreign);
+    // Controls: the own source under its universe passes, and under the duplicate universe only that is refused.
+    const r = read(EXP.bytes);
+    expect(r.ok).toBe(true);
+    expect(r.ok && r.value.bytes).toEqual(EXP.bytes);
+    expect(r.ok && r.value.sha256).toBe(EXP.sha256);
+    expect(r.ok && r.value.sha256).toBe(createHash('sha256').update(EXP.bytes).digest('hex'));
+    expect(readExport(EXP.bytes, dup, LABEL)).toStrictEqual({ ok: false, reason: 'een paar staat er twee keer in' });
   });
 });
 
