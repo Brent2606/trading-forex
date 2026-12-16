@@ -1,9 +1,10 @@
 # Holdout-afsluiting van de labdata (R-12C, variant A)
 
 Dit document legt uit hoe de bot de ontwikkeldata van het lab bij de afsluiting T vastlegt en het lab
-daarop houdt tot de hervatting S. Alles gebeurt in PAPER/DEMO: de bot plaatst geen echte orders. Dit
-onderdeel verandert niets aan handel, signalen, score, risico, broker, opgeslagen staat of deployment.
-Deze uitleg geeft zelf geen toestemming voor welke handeling op de server dan ook.
+daarop houdt tot de hervatting S. Alles gebeurt in PAPER/DEMO: de bot plaatst geen echte orders. De
+code voor handel, signalen, scoreberekening, risicolimieten, broker, opslag en deployment is niet
+veranderd. Wel kan de andere labdata in **vast** tot andere scores leiden, dus tot andere gesimuleerde
+keuzes van de autopilot, die gewoon in de opgeslagen staat terechtkomen (zie "Zes toestanden"). Deze uitleg geeft zelf geen toestemming voor welke handeling op de server dan ook.
 
 Code: `src/core/labCutoff.ts` (rekenwerk zonder bestanden of klok), `bot/labFreeze.ts` (coördinator en
 bestand) en een kleine aansluiting in `bot/main.ts`. Tests: `tests/labCutoff.test.ts` en
@@ -40,8 +41,13 @@ lading laat de vorige notitie staan.
 **leest** de bot die (ook zonder nieuwe lading en zonder schrijfrecht). Pas als er geen export is, is
 voor het **maken** ervan een kwalificerende lading nodig: begonnen op of na T en vóór S, op de
 geïnstalleerde cTrader-markt, met bars, onder hetzelfde label als nu, en een volledige kandidaat
-(`buildCandidate`, `labCutoff.ts:148`: alle paren, minstens 3000 bars per paar, eindigend op de laatste
-bar, geldige reeksen). Een lading die vóór T begon telt nooit, ook als ze pas na T klaar is: ze kan de
+(`buildCandidate`, `labCutoff.ts:148`; controles in `labCutoff.ts:71–116`): een niet-leeg label op één
+regel; 1 tot 64 bekende paren zonder dubbele, in de volgorde van de paarlijst; voor elk paar
+koersgeschiedenis met geldige tijden; na het afknippen per paar minstens 3000 bars, eindigend op de
+laatste bar, met eindige prijzen en volume (niet negatief) en een geldige H1-reeks; een omrekening naar
+dollars die uit de data zelf te maken is; en een tekst van hoogstens 268.435.456 bytes. Valt een
+kandidaat af, of mislukt het voorbereiden, dan is er nog niets gemaakt: de toestand blijft **zoekt** en
+een latere verversing probeert opnieuw (`labFreeze.ts:382–389`). Een lading die vóór T begon telt nooit, ook als ze pas na T klaar is: ze kan de
 vrijdagbar nog onaf hebben opgehaald.
 
 ## Kansen op een eerste kwalificerende lading
@@ -94,12 +100,16 @@ Alleen **vast** vervangt de gewone keuze. In de andere toestanden krijgt het lab
 anders de koersbestanden, de kortere live-reeks of de simulator. Met cTrader geïnstalleerd (of zonder
 prijzen) is alles behalve die lange geschiedenis voorlopig; op voorlopige data en zolang er hertests
 wachten, kiest of vervangt de autopilot niets. In **vast** krijgt het lab de paren van de export, soort
-`real`, niet voorlopig. Bij de overgang naar vast worden alle scores ongeldig en eerst opnieuw berekend.
+`real`, niet voorlopig. Scores worden onbruikbaar zodra de gecombineerde identiteit van data en
+instellingen verandert (`src/core/lab.ts:486–519`); dan scoort het lab, zolang het draait, eerst de
+wachtende regels opnieuw voordat het verder zoekt. Is de identiteit bij de overgang naar vast gelijk
+(bijvoorbeeld gewone cTrader-geschiedenis met precies dezelfde paren, bars en bron), dan hoeft er niets
+opnieuw; alleen een andere weergavetekst geeft geen nieuwe scoring.
 
 **uit** is iets anders dan het lab uitzetten: het lab draait gewoon op gewone data. **ongeldig** blijft in
 dit proces staan (`labFreeze.ts:218`), behalve dat wacht, voorbij en uit voorgaan. Een herstart maakt een
-nieuwe coördinator die een bestaande export opnieuw controleert zodra cTrader geïnstalleerd is en H1
-geldt; dat kan herstel geven, maar herstel is niet gegarandeerd (een ongeldig bestand blijft ongeldig).
+nieuwe coördinator die een bestaande export opnieuw controleert bij een verversing tussen T en S met
+cTrader geïnstalleerd en H1; dat kan herstel geven, maar herstel is niet gegarandeerd (een ongeldig bestand blijft ongeldig).
 
 De autopilot werkt in alle toestanden gewoon door. In **vast** kunnen zijn op het lab gebaseerde keuzes
 (ontplooien, wisselen, degraderen, lessen controleren) anders uitvallen dan zonder afsluiting. Die keuzes
@@ -141,25 +151,31 @@ een volledig pad.
 Het bestaande veld `lab.data` is de weergavetekst. In **vast** is dat de vaste tekst
 `koersgeschiedenis H1 tot de afsluiting`; de data is echt en niet voorlopig, en `lab.dataId` bevat de
 bron van de export, met het marktlabel dat bij de laatste geslaagde toepassing is geverifieerd. In de
-andere toestanden volgen `lab.data` en `lab.dataId` de gewone keuze; bij gewone brokergeschiedenis of een
-live-reeks staat daar ook accountinformatie in. Een geverifieerde export bij het opstarten kan het label
+andere toestanden volgen `lab.data` en `lab.dataId` de gewone keuze. Bij gewone brokergeschiedenis of een
+live-reeks staat daar het label van de geïnstalleerde markt in (`bot/labData.ts:43–64`); dat kan
+accountinformatie bevatten. Bij cTrader is dat zo (`bot/ctrader.ts:478–479`); het OANDA-label is
+algemeen, zonder account (`bot/oanda.ts:121`). Een geverifieerde export bij het opstarten kan het label
 eerder in `lab.dataId` zichtbaar maken dan de gewone keuze zou doen (die toont bijvoorbeeld bestanden of
 geen data zolang de geschiedenis niet klaar is); gewone, klare cTrader-geschiedenis toont hetzelfde soort
 bron. Het label staat ook in de bestaande brokervelden (`bot/ctrader.ts:478–479`); het feedlabel kan
 onder een wachtstand een pauzemelding zijn. Na een interne herverbinding kan de laatst geverifieerde bron
-blijven staan tot de volgende verversing, die een gewijzigd label afwijst (`labFreeze.ts:281–296`) en
-ongeldig vastzet. Status, dashboard, meldingen, logs en opgeslagen staat zijn dus niet in het geheel vrij
+blijven staan tot de volgende verversing. Is die vóór S, met cTrader geïnstalleerd en H1 (zie de
+volgorde van de toestanden), dan wijst ze een gewijzigd label af (`labFreeze.ts:215–222`, `281–296`) en
+zet ongeldig vast. Status, dashboard, meldingen, logs en opgeslagen staat zijn dus niet in het geheel vrij
 van accountinformatie.
 
 ## Het exportbestand
 
 Plek: `<datamap>/holdout/lab-afsluiting-2027-01-15.json`. Een ontbrekende holdoutmap wordt gemaakt met
 rechten 0700, het bestand met 0600. Inhoud: precies `exportText` (`labCutoff.ts:122`), canonieke JSON in
-UTF-8 zonder BOM of witruimte, met `source` en `datasets`; per paar `symbol`, `pip`, `spreadPips`, `conv`
-(omrekening naar dollars, berekend uit de slotkoersen in de export zelf) en `candles`, per bar `t` (start,
-ms UTC), `o`, `h`, `l`, `c`, `v`.
+UTF-8 zonder BOM of witruimte, met `source` (de bron) en `datasets` (de paren). Per paar: `symbol`
+(het valutapaar), `pip` (de grootte van één pip), `spreadPips` (de spread in pips), `conv` (de omrekening
+van de winst naar dollars: `one` als dollar de tweede munt is, `inverse` als dollar de eerste munt is,
+anders `const` met een vaste factor `k`, berekend uit de slotkoers van de nieuwste bar in de export zelf;
+`src/core/datasets.ts:7–11`) en `candles` (de bars). Per bar: `t` (begin van het uur, milliseconden UTC),
+`o`, `h`, `l`, `c` (openings-, hoogste, laagste en slotkoers) en `v` (het tickvolume).
 
-De bron is `history H1 · ` plus het label van de broker. Dat label kan het demo-accountnummer of het
+De bron bestaat uit een vaste aanduiding voor H1-koersgeschiedenis, gevolgd door het label van de broker. Dat label kan het demo-accountnummer of het
 reserve-account-ID bevatten. **Het bestand zelf bevat dus het accountlabel en wordt nooit gepubliceerd,
 afgedrukt of getoond.** Het bestand met de hand verwijderen of vervangen wordt niet ondersteund. De datamap
 en de holdoutmap zijn vertrouwde, private opslag van de bot; gelijktijdige vijandige vervanging van die
@@ -167,8 +183,10 @@ mappen valt buiten de garantie.
 
 Schrijven (`labFreeze.ts:368–453`): vlak vóór het maken van de map en vlak vóór het openen vraagt de bot
 of hij de datamap bezit en niet in de wacht staat (`main.ts:515`), en leest daarna de klok. Op of na S
-maakt hij niets (voorbij). Weigering op die momenten maakt niets en blijft zoekt; een latere poging mag een
-lege map hergebruiken. Daarna opent hij exclusief (`O_EXCL`, zonder links te volgen), schrijft tot alle
+maakt hij niets (voorbij). Weigering op die momenten, of een map of bestand dat niet aangemaakt kan worden
+om een andere reden dan dat het al bestaat, maakt niets en blijft zoekt, zodat een latere verversing
+opnieuw probeert; die mag een lege map hergebruiken. Een bestaande map of export die niet privé of niet
+geldig is, zet wel ongeldig vast. Daarna opent hij exclusief (`O_EXCL`, zonder links te volgen), schrijft tot alle
 bytes erin staan, controleert vóór elke schrijfactie en fsync opnieuw het eigenaarschap, synchroniseert
 bestand, holdoutmap en datamap, en leest het bestand terug en vergelijkt byte voor byte. Gaat er na het
 openen iets mis, dan blijft het bestand staan zoals het is en wordt **ongeldig** vastgezet. De bot
@@ -178,7 +196,8 @@ Lezen (`readFile`, `labFreeze.ts:300–336`; `readExport`, `labCutoff.ts:185`): 
 zonder links of blokkeren, van deze gebruiker, zonder groeps- of anderenrechten, hoogstens
 268.435.456 bytes, en byte voor byte de canonieke tekst met de verwachte bron en paren.
 
-Na de eerste verificatie houdt de bot de selectie in het geheugen vast. Latere verversingen controleren
+Na de eerste verificatie houdt de bot de selectie in het geheugen vast. Latere verversingen vóór S, met
+cTrader geïnstalleerd en H1 (anders gaat een andere toestand voor), controleren
 alleen metadata van map en bestand (type, eigenaar, rechten, dev, ino, grootte, mtime) en de verwachte
 bron en paren, zonder de inhoud opnieuw te lezen. Een herschrijving op dezelfde inode, met dezelfde
 grootte en een teruggezette mtime, valt daardoor in het proces niet op. **Vergelijk daarom altijd, vóór
