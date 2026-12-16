@@ -68,6 +68,7 @@ export function initBacktest(app: App): { onChartChange(): void } {
     let quoteToUsd: (p: number) => number;
     let key: string;
     let note = '';
+    const nl = getLang() === 'nl';
     if (useCsv) {
       const csv = app.csv!;
       candles = csv.candles;
@@ -79,12 +80,17 @@ export function initBacktest(app: App): { onChartChange(): void } {
       else if (inst) {
         const k = convert(1, inst.quote, ACCOUNT_CCY, app.market.mid);
         quoteToUsd = () => k;
-        note = `P/L converted from ${inst.quote} at today's rate. `;
+        note = nl
+          ? `Winst en verlies worden omgerekend vanuit ${inst.quote} tegen de huidige wisselkoers. `
+          : `P/L converted from ${inst.quote} at the current exchange rate. `;
       } else {
         quoteToUsd = () => 1;
-        note = 'Pair not recognised from the file name: P/L assumes the quote currency is USD. ';
+        note = nl
+          ? `Paar niet herkend uit de bestandsnaam: voor winst en verlies wordt ${ACCOUNT_CCY} als quotevaluta aangenomen. `
+          : `Pair not recognised from the file name: P/L assumes ${ACCOUNT_CCY} as the quote currency. `;
       }
-      note += `Spread ${spreadPips} pips. `;
+      const spreadText = nl ? String(spreadPips).replace('.', ',') : String(spreadPips);
+      note += `Spread ${spreadText} ${spreadPips === 1 ? 'pip' : 'pips'}. `;
       key = 'csv';
     } else {
       const inst = getInstrument(app.prefs.symbol);
@@ -148,8 +154,8 @@ export function initBacktest(app: App): { onChartChange(): void } {
     const lowSample = s.trades < 30 ? `Only ${s.trades} trades: too few to trust. ` : '';
     setText(
       $('bt-note'),
-      getLang() === 'nl'
-        ? `${tr(strategy.name)} op ${describeSource()} · ${integer(candles.length)} candles in ${ms.toFixed(0)} ms. ${s.trades < 30 ? `Maar ${s.trades} trades: te weinig om op te vertrouwen. ` : ''}${useCsv ? '' : 'Gesimuleerde koersen zijn een random walk, dus geen enkele strategie heeft hier een echte voorsprong en door de kosten verliezen de meeste. Importeer echte broker-data (CSV) om een idee echt te testen. '}Instappen gebeurt op de open van de volgende candle met spread en commissie; stops worden ${LAB_STOP_SLIP_ATR}×ATR voorbij de stopprijs gevuld (slippage) en gaan binnen een candle vóór targets.`
+      nl
+        ? `${tr(strategy.name)} op ${describeSource()} · ${integer(candles.length)} candles in ${ms.toFixed(0)} ms. ${s.trades < 30 ? `Maar ${s.trades} trades: te weinig om op te vertrouwen. ` : ''}${useCsv ? note : 'Gesimuleerde koersen zijn een random walk, dus geen enkele strategie heeft hier een echte voorsprong en door de kosten verliezen de meeste. Importeer echte broker-data (CSV) om een idee echt te testen. '}Instappen gebeurt op de open van de volgende candle met spread en commissie; stops worden ${LAB_STOP_SLIP_ATR}×ATR voorbij de stopprijs gevuld (slippage) en gaan binnen een candle vóór targets.`
         : `${strategy.name} on ${describeSource()} · ${integer(candles.length)} bars in ${ms.toFixed(0)} ms. ${lowSample}${note}Entries fill at the next bar's open with spread and commission; stops fill ${LAB_STOP_SLIP_ATR}×ATR past the stop price (slippage) and are assumed hit before targets inside a bar.`,
     );
     const th = getComputedStyle(document.documentElement);
