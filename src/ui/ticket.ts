@@ -91,6 +91,7 @@ export function initTicket(app: App): Ticket {
   typeSeg.addEventListener('click', (e) => {
     const v = (e.target as HTMLElement).closest('button')?.dataset.v as OrderKind | undefined;
     if (!v) return;
+    cancelConfirm();
     t.type = v;
     if (v !== 'market' && !priceIn.value) fillPrice();
     syncInputs();
@@ -100,44 +101,55 @@ export function initTicket(app: App): Ticket {
   modeSeg.addEventListener('click', (e) => {
     const v = (e.target as HTMLElement).closest('button')?.dataset.v;
     if (v !== 'risk' && v !== 'lots') return;
+    cancelConfirm();
     t.mode = v;
     syncInputs();
     save();
     tick();
   });
   sizeIn.addEventListener('input', () => {
+    cancelConfirm();
     if (t.mode === 'risk') t.risk = num(sizeIn);
     else t.lots = num(sizeIn);
     save();
     tick();
   });
   slIn.addEventListener('input', () => {
+    cancelConfirm();
     t.sl = num(slIn);
     save();
     tick();
   });
   tpIn.addEventListener('input', () => {
+    cancelConfirm();
     t.tp = num(tpIn);
     save();
     tick();
   });
   trailOn.addEventListener('change', () => {
+    cancelConfirm();
     t.trailOn = trailOn.checked;
     trailIn.disabled = !t.trailOn;
     save();
     tick();
   });
   trailIn.addEventListener('input', () => {
+    cancelConfirm();
     t.trail = num(trailIn);
     save();
     tick();
   });
   confirmOn.addEventListener('change', () => {
+    cancelConfirm();
     t.confirm = confirmOn.checked;
     save();
   });
-  priceIn.addEventListener('input', () => tick());
+  priceIn.addEventListener('input', () => {
+    cancelConfirm();
+    tick();
+  });
   $('tk-price-fill').addEventListener('click', () => {
+    cancelConfirm();
     fillPrice();
     tick();
   });
@@ -145,6 +157,7 @@ export function initTicket(app: App): Ticket {
     const inst = getInstrument(app.prefs.symbol);
     const a = lastValue(atr(app.market.series(app.prefs.symbol, app.prefs.tf), 14));
     if (!Number.isFinite(a)) return;
+    cancelConfirm();
     t.sl = Math.max(0.5, Math.round(((a * 1.5) / inst.pip) * 10) / 10);
     syncInputs();
     save();
@@ -154,6 +167,7 @@ export function initTicket(app: App): Ticket {
   $('tk-rr').addEventListener('click', (e) => {
     const r = Number((e.target as HTMLElement).closest('button')?.dataset.v);
     if (!r || !t.sl) return;
+    cancelConfirm();
     t.tp = Math.round(t.sl * r * 10) / 10;
     syncInputs();
     save();
