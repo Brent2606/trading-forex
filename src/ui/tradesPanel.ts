@@ -54,6 +54,17 @@ interface Row {
 /** English or Dutch, following the terminal's language switch. */
 const L = (en: string, nl: string) => (getLang() === 'nl' ? nl : en);
 const cls = (v: number) => (v > 0 ? 'pos' : v < 0 ? 'neg' : '');
+/** Sign class of a money total: a total shown as $0.00 is neutral, even with sub-cent rounding noise. */
+const sumCls = (v: number) => cls(Math.abs(v) < 0.005 ? 0 : v);
+/** Local calendar date of a timestamp as "YYYY-MM-DD" (the day a trade is grouped under). */
+function dayKey(t: number): string {
+  const d = new Date(t);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+interface DayTotal {
+  count: number;
+  net: number;
+}
 const n1 = (v: number) => (Number.isFinite(v) ? v.toFixed(1) : '—');
 
 /** "43 minutes", "8 hours 26 min", "2 days 3 hours": a duration in everyday words. */
@@ -399,6 +410,8 @@ export function initTrades(app: App, notes: NoteSource): TradesPanel {
   let rows: Row[] = [];
   let listSig = '';
   let explainSig = '';
+  /** Local calendar date (dayKey) the list was last rendered on. */
+  let renderedDay = '';
 
   function build(): Row[] {
     const e = app.engine;
@@ -457,19 +470,46 @@ export function initTrades(app: App, notes: NoteSource): TradesPanel {
       ? `<span class="badge probation">${reasonText(null)}</span>`
       : `<span class="${r.net >= 0 ? 'pos' : 'neg'}">${r.net >= 0 ? '✓' : '✕'}</span> ${reasonText(r.reason)}`;
 
+  /** Count and net result per local opening date, in one pass over the rows. */
+  function daily(list: readonly Row[]): Map<string, DayTotal> {
+    const out = new Map<string, DayTotal>();
+    for (const r of list) {
+      const k = dayKey(r.openTime);
+      const d = out.get(k);
+      if (d) {
+        d.count++;
+        d.net += r.net;
+      } else out.set(k, { count: 1, net: r.net });
+    }
+    return out;
+  }
+
+  /** Writes the current day totals into the summary and day headers already on screen. */
+  function refreshTotals(): void {
+    const days = daily(rows);
+    const spans = [...$('tr-sum').querySelectorAll<HTMLElement>('[data-day-net]'), ...body.querySelectorAll<HTMLElement>('[data-day-net]')];
+    for (const el of spans) {
+      const net = days.get(el.getAttribute('data-day-net') ?? '')?.net ?? 0;
+      setText(el, moneySigned(net));
+      el.className = sumCls(net);
+    }
+  }
+
   function render(): void {
+    renderedDay = dayKey(Date.now());
     rows = build();
     // A selected open trade that just closed: keep it selected as a closed trade.
     if (selected && !rows.some((r) => r.key === selected) && selected.startsWith('p')) {
       const id = Number(selected.slice(1));
       selected = rows.find((r) => r.positionId === id && r.closeTime !== null)?.key ?? null;
     }
-    const today = rows.filter((r) => new Date(r.openTime).toDateString() === new Date().toDateString());
-    setText($('cnt-tr'), String(today.length));
+    const days = daily(rows);
+    const today = days.get(renderedDay) ?? { count: 0, net: 0 };
+    setText($('cnt-tr'), String(today.count));
     $('tr-empty').hidden = rows.length > 0;
-    const totalToday = today.reduce((a, r) => a + r.net, 0);
+    const totalToday = today.net;
     $('tr-sum').innerHTML = rows.length
-      ? `${L('Today', 'Vandaag')}: ${today.length} ${today.length === 1 ? 'trade' : 'trades'} · <span class="${cls(totalToday)}">${moneySigned(totalToday)}</span>`
+      ? `${L('Today', 'Vandaag')}: ${today.count} ${today.count === 1 ? 'trade' : 'trades'} · <span class="${sumCls(totalToday)}" data-day-net="${renderedDay}">${moneySigned(totalToday)}</span>`
       : '';
     setText($('tr-hint'), L('Click a trade to see it on the chart, with the reason it was taken.', 'Klik op een trade om hem op de grafiek te zien, met de reden waarom hij is genomen.'));
     const sig = rows.map((r) => `${r.key}:${r.closeTime ?? ''}`).join('|') + `|${selected}|${getLang()}|${new Date().toDateString()}`;
@@ -478,12 +518,11 @@ export function initTrades(app: App, notes: NoteSource): TradesPanel {
       let html = '';
       let day = '';
       for (const r of rows) {
-        const d = new Date(r.openTime).toDateString();
+        const d = dayKey(r.openTime);
         if (d !== day) {
           day = d;
-          const same = rows.filter((x) => new Date(x.openTime).toDateString() === d);
-          const sum = same.reduce((a, x) => a + x.net, 0);
-          html += `<tr class="tr-day"><td colspan="7"><b>${dayLabel(r.openTime)}</b> · ${same.length} ${same.length === 1 ? 'trade' : 'trades'} · <span class="${cls(sum)}">${moneySigned(sum)}</span></td></tr>`;
+          const { count, net: sum } = days.get(d) ?? { count: 0, net: 0 };
+          html += `<tr class="tr-day"><td colspan="7"><b>${dayLabel(r.openTime)}</b> · ${count} ${count === 1 ? 'trade' : 'trades'} · <span class="${sumCls(sum)}" data-day-net="${d}">${moneySigned(sum)}</span></td></tr>`;
         }
         const note = notes.get(r.positionId);
         html += `<tr data-k="${r.key}" class="${r.key === selected ? 'sel' : ''}" tabindex="0">
@@ -502,6 +541,11 @@ export function initTrades(app: App, notes: NoteSource): TradesPanel {
   }
 
   function tick(): void {
+    // A new local calendar day: "Today", "Yesterday" and the day counts all move, so rebuild once.
+    if (dayKey(Date.now()) !== renderedDay) {
+      render();
+      return;
+    }
     if (!rows.some((r) => r.closeTime === null)) return;
     const e = app.engine;
     for (const r of rows) {
@@ -521,6 +565,7 @@ export function initTrades(app: App, notes: NoteSource): TradesPanel {
       const dcell = row?.querySelector<HTMLElement>('[data-c="dur"]');
       if (dcell) setText(dcell, span(Date.now() - r.openTime));
     }
+    refreshTotals();
     if (selected && rows.find((r) => r.key === selected)?.closeTime === null) renderExplain();
   }
 
