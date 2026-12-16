@@ -1207,3 +1207,127 @@ describe('the status', () => {
     expect(seen).not.toContain(b.env.data);
   });
 });
+
+describe('the account label stays in the private export only', () => {
+  // Invented labels: a login, an account id as the fallback, and a third market for a foreign export.
+  const CASES = [['cTrader demo · Testbroker 90000017', '90000017'], ['cTrader demo · Testbroker 80000023', '80000023']] as const;
+  const OTHER = 'cTrader demo · Testbroker 90000029';
+  const NUMS = ['90000017', '80000023', '90000029'];
+  /** The new outputs of the coordinator, read now: its logs so far, its status and its reason. */
+  const clean = (b: Bot) => {
+    const logs = JSON.stringify(b.env.logs);
+    const status = JSON.stringify(b.freeze.status());
+    const reason = b.reason();
+    for (const n of NUMS) {
+      expect(logs).not.toContain(n);
+      expect(status).not.toContain(n);
+      expect(reason).not.toContain(n);
+    }
+  };
+  /** The one permitted place: the export's own bytes hold the number in the source of its label. */
+  const holds = (bytes: Uint8Array, label: string, num: string) => {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    expect(text).toContain(num);
+    expect(JSON.parse(text).source).toBe(`history H1 · ${label}`);
+  };
+  const refused = (b: Bot, r: ReturnType<Bot['refresh']>, reason: string) => {
+    isOrdinary(r);
+    expect([b.state(), b.reason()]).toEqual(['ongeldig', reason]);
+    expect(b.env.logs.filter((l) => l[1] === 'err')).toEqual([[`LAB afsluiting: ongeldig (${reason})`, 'err']]);
+    clean(b);
+  };
+
+  CASES.forEach(([label, num], k) => {
+    it(`case ${k}: vast, pinned reuse, S and an ordinary refresh after S show the number only in the export`, async () => {
+      const b = bot();
+      const m = new FakeMarket(label);
+      const q: (() => void)[] = [];
+      const atS: ReturnType<Bot['refresh']>[] = [];
+      scheduleAt(S, boundaryHandler(b.freeze, () => void atS.push(b.refresh(m))), { now: () => b.env.clock, setTimer: (run) => void q.push(run) });
+      clean(b);
+      await expect(b.qualify(m)).resolves.toBe(3100);
+      clean(b);
+      const first = b.refresh(m);
+      isFrozen(first.got, expected(label));
+      expect(b.state()).toBe('vast');
+      expect(b.env.logs.some((l) => l[0].startsWith('LAB afsluiting: vast'))).toBe(true);
+      expect(fileBytes(b.env.file)).toEqual(expected(label).bytes);
+      holds(fileBytes(b.env.file), label, num);
+      for (const n of NUMS) expect([first.got.label, b.freeze.logLabel(first.got)].join(' ')).not.toContain(n);
+      expect(b.freeze.logLabel(first.got)).toBe(FROZEN_LABEL);
+      clean(b);
+      const again = b.refresh(m);
+      isFrozen(again.got, expected(label));
+      expect(again.got.datasets).toBe(first.got.datasets);
+      expect(b.state()).toBe('vast');
+      for (const n of NUMS) expect([again.got.label, b.freeze.logLabel(again.got)].join(' ')).not.toContain(n);
+      holds(fileBytes(b.env.file), label, num);
+      clean(b);
+      // S: the callback gives the ordinary data back, logged with fixed words.
+      b.env.clock = S;
+      expect(q.length).toBe(1);
+      q.shift()!();
+      expect(atS.length).toBe(1);
+      const r = atS[0];
+      isOrdinary(r);
+      expect(b.state()).toBe('voorbij');
+      expect(r.got.label).toContain(num);
+      expect(b.freeze.logLabel(r.got)).toBe(RESUMED_LABEL);
+      for (const n of NUMS) expect(b.freeze.logLabel(r.got)).not.toContain(n);
+      clean(b);
+      b.env.clock = S + HOUR;
+      const after = b.refresh(m);
+      isOrdinary(after);
+      expect(b.state()).toBe('voorbij');
+      expect(b.freeze.logLabel(after.got)).toBe(after.got.label);
+      expect(after.got.label).toContain(num);
+      expect(fileBytes(b.env.file)).toEqual(expected(label).bytes);
+      clean(b);
+    });
+
+    it(`case ${k}: a foreign export and a non-private export are refused without their number`, () => {
+      const f = bot();
+      const e = expected(label);
+      writeExport(f.env.data, e);
+      expect(fileBytes(f.env.file)).toEqual(e.bytes);
+      holds(fileBytes(f.env.file), label, num);
+      const m = new FakeMarket(label);
+      m.label = OTHER;
+      clean(f);
+      const r = f.refresh(m);
+      refused(f, r, FOREIGN);
+      // The rejected export's number never reaches the lab.
+      expect(JSON.stringify([r.got.label, r.got.source])).not.toContain(num);
+      expect(fileBytes(f.env.file)).toEqual(e.bytes);
+      const p = bot();
+      writeExport(p.env.data, e, 0o644);
+      expect(fileBytes(p.env.file)).toEqual(e.bytes);
+      holds(fileBytes(p.env.file), label, num);
+      clean(p);
+      refused(p, p.refresh(new FakeMarket(label)), 'de export is niet privé');
+      expect(fileBytes(p.env.file)).toEqual(e.bytes);
+    });
+
+    it(`case ${k}: a thrown write and a failing fsync do not pass the label on`, async () => {
+      for (const op of ['write', 'fsync'] as const) {
+        const spy = spyFs();
+        let reached = 0;
+        // The thrown message carries the invented label: it must not reach a log, the status or the reason.
+        const boom = () => {
+          reached++;
+          throw new Error(`${op} failed for ${label}`);
+        };
+        const b = bot({ fs: { ...spy.fs, [op]: boom } });
+        const m = new FakeMarket(label);
+        await expect(b.qualify(m)).resolves.toBe(3100);
+        clean(b);
+        const r = b.refresh(m);
+        expect(reached).toBe(1);
+        expect(spy.open()).toBe(0);
+        refused(b, r, 'de export kon niet volledig worden geschreven');
+        // The ordinary fallback is main's existing history route, which already names the market (not new here).
+        expect(r.got.label).toContain(num);
+      }
+    });
+  });
+});
