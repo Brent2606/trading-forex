@@ -54,6 +54,8 @@ import { handleRequest, loadOrCreateToken } from './api';
 import { CTraderMarket, type Tokens } from './ctrader';
 import { ANOTHER_BOT, BrokerLink, CANT_CLAIM, choosePrices, IN_DOUBT, NO_BROKER, ON_HOLD, PriceFeed, researchRetry, simulatorAllowed, TAKEN_OVER, type BotMarket } from './feed';
 import { chooseLabData, fileDatasets } from './labData';
+import { boundaryHandler, LabFreeze, nodeFreezeFs, ResearchTracker, type CutoffStatus } from './labFreeze';
+import { LAB_CUTOFF_S, scheduleAt } from '../src/core/labCutoff';
 import { stateProblem, stateSummary, type Saved } from './savedState';
 import { OwnedWrite } from './ownedWrite';
 import { soon, StateFile } from './stateFile';
@@ -504,11 +506,23 @@ async function main(): Promise<void> {
   };
   let dataLabel = '';
   let labPairs = 0;
+  // R-12C: from the first export after T until S the lab stays on the H1 history as it was at T
+  // (docs/holdout-afsluiting.md). Only the export file is written, and only by the owner.
+  const researchTracker = new ResearchTracker(Date.now);
+  const freeze = new LabFreeze({
+    dataDir: DATA,
+    now: Date.now,
+    mayWrite: () => stateFile.mayWrite() === 'yes' && !feed.hold,
+    log,
+    uid: process.getuid?.() ?? -1,
+    fs: nodeFreezeFs(),
+    tracker: researchTracker,
+  });
   // The lab compares the prices and settings themselves (see scoreIdentity), so this can run as
   // often as needed: the same prices change nothing, and new ones always get through.
   const refreshData = () => {
     const { tf, universe } = apState.config;
-    const d = chooseLabData({ tf, universe, mid: feed.mid, market: feed, ctrader, waiting: !feed.ready, files: () => realDatasets(tf, feed.mid) });
+    const d = freeze.select(chooseLabData({ tf, universe, mid: feed.mid, market: feed, ctrader, waiting: !feed.ready, files: () => realDatasets(tf, feed.mid) }), { tf, universe, ctrader });
     const before = labStats?.dataId;
     apState.config.labData = d.labData;
     dataLabel = d.label;
@@ -516,17 +530,19 @@ async function main(): Promise<void> {
     labIn({ type: 'data', datasets: d.datasets, kind: d.kind, label: d.label, source: d.source, provisional: d.provisional });
     if (labStats && labStats.dataId !== before) {
       const until = labStats.lastBar ? new Date(labStats.lastBar).toISOString() : 'none';
-      log(`LAB researching ${d.label} · newest closed bar ${until} · data ${labStats.dataId.split(' | ').pop()} · ${labStats.retest} rules to re-test first`);
+      log(`LAB researching ${freeze.logLabel(d)} · newest closed bar ${until} · data ${labStats.dataId.split(' | ').pop()} · ${labStats.retest} rules to re-test first`);
     }
   };
+  // Once, before the first refresh: at S a lab on the export gets its ordinary data at once.
+  scheduleAt(LAB_CUTOFF_S, boundaryHandler(freeze, refreshData), { now: Date.now, setTimer: (run, ms) => setTimeout(run, ms) });
   refreshData();
   labIn({ type: 'run', on: apState.config.lab, duty: DUTY });
   /** Why the last load of the research history failed ('' = it did not). */
   let researchError = '';
   /** Fetches the long research history in the background (a few minutes), and again every day. */
   const research = (c: CTraderMarket, failures = 0): void => {
-    void c
-      .loadResearch()
+    void researchTracker
+      .load(c)
       .then((bars) => {
         if (bars) {
           researchError = '';
@@ -838,7 +854,9 @@ async function main(): Promise<void> {
     });
     return { state: worst(items), items };
   };
-  const status = (): BotStatus => {
+  /** The status of this bot: the shared one with the cutoff of the lab's data (R-12C) under lab. */
+  type LocalStatus = Omit<BotStatus, 'lab'> & { lab: BotStatus['lab'] & { cutoff: CutoffStatus } };
+  const status = (): LocalStatus => {
     const m = engine.metrics();
     const board = usableBoard(hof, labStats);
     const checkedOn = scoreId(labStats);
@@ -927,6 +945,7 @@ async function main(): Promise<void> {
           holdoutT: round(tValue(e.hold), 100),
           why: autopilot.whyNot(e),
         })),
+        cutoff: freeze.status(),
       },
       broker: brokerStatus(),
       log: recent.slice(-40),
