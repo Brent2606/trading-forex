@@ -64,8 +64,11 @@ als les beslist, blijft gelden, ook na S. Dat is een aanvaard blijvend effect.
 
 Op de vastgelegde data loopt de nieuwste bar niet meer mee. De gezondheidscontrole waarschuwt daarom
 na ongeveer vijf dagen dat de labdata oud is; dat is verwacht tot S. Wie het lab liever stilzet, kan
-het lab uitzetten (`NEONFX_LAB=off`); de afsluiting verandert daar niets aan. Een herstart van de bot
-verifieert de export op schijf opnieuw van begin af aan.
+het lab uitzetten (`NEONFX_LAB=off`); de afsluiting zelf loopt dan gewoon door: de verversingen, het
+maken en controleren van de export en de toestanden blijven werken. Wel stoppen dan het zoeken en de
+wachtende hertests. Wachtende hertests worden alleen afgewerkt terwijl het lab draait; zolang
+`lab.retest` boven 0 staat of de scores voorlopig zijn, levert de opgeslagen staat geen bruikbaar bord
+op voor een kopie. Een herstart van de bot verifieert de export op schijf opnieuw van begin af aan.
 
 Om precies S draait één timer (één keer geregistreerd, vóór de eerste verversing; lange wachttijden
 worden in stukken van hoogstens 2^31−1 ms gedeeld). Stond het lab op **vast**, dan krijgt het meteen
@@ -85,8 +88,11 @@ blijft het staan zoals het is en wordt de toestand **ongeldig**.
 Inhoud: precies `JSON.stringify({source, datasets})`, zonder witruimte en zonder BOM, met per paar
 `symbol, pip, spreadPips, conv, candles` en per bar `t, o, h, l, c, v`, getallen zonder afronding.
 De bron is `history H1 · ` plus het label van de broker; dat label kan een accountnummer bevatten. De
-status en het log tonen die bron daarom nooit: alleen de bestandsnaam, de SHA-256 van de bytes, het
-aantal paren en het totaal aantal bars. `lab.dataId` in de status bevat de bron wel, zoals altijd.
+velden onder `lab.cutoff` en de logregels van de afsluiting (ook de onderzoeksregel bij de verversing
+om S, die vaste woorden gebruikt) tonen die bron daarom nooit: alleen de bestandsnaam, de SHA-256 van
+de bytes, het aantal paren en het totaal aantal bars. Bestaande velden en regels buiten de afsluiting
+blijven zoals ze waren en kunnen het account wel bevatten: `lab.dataId` en het label van de labdata in
+de status, de brokervelden, en de onderzoeksregel van een gewone verversing.
 Pip, spread en omrekening volgen uit de instrumenten en de laatste slotkoersen in de export zelf,
 nooit uit live prijzen.
 
@@ -117,10 +123,14 @@ Er is geen CLI en geen automatische kopie. Werkwijze, telkens alleen na akkoord 
 1. Lees `/status` en noteer `time`, en controleer `lab.cutoff.state = vast`, `lab.provisional = false`,
    `lab.retest = 0` en `lab.cutoff.export.sha256`.
 2. Wacht op een volgende geslaagde opslag. Kopieer dan de opgeslagen staat (alleen met akkoord).
-   Controleer dat `savedAt` later is dan de genoteerde `time`. Let op: `savedAt` is
-   `Math.max(klok, vorige savedAt + 1)`, dus bij een onbetrouwbare klok kan hij voorlopen. Herhaal
-   dan de kopie na een volgende opslag en vergelijk het laatste `[run, saves]`-item van `line`: het
-   moet gestegen zijn.
+   Controleer dat `savedAt` later is dan de genoteerde `time`: `savedAt` is een getal in
+   milliseconden sinds 1970 (UTC), `time` een ISO-tijd; zet `time` om met `Date.parse(time)` en
+   vergelijk de twee getallen. Let op: `savedAt` is `Math.max(klok, vorige savedAt + 1)`, dus bij een
+   onbetrouwbare klok kan hij voorlopen en bewijst hij niets. Herhaal dan de kopie na een volgende
+   opslag en vergelijk het laatste `[run, saves]`-item van `line` in beide kopieën. `run` is een
+   willekeurige naam per start van de bot en heeft geen volgorde: de tweede kopie is alleen nieuwer
+   als `run` gelijk is en `saves` strikt groter. Is `run` anders, dan is de bot tussendoor herstart;
+   begin dan opnieuw bij stap 1 (status aflezen) en maak daarna twee kopieën binnen dezelfde run.
 3. Kopieer de export (alleen met akkoord) en vergelijk de SHA-256 van de originele bytes met de
    genoteerde waarde.
 4. Controleer privé, zonder de inhoud te tonen: eerst alleen de parsers, daarna de gecombineerde

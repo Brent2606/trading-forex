@@ -520,7 +520,8 @@ async function main(): Promise<void> {
   });
   // The lab compares the prices and settings themselves (see scoreIdentity), so this can run as
   // often as needed: the same prices change nothing, and new ones always get through.
-  const refreshData = () => {
+  // `shown` replaces the label in the log line only (the S callback passes fixed words, no account).
+  const refreshData = (shown?: string) => {
     const { tf, universe } = apState.config;
     const d = freeze.select(chooseLabData({ tf, universe, mid: feed.mid, market: feed, ctrader, waiting: !feed.ready, files: () => realDatasets(tf, feed.mid) }), { tf, universe, ctrader });
     const before = labStats?.dataId;
@@ -530,7 +531,7 @@ async function main(): Promise<void> {
     labIn({ type: 'data', datasets: d.datasets, kind: d.kind, label: d.label, source: d.source, provisional: d.provisional });
     if (labStats && labStats.dataId !== before) {
       const until = labStats.lastBar ? new Date(labStats.lastBar).toISOString() : 'none';
-      log(`LAB researching ${d.label} · newest closed bar ${until} · data ${labStats.dataId.split(' | ').pop()} · ${labStats.retest} rules to re-test first`);
+      log(`LAB researching ${shown ?? d.label} · newest closed bar ${until} · data ${labStats.dataId.split(' | ').pop()} · ${labStats.retest} rules to re-test first`);
     }
   };
   // Once, before the first refresh: at S a lab on the export gets its ordinary data at once.

@@ -168,6 +168,8 @@ interface Pin {
 type Read = { ok: true; pin: Pin } | { ok: false; reason: string; foreign?: true };
 
 const FOREIGN = 'export hoort bij een andere bron';
+/** What the log calls the ordinary data the lab gets back at S: fixed words, never the source. */
+export const RESUMED_LABEL = 'koersgeschiedenis na de afsluiting';
 const WAIT_RESEARCH = 'wacht op koersgeschiedenis die na T is opgehaald';
 const iso = (t: number) => (Number.isFinite(t) && Math.abs(t) < 8.64e15 ? new Date(t).toISOString() : '');
 
@@ -195,25 +197,25 @@ export class LabFreeze {
   /** The ordinary choice of chooseLabData, or the frozen export while it is vast. */
   select(ordinary: LabData, s: FreezeInputs): LabData {
     const now = this.d.now();
-    if (!(now >= LAB_CUTOFF_T)) return this.decide('wacht', '', now, ordinary);
-    if (now >= LAB_CUTOFF_S) return this.decide('voorbij', '', now, ordinary);
-    if (!s.ctrader || s.tf !== 'H1') return this.decide('uit', '', now, ordinary);
-    if (this.latched) return this.decide('ongeldig', this.latched, now, ordinary);
+    if (!(now >= LAB_CUTOFF_T)) return this.decide('wacht', '', ordinary);
+    if (now >= LAB_CUTOFF_S) return this.decide('voorbij', '', ordinary);
+    if (!s.ctrader || s.tf !== 'H1') return this.decide('uit', '', ordinary);
+    if (this.latched) return this.decide('ongeldig', this.latched, ordinary);
     try {
       if (this.pin) {
         const why = this.pinProblem(s);
-        return why ? this.fail(why, now, ordinary) : this.decide('vast', '', now, this.frozen());
+        return why ? this.fail(why, ordinary) : this.decide('vast', '', ordinary, this.frozen());
       }
-      return this.findOrCreate(ordinary, s, s.ctrader, now);
+      return this.findOrCreate(ordinary, s, s.ctrader);
     } catch {
-      return this.fail('onverwachte fout bij de afsluiting', this.d.now(), ordinary);
+      return this.fail('onverwachte fout bij de afsluiting', ordinary);
     }
   }
 
-  /** At S: only a lab that is on the export gets its ordinary data again, at once. */
-  boundary(refresh: () => void): void {
-    if (this.last?.state === 'vast') refresh();
-    else this.decide('voorbij', '', this.d.now(), null);
+  /** At S: only a lab that is on the export gets its ordinary data again, at once (logged under fixed words). */
+  boundary(refresh: (shown: string) => void): void {
+    if (this.last?.state === 'vast') refresh(RESUMED_LABEL);
+    else this.record('voorbij', '', this.d.now());
   }
 
   status(): CutoffStatus {
@@ -229,16 +231,27 @@ export class LabFreeze {
     };
   }
 
-  private decide<T>(state: CutoffState, reason: string, at: number, result: T): T {
-    const before = this.last?.state;
-    this.last = { state, reason, at };
-    if (state !== before) this.d.log(`LAB afsluiting: ${state}${reason ? ` (${reason})` : ''}`, state === 'ongeldig' ? 'err' : state === 'vast' ? 'ok' : 'info');
+  /**
+   * Every outcome ends here, with a fresh clock read after the work: before T it is wacht and from
+   * S voorbij with the ordinary data, whatever was found or failed meanwhile (a latch stays set).
+   */
+  private decide(state: CutoffState, reason: string, ordinary: LabData, result: LabData = ordinary): LabData {
+    const at = this.d.now();
+    if (!(at >= LAB_CUTOFF_T)) return this.record('wacht', '', at), ordinary;
+    if (at >= LAB_CUTOFF_S) return this.record('voorbij', '', at), ordinary;
+    this.record(state, reason, at);
     return result;
   }
 
-  private fail(reason: string, at: number, ordinary: LabData): LabData {
+  private record(state: CutoffState, reason: string, at: number): void {
+    const before = this.last?.state;
+    this.last = { state, reason, at };
+    if (state !== before) this.d.log(`LAB afsluiting: ${state}${reason ? ` (${reason})` : ''}`, state === 'ongeldig' ? 'err' : state === 'vast' ? 'ok' : 'info');
+  }
+
+  private fail(reason: string, ordinary: LabData): LabData {
     this.latched = reason;
-    return this.decide('ongeldig', reason, at, ordinary);
+    return this.decide('ongeldig', reason, ordinary);
   }
 
   private frozen(): LabData {
@@ -278,7 +291,7 @@ export class LabFreeze {
     } catch {
       return { ok: false, reason: 'de export kon niet worden gelezen' };
     }
-    try {
+    const check = (): Read => {
       const f = fs.fstat(fd);
       if (!f.isFile()) return { ok: false, reason: 'de export is geen gewoon bestand' };
       if (f.uid !== this.d.uid) return { ok: false, reason: 'de export is niet van deze gebruiker' };
@@ -294,26 +307,24 @@ export class LabFreeze {
       const r = readExport(buf, s.universe, label, this.d.limits);
       if (!r.ok) return r;
       return { ok: true, pin: { data: r.value, meta: { dev: f.dev, ino: f.ino, size: f.size, mtimeMs: f.mtimeMs, uid: f.uid, mode: f.mode } } };
+    };
+    let r: Read;
+    try {
+      r = check();
     } catch {
-      return { ok: false, reason: 'de export kon niet worden gelezen' };
-    } finally {
-      try {
-        fs.close(fd);
-      } catch {
-        /* nothing more to do with it */
-      }
+      r = { ok: false, reason: 'de export kon niet worden gelezen' };
     }
+    // A close that reports an error makes what was read unusable.
+    return closeAll(fs, [fd]) ? r : { ok: false, reason: 'de export kon niet worden gesloten' };
   }
 
   /** Pins a checked export and applies it, unless S has come meanwhile. Any failure is final in this process. */
   private adopt(r: Read, ordinary: LabData): LabData {
-    if (!r.ok) return this.fail(r.foreign ? FOREIGN : r.reason, this.d.now(), ordinary);
+    if (!r.ok) return this.fail(r.foreign ? FOREIGN : r.reason, ordinary);
     this.pin = r.pin;
     const x = r.pin.data;
     this.summary = { file: EXPORT_NAME, sha256: x.sha256, pairs: x.pairs, bars: x.bars };
-    const now = this.d.now();
-    if (now >= LAB_CUTOFF_S) return this.decide('voorbij', '', now, ordinary);
-    return this.decide('vast', '', now, this.frozen());
+    return this.decide('vast', '', ordinary, this.frozen());
   }
 
   /** Ownership first, then a fresh clock: S wins over a refusal. */
@@ -329,27 +340,26 @@ export class LabFreeze {
     return may === true ? 'ok' : 'nee';
   }
 
-  private findOrCreate(ordinary: LabData, s: FreezeInputs, market: CutoffMarket, now: number): LabData {
+  private findOrCreate(ordinary: LabData, s: FreezeInputs, market: CutoffMarket): LabData {
     const { fs } = this.d;
     const label = market.label;
     let dm: FileMeta | null;
     try {
       dm = fs.lstat(this.dir);
-      if (dm && !this.privateDir(dm)) return this.fail('de map van de export is niet privé', now, ordinary);
+      if (dm && !this.privateDir(dm)) return this.fail('de map van de export is niet privé', ordinary);
       // An export that is there is read before anything else, whatever the research.
       if (dm && fs.lstat(this.file)) return this.adopt(this.readFile(s, label), ordinary);
     } catch {
-      return this.fail('de map van de export is niet te controleren', now, ordinary);
+      return this.fail('de map van de export is niet te controleren', ordinary);
     }
     const p = this.d.tracker.provenance(market);
-    if (!p || !(p.researchStart >= LAB_CUTOFF_T && p.researchStart < LAB_CUTOFF_S) || p.researchLabel !== label) return this.decide('zoekt', WAIT_RESEARCH, now, ordinary);
+    if (!p || !(p.researchStart >= LAB_CUTOFF_T && p.researchStart < LAB_CUTOFF_S) || p.researchLabel !== label) return this.decide('zoekt', WAIT_RESEARCH, ordinary);
     const cand = buildCandidate(market.research, s.universe, label, this.d.limits);
-    if (!cand.ok) return this.decide('zoekt', cand.reason, now, ordinary);
+    if (!cand.ok) return this.decide('zoekt', cand.reason, ordinary);
     const passed = (): LabData | null => {
       const g = this.gate();
       if (g === 'ok') return null;
-      const at = this.d.now();
-      return g === 'voorbij' ? this.decide('voorbij', '', at, ordinary) : this.decide('zoekt', 'de bot mag nu niet schrijven', at, ordinary);
+      return g === 'voorbij' ? this.decide('voorbij', '', ordinary) : this.decide('zoekt', 'de bot mag nu niet schrijven', ordinary);
     };
     if (!dm) {
       const stop = passed();
@@ -357,13 +367,13 @@ export class LabFreeze {
       try {
         fs.mkdir(this.dir, 0o700);
       } catch (e) {
-        if (codeOf(e) !== 'EEXIST') return this.decide('zoekt', 'de map van de export kon niet worden gemaakt', this.d.now(), ordinary);
+        if (codeOf(e) !== 'EEXIST') return this.decide('zoekt', 'de map van de export kon niet worden gemaakt', ordinary);
       }
       try {
         const again = fs.lstat(this.dir);
-        if (!again || !this.privateDir(again)) return this.fail('de map van de export is niet privé', this.d.now(), ordinary);
+        if (!again || !this.privateDir(again)) return this.fail('de map van de export is niet privé', ordinary);
       } catch {
-        return this.fail('de map van de export is niet te controleren', this.d.now(), ordinary);
+        return this.fail('de map van de export is niet te controleren', ordinary);
       }
     }
     const stop = passed();
@@ -374,11 +384,12 @@ export class LabFreeze {
       fd = fs.open(this.file, f.O_CREAT | f.O_EXCL | f.O_WRONLY | f.O_NOFOLLOW, 0o600);
     } catch (e) {
       if (codeOf(e) === 'EEXIST') return this.adopt(this.readFile(s, label), ordinary);
-      return this.decide('zoekt', 'de export kon niet worden aangemaakt', this.d.now(), ordinary);
+      return this.decide('zoekt', 'de export kon niet worden aangemaakt', ordinary);
     }
     // From here the file exists: it is finished or left as it stands, never removed or replaced.
     const bytes = cand.value.bytes;
     const fds = [fd];
+    let written = false;
     try {
       const own = () => {
         if (this.d.mayWrite() !== true) throw new Abort();
@@ -399,28 +410,32 @@ export class LabFreeze {
       fds.push(dataFd);
       own();
       fs.fsync(dataFd);
+      written = true;
     } catch {
-      closeAll(fs, fds);
-      return this.fail('de export kon niet volledig worden geschreven', this.d.now(), ordinary);
+      /* fails below, after every descriptor got its close */
     }
-    closeAll(fs, fds);
+    // A close can report a late storage error: then the file is not adopted either.
+    if (!closeAll(fs, fds) || !written) return this.fail('de export kon niet volledig worden geschreven', ordinary);
     const r = this.readFile(s, label);
-    if (!r.ok || !sameBytes(r.pin.data.bytes, bytes)) return this.fail('de teruggelezen export klopt niet', this.d.now(), ordinary);
+    if (!r.ok || !sameBytes(r.pin.data.bytes, bytes)) return this.fail('de teruggelezen export klopt niet', ordinary);
     return this.adopt(r, ordinary);
   }
 }
 
-function closeAll(fs: FreezeFs, fds: number[]): void {
-  for (const fd of fds.splice(0)) {
+/** Closes every descriptor, also after one failed; false when any close reported an error. */
+function closeAll(fs: FreezeFs, fds: number[]): boolean {
+  let ok = true;
+  for (const fd of fds) {
     try {
       fs.close(fd);
     } catch {
-      /* closed as far as it can be */
+      ok = false;
     }
   }
+  return ok;
 }
 
 const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
 
 /** The callback for S (see scheduleAt): registered once, before the first refresh. */
-export const boundaryHandler = (freeze: LabFreeze, refresh: () => void) => (): void => freeze.boundary(refresh);
+export const boundaryHandler = (freeze: LabFreeze, refresh: (shown: string) => void) => (): void => freeze.boundary(refresh);

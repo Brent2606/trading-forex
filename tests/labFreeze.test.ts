@@ -1,9 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, writeSync, closeSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, writeSync, closeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { boundaryHandler, EXPORT_NAME, FROZEN_LABEL, LabFreeze, nodeFreezeFs, ResearchTracker, type CutoffStatus, type FreezeDeps, type FreezeFs } from '../bot/labFreeze';
+import { boundaryHandler, EXPORT_NAME, FROZEN_LABEL, LabFreeze, nodeFreezeFs, ResearchTracker, RESUMED_LABEL, type CutoffStatus, type FreezeDeps, type FreezeFs } from '../bot/labFreeze';
 import { chooseLabData, type LabData, type LabSources } from '../bot/labData';
 import type { Candle, Timeframe } from '../src/core/candles';
 import { buildCandidate, LAB_CUTOFF_S, LAB_CUTOFF_T, readExport, scheduleAt, type LabExport } from '../src/core/labCutoff';
@@ -442,8 +442,72 @@ describe('creating the export', () => {
     }
     // Asked at mkdir, at open, then before each write and each fsync.
     for (const lost of [3, 4, 5, 6, 7]) await latched(await failing((base) => ({ write: (fd, buf, off, len, pos) => base.write(fd, buf, off, Math.min(len, EXP.bytes.length - 100), pos) }), (n) => n < lost));
-    let reads = 0;
-    await latched(await failing((base) => ({ read: (fd, buf, off, len, pos) => { const k = base.read(fd, buf, off, len, pos); if (++reads === 1) buf[off + 3] ^= 1; return k; } })));
+    // The read-back gives another valid canonical export of the same source and size: refused only for its bytes.
+    const other = new TextEncoder().encode(new TextDecoder().decode(EXP.bytes).replace('"v":1}', '"v":2}'));
+    expect(other.length).toBe(EXP.bytes.length);
+    expect(readExport(other, UNI, A).ok).toBe(true);
+    const r = await failing(() => ({ read: (_fd, buf, off, len, pos) => (buf.set(other.subarray(pos, pos + len), off), len) }));
+    expect(r.b.reason()).toBe('de teruggelezen export klopt niet');
+    await latched(r);
+  });
+
+  it('a close that reports an error, of any descriptor, is not adopted; every other descriptor is still closed', async () => {
+    // Descriptors in order: the export, its folder, the data folder, then the read-back.
+    for (const k of [0, 1, 2, 3]) {
+      let n = 0;
+      const r = await failing((base) => ({ close: (fd) => { base.close(fd); if (n++ === k) throw new Error('io'); } }));
+      expect(n).toBe(k === 3 ? 4 : 3);
+      expect(r.b.reason()).toBe(k === 3 ? 'de teruggelezen export klopt niet' : 'de export kon niet volledig worden geschreven');
+      expect(fileBytes(r.b.env.file)).toEqual(EXP.bytes);
+      await latched(r);
+    }
+    // The same for an export that is already there, and for one found by EEXIST.
+    for (const hideOnce of [false, true]) {
+      let hide = hideOnce;
+      const spy = spyFs();
+      const b = bot({ fs: { ...spy.fs, lstat: (p) => (p.endsWith(EXPORT_NAME) && hide ? ((hide = false), null) : spy.fs.lstat(p)), close: (fd) => { spy.fs.close(fd); throw new Error('io'); } } });
+      writeExport(b.env.data);
+      const m = new FakeMarket();
+      await b.qualify(m);
+      const { got, ordinary } = b.refresh(m);
+      expect(got).toBe(ordinary);
+      expect([b.state(), b.reason()]).toEqual(['ongeldig', 'de export kon niet worden gesloten']);
+      expect(spy.open()).toBe(0);
+      expect(fileBytes(b.env.file)).toEqual(EXP.bytes);
+    }
+  });
+
+  it('crossing S during the work gives voorbij and the ordinary data, also when it fails or the owner refuses then', async () => {
+    const base = nodeFreezeFs();
+    type Bot = ReturnType<typeof bot>;
+    let armed = false;
+    const cases: { over: (b: () => Bot) => Partial<FreezeDeps>; before?: (b: Bot, m: FakeMarket) => void; file: boolean }[] = [
+      // A failed fsync at S.
+      { over: (b) => ({ fs: { ...base, fsync: () => { b().env.clock = S; throw new Error('io'); } } }), file: true },
+      // The owner is lost between writes while S comes.
+      { over: (b) => ({ fs: { ...base, write: (fd, buf, off, len, pos) => ((b().env.clock = S), base.write(fd, buf, off, Math.min(len, 100), pos)) }, mayWrite: () => b().env.clock < S }), file: true },
+      // The owner refuses at the gate just as S comes.
+      { over: (b) => ({ mayWrite: () => ((b().env.clock = S), false) }), file: false },
+      // S comes while a pinned export's metadata is checked.
+      { over: (b) => ({ fs: { ...base, lstat: (p) => (armed && (b().env.clock = S), base.lstat(p)) } }), before: (b, m) => (isFrozen(b.refresh(m).got), (armed = true)), file: true },
+      // S comes while a foreign export fails its check.
+      { over: (b) => ({ fs: { ...base, read: (fd, buf, off, len, pos) => ((b().env.clock = S), base.read(fd, buf, off, len, pos)) } }), before: (b) => writeExport(b.env.data, expected(B)), file: true },
+    ];
+    for (const c of cases) {
+      armed = false;
+      let b: Bot | undefined;
+      b = bot(c.over(() => b!));
+      const m = new FakeMarket();
+      await b.qualify(m);
+      b.env.clock = S - 1;
+      c.before?.(b, m);
+      b.env.clock = S - 1;
+      const { got, ordinary } = b.refresh(m);
+      expect(got).toBe(ordinary);
+      expect([b.state(), b.reason(), b.freeze.status().decidedAt]).toEqual(['voorbij', '', new Date(S).toISOString()]);
+      expect(b.env.logs.filter((l) => l[1] === 'err')).toEqual([]);
+      expect(existsSync(b.env.file)).toBe(c.file);
+    }
   });
 
   it('a transaction that crosses S finishes and checks the file, and gives the ordinary data with voorbij', async () => {
@@ -511,10 +575,33 @@ describe('an export that is already there', () => {
   it('refuses a real FIFO without blocking', () => {
     const b = bot();
     mkdirSync(b.env.dir, { mode: 0o700 });
-    const made = spawnSync('mkfifo', ['-m', '600', b.env.file]);
-    if (made.status !== 0) mkdirSync(b.env.file); // no mkfifo here: still a path that is no regular file
+    expect(spawnSync('mkfifo', ['-m', '600', b.env.file]).status).toBe(0);
+    expect(lstatSync(b.env.file).isFIFO()).toBe(true);
     b.refresh(new FakeMarket());
     expect([b.state(), b.reason()]).toEqual(['ongeldig', 'de export is geen gewoon bestand']);
+    expect(lstatSync(b.env.file).isFIFO()).toBe(true);
+  });
+
+  it('reads the advertised size exactly: within the (smaller) limit, through partial reads, never short', async () => {
+    const read = async (over: Partial<FreezeDeps>, readOver?: (base: FreezeFs) => Partial<FreezeFs>) => {
+      const spy = spyFs();
+      const b = bot({ ...over, fs: { ...spy.fs, ...readOver?.(spy.fs) } });
+      writeExport(b.env.data);
+      const m = new FakeMarket();
+      const r = b.refresh(m);
+      expect(spy.open()).toBe(0);
+      expect(fileBytes(b.env.file)).toEqual(EXP.bytes);
+      return { b, ...r };
+    };
+    const big = await read({ limits: { maxBytes: EXP.bytes.length - 1 } });
+    expect(big.got).toBe(big.ordinary);
+    expect([big.b.state(), big.b.reason()]).toEqual(['ongeldig', 'de export is te groot']);
+    isFrozen((await read({ limits: { maxBytes: EXP.bytes.length } })).got);
+    isFrozen((await read({}, (base) => ({ read: (fd, buf, off, len, pos) => base.read(fd, buf, off, Math.min(len, 1000), pos) }))).got);
+    let n = 0;
+    const short = await read({}, (base) => ({ read: (fd, buf, off, len, pos) => (n++ ? 0 : base.read(fd, buf, off, Math.min(len, 1000), pos)) }));
+    expect(short.got).toBe(short.ordinary);
+    expect([short.b.state(), short.b.reason()]).toEqual(['ongeldig', 'de export is korter dan verwacht']);
   });
 
   it('EEXIST after a missed look: a matching file is used, a foreign one latches', async () => {
@@ -658,7 +745,10 @@ describe('moving windows, restarts and reconnects', () => {
     expect(src).toContain('void researchTracker\n      .load(c)');
     const schedule = src.indexOf('scheduleAt(LAB_CUTOFF_S, boundaryHandler(freeze, refreshData)');
     expect(src.match(/scheduleAt\(/g)!.length).toBe(1);
-    expect(schedule).toBeGreaterThan(src.indexOf('const refreshData = () =>'));
+    expect(schedule).toBeGreaterThan(src.indexOf('const refreshData = (shown?: string) =>'));
+    // The log line of a refresh names the fixed words it is handed, else the label as before.
+    expect(src).toContain('log(`LAB researching ${shown ?? d.label} · newest closed bar');
+    expect(src.match(/refreshData\([^)]/g)).toBeNull();
     expect(schedule).toBeLessThan(src.indexOf('  refreshData();\n'));
     expect(src).toContain('cutoff: freeze.status(),');
   });
@@ -675,7 +765,13 @@ describe('S', () => {
     const m = new FakeMarket();
     await b.qualify(m);
     const t = timers(b);
-    const refresh = () => b.refresh(m);
+    // As refreshData in bot/main.ts: the research log line names `shown` when given, else the label.
+    const mainLog: string[] = [];
+    const refresh = (shown?: string) => {
+      const r = b.refresh(m);
+      mainLog.push(`LAB researching ${shown ?? r.got.label}`);
+      return r;
+    };
     b.env.clock = S - 2 * HOUR;
     scheduleAt(S, boundaryHandler(b.freeze, refresh), t.deps);
     refresh();
@@ -683,6 +779,9 @@ describe('S', () => {
     isFrozen(refresh().got);
     b.env.clock = S;
     t.list.shift()!();
+    expect(b.sent[2].source).toContain('SENTINEL-ACCOUNT-123');
+    expect(mainLog.at(-1)).toBe(`LAB researching ${RESUMED_LABEL}`);
+    expect(JSON.stringify([mainLog, b.env.logs])).not.toContain('SENTINEL-ACCOUNT-123');
     expect(b.sent.length).toBe(3);
     expect(b.sent[2]).toEqual(chooseLabData({ tf: 'H1', universe: UNI, mid: () => undefined, market: { label: 'cTrader live', real: true, series: (s) => live[s] }, ctrader: m, files: () => ({ datasets: [], names: [] }) }));
     expect(b.state()).toBe('voorbij');
