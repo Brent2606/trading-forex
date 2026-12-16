@@ -137,6 +137,7 @@ export function initBacktest(app: App): { onChartChange(): void } {
       tile('Win rate', s.trades ? pct(s.winRate * 100, 1) : '—'),
       tile('Profit factor', ratio(s.profitFactor), s.profitFactor > 1 ? 'pos' : s.profitFactor < 1 ? 'neg' : ''),
       tile('Expectancy', s.trades ? moneySigned(s.expectancy) : '—', sign(s.expectancy), 'per trade'),
+      tile('Avg R', Number.isFinite(s.avgR) ? (s.avgR >= 0 ? '+' : '') + s.avgR.toFixed(2) + 'R' : '—', Number.isFinite(s.avgR) ? sign(s.avgR) : ''),
       tile('Max drawdown', pct(r.maxDrawdownPct, 2), r.maxDrawdownPct > 20 ? 'neg' : '', money(r.maxDrawdown)),
       tile('Avg win', s.wins ? money(s.avgWin) : '—', s.wins ? 'pos' : ''),
       tile('Avg loss', s.losses ? money(-s.avgLoss) : '—', s.losses ? 'neg' : ''),
