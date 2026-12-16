@@ -149,6 +149,26 @@ describe('cutAtT', () => {
     expect(r.ok).toBe(false);
     expect(!r.ok && r.reason).toBe('EURUSD: de laatste bar voor de afsluiting ontbreekt');
   });
+
+  it('on unsorted input keeps exactly the bars up to the final bar, in input order, and the candidate is refused', () => {
+    const r = good[sym];
+    const late = { ...r.at(-1)!, t: nyLocal(2027, 0, 17, 17) };
+    const copy = { ...r.at(-2)! };
+    const input = [...r, late, copy];
+    const cut = cutAtT(input, finalBarStart(T));
+    const kept = input.filter((c) => c.t <= finalBarStart(T));
+    expect(cut.length).toBe(input.length - 1);
+    expect(cut).toEqual(kept);
+    cut.forEach((c, i) => expect(c).toBe(kept[i]));
+    expect(cut.at(-1)).toBe(copy);
+    expect(built({ ...good, [sym]: input })).toStrictEqual({ ok: false, reason: 'EURUSD: de laatste bar voor de afsluiting ontbreekt' });
+    const swapped = r.map((c) => ({ ...c }));
+    [swapped[1500], swapped[1501]] = [swapped[1501], swapped[1500]];
+    const cs = cutAtT(swapped, finalBarStart(T));
+    expect(cs[1500]).toBe(swapped[1500]);
+    expect(cs[1501]).toBe(swapped[1501]);
+    expect(built({ ...good, [sym]: swapped })).toStrictEqual({ ok: false, reason: 'EURUSD: de koersreeks is ongeldig' });
+  });
 });
 
 describe('the candidate', () => {
@@ -209,6 +229,21 @@ describe('the candidate', () => {
     expect(must(built()).bytes).toEqual(EXP.bytes);
     expect(MAX_EXPORT_BYTES).toBe(268435456);
   });
+
+  it('refuses every non-finite bar value, takes the order from the universe, and refuses 64 entries with a duplicate', () => {
+    const cases = [['v', Infinity], ['v', -Infinity], ['t', Infinity], ['t', -Infinity], ['o', NaN], ['h', Infinity], ['l', -Infinity]] as const;
+    for (const [k, val] of cases) {
+      expect(built(edit('GBPUSD', (c) => ((c[mid] = { ...c[mid], [k]: val }), c))), `${k}=${val}`).toStrictEqual({ ok: false, reason: 'GBPUSD: een bar heeft een ongeldige waarde' });
+    }
+    const reversed = Object.fromEntries([...UNI].reverse().map((s) => [s, good[s]]));
+    expect(Object.keys(reversed)).toEqual([...UNI].reverse());
+    const r = must(built(reversed));
+    expect(r.datasets.map((d) => d.symbol)).toEqual(UNI);
+    expect(r.bytes).toEqual(EXP.bytes);
+    const u64 = [...UNI, ...Array.from({ length: 60 }, () => 'EURUSD')];
+    expect(u64.length).toBe(64);
+    expect(built(good, u64)).toStrictEqual({ ok: false, reason: 'een paar staat er twee keer in' });
+  });
 });
 
 describe('the canonical export and its reader', () => {
@@ -245,6 +280,27 @@ describe('the canonical export and its reader', () => {
     expect(dev.usable.map((d) => d.symbol)).toEqual(UNI);
   });
 
+  it('copies every number of every pair without rounding, also fractional volumes and the conversion constant', () => {
+    const fr = Object.fromEntries(UNI.map((s) => [s, good[s].map((c, i) => ({ ...c, v: i % 2 ? 0.1 + 0.2 : 1e-7 }))]));
+    expect(fr.EURUSD[1].v).toBe(0.30000000000000004);
+    const x = must(built(fr));
+    const v = JSON.parse(new TextDecoder().decode(x.bytes));
+    const off: string[] = [];
+    v.datasets.forEach((d: { symbol: string; candles: Candle[] }, j: number) => {
+      expect(d.symbol).toBe(UNI[j]);
+      expect(d.candles.length).toBe(fr[UNI[j]].length);
+      d.candles.forEach((c, i) => {
+        for (const f of ['t', 'o', 'h', 'l', 'c', 'v'] as const) if (!Object.is(c[f], fr[UNI[j]][i][f])) off.push(`${UNI[j]} ${i} ${f}`);
+      });
+    });
+    expect(off).toEqual([]);
+    expect(v.datasets[3].symbol).toBe('EURGBP');
+    expect(v.datasets[3].conv.kind).toBe('const');
+    expect(Object.is(v.datasets[3].conv.k, cutAtT(fr.GBPUSD, finalBarStart(T)).at(-1)!.c)).toBe(true);
+    expect(v.datasets[3].conv).toStrictEqual(x.datasets[3].conv);
+    expect(read(x.bytes).ok).toBe(true);
+  });
+
   it('refuses every altered file; the holdout parser refuses only some of them', () => {
     const cases: [string, string, 'accepts' | 'refuses'][] = [];
     const add = (name: string, text: string, parser: 'accepts' | 'refuses') => cases.push([name, text, parser]);
@@ -264,6 +320,7 @@ describe('the canonical export and its reader', () => {
     add('altered pip', edited((v) => (v.datasets[0].pip = 0.0002)), 'accepts');
     add('bar after T', edited((v) => v.datasets[0].candles.push({ t: nyLocal(2027, 0, 17, 17), o: 1.1, h: 1.1, l: 1.1, c: 1.1, v: 1 })), 'accepts');
     add('missing final bar', edited((v) => v.datasets.forEach((d: { candles: unknown[] }) => d.candles.pop())), 'accepts');
+    add('missing final bar of one pair', edited((v) => v.datasets[0].candles.pop()), 'accepts');
     add('reordered pairs', edited((v) => v.datasets.reverse()), 'accepts');
     add('unknown pair', edited((v) => (v.datasets[2].symbol = 'NEOUSD')), 'accepts');
     add('negative volume', edited((v) => (v.datasets[0].candles[5].v = -1)), 'refuses');
@@ -285,6 +342,24 @@ describe('the canonical export and its reader', () => {
     expect(fromText(TEXT.replace(/"v":1\}/, '"v":-0}'))).toEqual({ ok: false, reason: 'EURUSD: een bar heeft een ongeldige waarde' });
     expect(read(EXP.bytes, 'cTrader demo · other 9')).toEqual({ ok: false, reason: 'export hoort bij een andere bron', foreign: true });
     expect(readExport(EXP.bytes, [...UNI].reverse(), LABEL).ok).toBe(false);
+    // Only EURUSD, no conversion leg, lacks its final bar: the final-bar check itself refuses it.
+    expect(fromText(edited((v) => v.datasets[0].candles.pop()))).toStrictEqual({ ok: false, reason: 'EURUSD: de laatste bar voor de afsluiting ontbreekt' });
+    // The holdout parser refuses the too-large text under the same limit; the trailing space and the reversed universe only the reader refuses.
+    expect(() => parseDevData(TEXT, EXP.bytes.length - 1)).toThrow(Refusal);
+    expect(parseDevData(TEXT, EXP.bytes.length).source).toBe(SOURCE);
+    expect(holdout(`${TEXT} `)).toBe('accepts');
+    expect(holdout(TEXT)).toBe('accepts');
+    expect(readExport(EXP.bytes, [...UNI].reverse(), LABEL)).toStrictEqual({ ok: false, reason: 'de export heeft andere paren' });
+  });
+
+  it('returns a fixed reason for text that is not JSON, and accepts a file of exactly the size limit', () => {
+    const cut = EXP.bytes.slice(0, -1);
+    expect(() => read(cut)).not.toThrow();
+    expect(read(cut)).toStrictEqual({ ok: false, reason: 'de export is geen geldige JSON' });
+    expect(holdout(new TextDecoder().decode(cut))).toBe('refuses');
+    const r = read(EXP.bytes, LABEL, { maxBytes: EXP.bytes.length });
+    expect(r.ok).toBe(true);
+    expect(r.ok && r.value.sha256).toBe(createHash('sha256').update(EXP.bytes).digest('hex'));
   });
 
   it('compares the source first: a foreign source stays foreign under any label or an invalid universe', () => {
@@ -303,6 +378,13 @@ describe('the canonical export and its reader', () => {
     expect(r.ok && r.value.sha256).toBe(EXP.sha256);
     expect(r.ok && r.value.sha256).toBe(createHash('sha256').update(EXP.bytes).digest('hex'));
     expect(readExport(EXP.bytes, dup, LABEL)).toStrictEqual({ ok: false, reason: 'een paar staat er twee keer in' });
+    // Also a carriage return or U+2029 in the label, and an empty, unknown-symbol or too-long universe.
+    for (const label of ['a\rb', `a${String.fromCharCode(0x2029)}b`]) expect(read(EXP.bytes, label), JSON.stringify(label)).toStrictEqual(foreign);
+    for (const u of [[], ['EURUSD', 'NEOUSD'], Array.from({ length: 65 }, () => 'EURUSD')]) expect(readExport(other.bytes, u, LABEL), String(u.length)).toStrictEqual(foreign);
+    // The structural check still comes first.
+    for (const s of ['{"source":"history H1 · x"}', '{"source":"history H1 · x","datasets":5}', '{"source":5,"datasets":[]}']) {
+      expect(fromText(s), s).toStrictEqual({ ok: false, reason: 'de export heeft niet de vaste opbouw' });
+    }
   });
 });
 
@@ -314,6 +396,7 @@ describe('scheduleAt', () => {
 
   it('waits 60 days with capped delays, re-arms early callbacks and runs exactly once', () => {
     const { s, deps } = fake(LAB_CUTOFF_S - 60 * DAY);
+    expect(MAX_TIMER_MS).toBe(2147483647);
     let runs = 0;
     expect(scheduleAt(LAB_CUTOFF_S, () => runs++, deps)).toBe(true);
     const delays: number[] = [];
@@ -322,6 +405,7 @@ describe('scheduleAt', () => {
       const t = s.timers.shift()!;
       delays.push(t.ms);
       expect(t.ms).toBeLessThanOrEqual(MAX_TIMER_MS);
+      expect(t.ms).toBeLessThanOrEqual(2147483647);
       // The last long wait ends a minute early: it waits that minute again, without running.
       const isEarly: boolean = !early && t.ms < MAX_TIMER_MS;
       s.clock += isEarly ? t.ms - MIN : t.ms;
