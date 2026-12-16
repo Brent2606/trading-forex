@@ -1,147 +1,237 @@
 # Holdout-afsluiting van de labdata (R-12C, variant A)
 
-Dit document beschrijft hoe de bot de ontwikkeldata van het lab op het moment T vastlegt en het lab
-daarop houdt tot S. Alles gebeurt in PAPER/DEMO: de bot plaatst geen echte orders en dit onderdeel
-verandert niets aan handel, signalen, score, risico, broker, opgeslagen staat of deployment.
+Dit document legt uit hoe de bot de ontwikkeldata van het lab bij de afsluiting T vastlegt en het lab
+daarop houdt tot de hervatting S. Alles gebeurt in PAPER/DEMO: de bot plaatst geen echte orders. Dit
+onderdeel verandert niets aan handel, signalen, score, risico, broker, opgeslagen staat of deployment.
+Deze uitleg geeft zelf geen toestemming voor welke handeling op de server dan ook.
 
-Code: `src/core/labCutoff.ts` (zuiver, zonder I/O of klok), `bot/labFreeze.ts` (coördinator en
+Code: `src/core/labCutoff.ts` (rekenwerk zonder bestanden of klok), `bot/labFreeze.ts` (coördinator en
 bestand) en een kleine aansluiting in `bot/main.ts`. Tests: `tests/labCutoff.test.ts` en
 `tests/labFreeze.test.ts`, met verzonnen koersen.
 
 ## T, S en de laatste bar
 
+T is de grens van de **data**, niet een belofte over het tijdstip waarop de export wordt gemaakt.
+
 | Moment | New York | UTC | Nederland |
 | --- | --- | --- | --- |
 | T (afsluiting) | vrijdag 15 januari 2027 17:00 | 22:00 | 23:00 |
-| laatste bar (start) | vrijdag 16:00 | 21:00 | 22:00 |
-| laatste bar (einde) | vrijdag 17:00 | 22:00 | 23:00 |
-| S (hervatting) | zondag 31 januari 2027 17:00 | 22:00 | 23:00 |
+| laatste bar | vrijdag 16:00–17:00 | 21:00–22:00 | 22:00–23:00 |
+| S (hervatting, begin testvenster) | zondag 31 januari 2027 17:00 | 22:00 | 23:00 |
 
-De laatste bar is de laatste H1-bar binnen markturen die vóór T gesloten is:
-`finalBarStart(T)` neemt het uur vóór T en gaat terug zolang de markt dicht is. Dat is dezelfde
-regel als `finalBarAt` van het holdoutprotocol; de tests controleren dit voor alle vrijdagen van
-2027, ook direct na beide zomertijdwisselingen, en voor T−1 ms, T+1 ms en T+59 minuten.
+Bron: `src/core/labCutoff.ts:17–19`, gelijk aan `calendar(0)` in `scripts/holdout/protocol.ts:257`
+(getest in `tests/labCutoff.test.ts:57–100`). De laatste bar is de laatste volledig gesloten H1-bar en
+sluit precies op T. `finalBarStart(T)` (`labCutoff.ts:28–32`) neemt het uur vóór T en gaat terug zolang
+de markt dicht is; `cutAtT` (`labCutoff.ts:35–37`) houdt alleen bars die op of vóór die start beginnen.
 
-De gewone labdata laat altijd de nieuwste bar vallen (die kan nog vormen). Voor de export gebeurt
-dat niet: op zaterdag blijft de bar van vrijdag 16:00 New York erin. Bars na de laatste bar (zoals de
-vormende bar van zondag 17:00 New York en alles daarna) worden weggeknipt. Een export bevat dus nooit
-een bar uit het testvenster.
+De gewone cTrader- en marktreeksen gaan door `marketDatasets`, die de nieuwste bar weglaat omdat die nog
+kan vormen (`src/core/datasets.ts:41`). De export gebruikt die regel niet: op zaterdag is de nieuwste bar
+van de broker de gesloten vrijdagbar, en die blijft erin. Alles wat later begint (zoals de bar van zondag
+17:00 New York) wordt weggeknipt.
 
-## Herkomst van de koersgeschiedenis
+## Waarom de koersgeschiedenis op of na T opgehaald moet zijn
 
-De bot noteert per cTrader-marktobject vlak vóór elke `loadResearch` de tijd en het label. Alleen een
-lading die bars oplevert en bij afloop nog hetzelfde label heeft, telt; een lading met een gewijzigd
-label wist de vorige notitie. Een mislukte, lege of nog lopende lading laat de vorige notitie staan.
-Een export wordt alleen gemaakt van een lading die begon op of na T en vóór S, onder het label dat nu
-geïnstalleerd is. Een lading die vóór T begon, telt nooit, ook niet als ze pas na T klaar is: de
-vrijdagbar kon toen nog vormen.
+`ResearchTracker.load` (`bot/labFreeze.ts:51–73`) noteert vlak vóór elke lading het tijdstip en het label
+van de markt. Alleen een lading die bars oplevert én bij afloop nog hetzelfde label heeft, wordt de nieuwe
+notitie. Een lading met bars onder een gewijzigd label wist de notitie. Een mislukte, lege of nog lopende
+lading laat de vorige notitie staan.
 
-Kansen op zo'n lading: de dagelijkse herlaadbeurt (24 uur na de vorige geslaagde lading, bijvoorbeeld
-zaterdag 06:00 UTC), een herstart, en de herhaalpogingen na een fout: verbonden na 15 minuten, daarna
-steeds dubbel zo lang tot hoogstens vier uur; zonder verbinding elke 15 minuten. Na een lading zonder
-bars wacht de bot een dag. De gewone verversing elke 30 minuten blijft bestaan; er is geen extra
-planning voor T. De garantie van T geldt dus voor de data, niet voor het tijdstip: tussen T en de
-eerste vastlegging kan het lab nog even op gewone data zoeken. Die zoekresultaten tellen niet voor
-de export; de holdout gebruikt alleen wat op de vastgelegde data is gescoord.
+`findOrCreate` (`labFreeze.ts:368–453`) kijkt eerst of er al een export op schijf staat; zo ja, dan
+**leest** de bot die (ook zonder nieuwe lading en zonder schrijfrecht). Pas als er geen export is, is
+voor het **maken** ervan een kwalificerende lading nodig: begonnen op of na T en vóór S, op de
+geïnstalleerde cTrader-markt, met bars, onder hetzelfde label als nu, en een volledige kandidaat
+(`buildCandidate`, `labCutoff.ts:148`: alle paren, minstens 3000 bars per paar, eindigend op de laatste
+bar, geldige reeksen). Een lading die vóór T begon telt nooit, ook als ze pas na T klaar is: ze kan de
+vrijdagbar nog onaf hebben opgehaald.
+
+## Kansen op een eerste kwalificerende lading
+
+Er is geen aparte timer op T. Drie kansen, geen ervan gegarandeerd:
+
+1. **De dagelijkse herlaadbeurt**: na een geslaagde lading plant de bot de volgende 24 uur later
+   (`bot/main.ts:543–561`).
+2. **De zaterdagtaak om 06:00 UTC** (`deploy/cron.neonfx:5`, `deploy/neonfx-history:4–6`): die downloadt
+   geschiedenisbestanden en herstart de bot alleen als downloaden, kopiëren en het wijzigen van de
+   eigenaar alle drie lukken. De herstart geeft een nieuwe kans; de gedownloade bestanden zelf zijn niet
+   de cTrader-lading die telt.
+3. **Een herstart** om een andere reden: na installatie van cTrader start de bot een lading
+   (`main.ts:585–599`).
+
+Na een mislukte lading (`bot/feed.ts:226–228`): verbonden na 15 minuten, daarna steeds dubbel zo lang tot
+hoogstens 4 uur; zonder verbinding elke 15 minuten. Na een lading met nul bars wacht de bot een dag. De
+gewone verversing elke 30 minuten (`main.ts:790`) is alleen een moment om opnieuw te kiezen, geen nieuwe
+download.
+
+## Wat T wel en niet garandeert
+
+- T begrenst de bars in de export en de scores die daarop worden berekend.
+- In **zoekt** werkt het lab op gewone data. Komt de eerste kwalificerende lading pas na de opening op
+  zondag, dan kan het zoeken in zeldzame gevallen al bars van na T hebben gebruikt. Kandidaten die dan
+  gevonden zijn, kunnen op het bord blijven meedingen en worden op de export opnieuw gescoord. Oude
+  scores zijn niet meer bruikbaar zodra de data-identiteit verandert (`src/core/lab.ts:478–550`,
+  hertests vanaf `lab.ts:639`).
+- Het testvenster begint pas op S. Geen bar van het testvenster zit in de export of in een geaccepteerde
+  kopie.
+- Na een herstart controleert de bot de bytes en de bron, maar dat bewijst niet los wanneer de data is
+  opgehaald. De herkomst steunt erop dat de bot het bestand zelf in zijn vertrouwde, private map maakte.
 
 ## Zes toestanden
 
-Per verversing beslist de bot, met een verse klokwaarde, in deze volgorde:
+Bij elke verversing beslist `LabFreeze` (`labFreeze.ts:199–275`) met een verse klokwaarde, in deze
+volgorde:
 
-1. **wacht**: vóór T. Het lab werkt op zijn gewone data.
-2. **voorbij**: op of na S. Het lab werkt weer op zijn gewone data.
-3. **uit**: geen cTrader geïnstalleerd, of het tijdvak is niet H1. Gewone data.
-4. **ongeldig**: er ging iets mis met een bestaande export, het bestand of de map (zie onder). Gewone
-   data tot een herstart. De reden staat in de status; in het log komt één `err`-regel.
-5. **vast**: een geverifieerde export voor dit label. Het lab krijgt de vastgelegde paren met bron
-   `history H1 · <label>`, soort `real`, niet voorlopig, en weergave
-   `koersgeschiedenis H1 tot de afsluiting`.
-6. **zoekt**: anders. Gewone data; de bot probeert het bij de volgende verversing opnieuw.
+| Toestand | Wanneer | Wat het lab krijgt |
+| --- | --- | --- |
+| **wacht** | vóór T | gewone data |
+| **voorbij** | op of na S | gewone data |
+| **uit** | tussen T en S, maar geen cTrader geïnstalleerd of tijdvak niet H1 | gewone data |
+| **ongeldig** | tussen T en S, na een vastgehouden fout | gewone data; reden in de status |
+| **vast** | tussen T en S, geverifieerde export | de vastgelegde export |
+| **zoekt** | anders | gewone data; volgende verversing opnieuw |
 
-Alleen **vast** verandert wat het lab krijgt. In alle andere toestanden is de keuze precies die van
-`chooseLabData`. De autopilot volgt het lab zoals altijd: wat hij ontplooit, wisselt, degradeert of
-als les beslist, blijft gelden, ook na S. Dat is een aanvaard blijvend effect.
+Alleen **vast** vervangt de gewone keuze. In de andere toestanden krijgt het lab precies wat
+`chooseLabData` kiest (`bot/labData.ts:40–65`): eerst de lange cTrader-geschiedenis zodra die klaar is,
+anders de koersbestanden, de kortere live-reeks of de simulator. Met cTrader geïnstalleerd (of zonder
+prijzen) is alles behalve die lange geschiedenis voorlopig; op voorlopige data en zolang er hertests
+wachten, kiest of vervangt de autopilot niets. In **vast** krijgt het lab de paren van de export, soort
+`real`, niet voorlopig. Bij de overgang naar vast worden alle scores ongeldig en eerst opnieuw berekend.
 
-Op de vastgelegde data loopt de nieuwste bar niet meer mee. De gezondheidscontrole waarschuwt daarom
-na ongeveer vijf dagen dat de labdata oud is; dat is verwacht tot S. Wie het lab liever stilzet, kan
-het lab uitzetten (`NEONFX_LAB=off`); de afsluiting zelf loopt dan gewoon door: de verversingen, het
-maken en controleren van de export en de toestanden blijven werken. Wel stoppen dan het zoeken en de
-wachtende hertests. Wachtende hertests worden alleen afgewerkt terwijl het lab draait; zolang
-`lab.retest` boven 0 staat of de scores voorlopig zijn, levert de opgeslagen staat geen bruikbaar bord
-op voor een kopie. Een herstart van de bot verifieert de export op schijf opnieuw van begin af aan.
+**uit** is iets anders dan het lab uitzetten: het lab draait gewoon op gewone data. **ongeldig** blijft in
+dit proces staan (`labFreeze.ts:218`), behalve dat wacht, voorbij en uit voorgaan. Een herstart maakt een
+nieuwe coördinator die een bestaande export opnieuw controleert zodra cTrader geïnstalleerd is en H1
+geldt; dat kan herstel geven, maar herstel is niet gegarandeerd (een ongeldig bestand blijft ongeldig).
 
-Om precies S draait één timer (één keer geregistreerd, vóór de eerste verversing; lange wachttijden
-worden in stukken van hoogstens 2^31−1 ms gedeeld). Stond het lab op **vast**, dan krijgt het meteen
-zijn gewone data. In elke andere toestand meldt de bot alleen **voorbij** en stuurt hij het lab niets.
+De autopilot werkt in alle toestanden gewoon door. In **vast** kunnen zijn op het lab gebaseerde keuzes
+(ontplooien, wisselen, degraderen, lessen controleren) anders uitvallen dan zonder afsluiting. Die keuzes
+blijven ook na S gelden; dat is het aanvaarde effect van variant A.
 
-## Het bestand
+## Lab uitzetten, gezondheid en de grens S
 
-Pad: `<data>/holdout/lab-afsluiting-2027-01-15.json`. De map `holdout` wordt alleen gemaakt (0700)
-nadat een volledige kandidaat klaarligt; het bestand met `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW`
-en 0600. Vlak vóór het maken van de map en apart vlak vóór het openen vraagt de bot of hij de datamap
-nu bezit en niet in de wacht staat, en leest daarna de klok: op of na S begint hij niet meer.
-Tijdens het schrijven vraagt hij het opnieuw vóór elke schrijfactie en elke fsync. Daarna synchroniseert
-hij het bestand, de holdoutmap en de datamap, in die volgorde, en leest hij het bestand terug via de
-normale controle. Het bestand wordt nooit overschreven, ingekort, hernoemd of verwijderd; na een fout
-blijft het staan zoals het is en wordt de toestand **ongeldig**.
+Het lab kan uit met `NEONFX_LAB=off` (`main.ts:438`, `main.ts:539`, `src/core/labHost.ts`). Dan stoppen het
+zoeken en het afwerken van wachtende hertests; verversingen, het maken en controleren van de export en de
+toestanden gaan door. Wachtende hertests worden alleen afgewerkt terwijl het lab draait.
 
-Inhoud: precies `JSON.stringify({source, datasets})`, zonder witruimte en zonder BOM, met per paar
-`symbol, pip, spreadPips, conv, candles` en per bar `t, o, h, l, c, v`, getallen zonder afronding.
-De bron is `history H1 · ` plus het label van de broker; dat label kan een accountnummer bevatten. De
-velden onder `lab.cutoff` en de logregels van de afsluiting (ook de onderzoeksregel bij de verversing
-om S, die vaste woorden gebruikt) tonen die bron daarom nooit: alleen de bestandsnaam, de SHA-256 van
-de bytes, het aantal paren en het totaal aantal bars. Bestaande velden en regels buiten de afsluiting
-blijven zoals ze waren en kunnen het account wel bevatten: `lab.dataId` en het label van de labdata in
-de status, de brokervelden, en de onderzoeksregel van een gewone verversing.
-Pip, spread en omrekening volgen uit de instrumenten en de laatste slotkoersen in de export zelf,
-nooit uit live prijzen.
+In **vast** loopt de nieuwste bar niet mee. De gezondheidscontrole waarschuwt dan dat de nieuwste bar oud
+is zodra die, gemeten vanaf zijn tijdstempel, minstens vijf dagen oud is (`src/core/health.ts:45`,
+`117–128`). Dat is verwacht. Een belangrijkere labdata-melding gaat voor: voorlopige data, geen
+geschiedenis, wachtende hertests of een mislukte lading.
 
-Bij elke lezing (bestaand bestand, `EEXIST`, terugleesactie): `lstat` eerst, alleen een gewoon
-bestand, openen met `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, `fstat` op type, eigenaar, rechten (geen
-groep of anderen) en grootte (hoogstens 268.435.456 bytes), precies die grootte lezen en dan alles
-controleren: geldige UTF-8, de juiste paren in de juiste volgorde, de bron, minstens 3000 bars per
-paar, de laatste bar exact, geldige H1-reeksen, en byte voor byte dezelfde tekst als de bot zelf zou
-maken. Een bestand van een andere bron geeft **ongeldig** met reden `export hoort bij een andere bron`.
+Voor de grens S wordt één keer, vóór de eerste verversing, een timer gezet (`main.ts:537`;
+`scheduleAt`, `labCutoff.ts:237`). Die draait bij de eerste gelegenheid van de event-loop op of na S,
+niet gegarandeerd precies op S. `boundary` (`labFreeze.ts:231–234`): stond het lab op vast, dan volgt
+een verversing en krijgt het lab zijn gewone data terug; anders noteert de bot alleen **voorbij**,
+zonder databericht. Start de bot al op of na S, dan regelt de eerste verversing dat. Een schrijfactie
+die vóór S begon, mag na S afmaken, maar de export wordt dan niet meer toegepast.
 
-Na verificatie pint de bot de selectie in het geheugen, met de SHA-256 en `dev`, `ino`, `size`,
-`mtimeMs`, eigenaar en rechten. Bij elke volgende verversing controleert hij map en bestand opnieuw
-met `lstat` (type, eigenaar, rechten, dezelfde dev/ino/grootte/mtime) en het label; de inhoud leest
-hij niet opnieuw. Verdwijnt of verandert het bestand of de map, dan wordt het **ongeldig** en maakt
-deze bot het niet opnieuw. Bekende beperking: wie op dezelfde inode een bestand van dezelfde grootte
-herschrijft en de mtime terugzet, valt niet op; het lab houdt dan de eerder geverifieerde selectie.
-De datamap en de holdoutmap worden daarom als vertrouwd beschouwd; wie zekerheid wil, vergelijkt de
-SHA-256 van het bestand extern met de waarde uit `/status`.
+## /status en logregels
 
-Back-ups: `deploy/neonfx-backup` neemt de export mee, omdat alleen `data/history` is uitgesloten.
-Een controle van de vertrouwelijkheid van de back-ups op de host, of een aparte uitsluiting, hoort bij
-een apart goedgekeurde deployment.
+`/status` (`main.ts:866`, `924–948`) toont onder `lab.cutoff` (`labFreeze.ts:236–247`):
 
-## Handmatige, private kopie
+- `state`: een van de zes toestanden; `decidedAt`: ISO-tijd van de laatste beslissing;
+- `t`, `resume`, `finalBar`: ISO-tijden van T, S en het **begin** van de laatste bar;
+- `export`: `{file, sha256, pairs, bars}` (bestandsnaam, SHA-256 van de bytes, aantal paren, totaal
+  aantal bars van alle paren samen) of `null`. Het blijft `null` tot in dít proces een geldige export
+  gevonden of geschreven is, en blijft daarna gevuld, ook in ongeldig of voorbij. Het bewijst dus niet
+  wat het lab nu gebruikt;
+- `reason`: leeg, of een vaste Nederlandse uitleg.
 
-Er is geen CLI en geen automatische kopie. Werkwijze, telkens alleen na akkoord van Brent:
+Deze velden en de nieuwe logregels (één per toestandswissel) tonen nooit de bron, het account, prijzen of
+een volledig pad.
 
-1. Lees `/status` en noteer `time`, en controleer `lab.cutoff.state = vast`, `lab.provisional = false`,
-   `lab.retest = 0` en `lab.cutoff.export.sha256`.
-2. Wacht op een volgende geslaagde opslag. Kopieer dan de opgeslagen staat (alleen met akkoord).
-   Controleer dat `savedAt` later is dan de genoteerde `time`: `savedAt` is een getal in
-   milliseconden sinds 1970 (UTC), `time` een ISO-tijd; zet `time` om met `Date.parse(time)` en
-   vergelijk de twee getallen. Let op: `savedAt` is `Math.max(klok, vorige savedAt + 1)`, dus bij een
-   onbetrouwbare klok kan hij voorlopen en bewijst hij niets. Herhaal dan de kopie na een volgende
-   opslag en vergelijk het laatste `[run, saves]`-item van `line` in beide kopieën. `run` is een
-   willekeurige naam per start van de bot en heeft geen volgorde: de tweede kopie is alleen nieuwer
-   als `run` gelijk is en `saves` strikt groter. Is `run` anders, dan is de bot tussendoor herstart;
-   begin dan opnieuw bij stap 1 (status aflezen) en maak daarna twee kopieën binnen dezelfde run.
-3. Kopieer de export (alleen met akkoord) en vergelijk de SHA-256 van de originele bytes met de
-   genoteerde waarde.
-4. Controleer privé, zonder de inhoud te tonen: eerst alleen de parsers, daarna de gecombineerde
-   controle `parseSnapshot`, `parseDevData` en `checkSnapshot` bij T, met de standaardcommissie 3,5.
-   Alleen die gecombineerde controle bewijst dat het bord op deze data is gemaakt.
-5. Mislukt iets, dan kan de kopie later opnieuw. Voor een opneembare ronde blijven ook nodig: 150
-   geteste regels, acht kiesbare regels uit minstens drie families, geslaagde controles en
-   financiering, en het vastleggen van de ronde vóór S.
+Het bestaande veld `lab.data` is de weergavetekst. In **vast** is dat de vaste tekst
+`koersgeschiedenis H1 tot de afsluiting`; de data is echt en niet voorlopig, en `lab.dataId` bevat de
+bron van de export, met het marktlabel dat bij de laatste geslaagde toepassing is geverifieerd. In de
+andere toestanden volgen `lab.data` en `lab.dataId` de gewone keuze; bij gewone brokergeschiedenis of een
+live-reeks staat daar ook accountinformatie in. Een geverifieerde export bij het opstarten kan het label
+eerder in `lab.dataId` zichtbaar maken dan de gewone keuze zou doen (die toont bijvoorbeeld bestanden of
+geen data zolang de geschiedenis niet klaar is); gewone, klare cTrader-geschiedenis toont hetzelfde soort
+bron. Het label staat ook in de bestaande brokervelden (`bot/ctrader.ts:478–479`); het feedlabel kan
+onder een wachtstand een pauzemelding zijn. Na een interne herverbinding kan de laatst geverifieerde bron
+blijven staan tot de volgende verversing, die een gewijzigd label afwijst (`labFreeze.ts:281–296`) en
+ongeldig vastzet. Status, dashboard, meldingen, logs en opgeslagen staat zijn dus niet in het geheel vrij
+van accountinformatie.
 
-T met hele weken verschuiven, met een nieuwe deployment, is alleen bedoeld voor het geval dat vóór S
-geen opneembare ronde lukt.
+## Het exportbestand
+
+Plek: `<datamap>/holdout/lab-afsluiting-2027-01-15.json`. Een ontbrekende holdoutmap wordt gemaakt met
+rechten 0700, het bestand met 0600. Inhoud: precies `exportText` (`labCutoff.ts:122`), canonieke JSON in
+UTF-8 zonder BOM of witruimte, met `source` en `datasets`; per paar `symbol`, `pip`, `spreadPips`, `conv`
+(omrekening naar dollars, berekend uit de slotkoersen in de export zelf) en `candles`, per bar `t` (start,
+ms UTC), `o`, `h`, `l`, `c`, `v`.
+
+De bron is `history H1 · ` plus het label van de broker. Dat label kan het demo-accountnummer of het
+reserve-account-ID bevatten. **Het bestand zelf bevat dus het accountlabel en wordt nooit gepubliceerd,
+afgedrukt of getoond.** Het bestand met de hand verwijderen of vervangen wordt niet ondersteund. De datamap
+en de holdoutmap zijn vertrouwde, private opslag van de bot; gelijktijdige vijandige vervanging van die
+mappen valt buiten de garantie.
+
+Schrijven (`labFreeze.ts:368–453`): vlak vóór het maken van de map en vlak vóór het openen vraagt de bot
+of hij de datamap bezit en niet in de wacht staat (`main.ts:515`), en leest daarna de klok. Op of na S
+maakt hij niets (voorbij). Weigering op die momenten maakt niets en blijft zoekt; een latere poging mag een
+lege map hergebruiken. Daarna opent hij exclusief (`O_EXCL`, zonder links te volgen), schrijft tot alle
+bytes erin staan, controleert vóór elke schrijfactie en fsync opnieuw het eigenaarschap, synchroniseert
+bestand, holdoutmap en datamap, en leest het bestand terug en vergelijkt byte voor byte. Gaat er na het
+openen iets mis, dan blijft het bestand staan zoals het is en wordt **ongeldig** vastgezet. De bot
+overschrijft, kort in, hernoemt of verwijdert een export nooit.
+
+Lezen (`readFile`, `labFreeze.ts:300–336`; `readExport`, `labCutoff.ts:185`): alleen een gewoon bestand,
+zonder links of blokkeren, van deze gebruiker, zonder groeps- of anderenrechten, hoogstens
+268.435.456 bytes, en byte voor byte de canonieke tekst met de verwachte bron en paren.
+
+Na de eerste verificatie houdt de bot de selectie in het geheugen vast. Latere verversingen controleren
+alleen metadata van map en bestand (type, eigenaar, rechten, dev, ino, grootte, mtime) en de verwachte
+bron en paren, zonder de inhoud opnieuw te lezen. Een herschrijving op dezelfde inode, met dezelfde
+grootte en een teruggezette mtime, valt daardoor in het proces niet op. **Vergelijk daarom altijd, vóór
+iemand buiten de bot op het bestand vertrouwt, de SHA-256 van de originele bytes met
+`lab.cutoff.export.sha256`.** Dat is iets anders dan `lab.dataId`.
+
+Back-ups: de dagelijkse `deploy/neonfx-backup` archiveert de datamap behalve `data/history`, dus ook de
+export. De vertrouwelijkheid hangt af van de rechten van de back-upmap en de archieven op de host. Die
+controleren, of een apart goedgekeurde uitsluiting, is een voorwaarde voor de apart goedgekeurde
+deployment; dit hoort niet bij deze bouw.
+
+## Handmatige, private kopie: vijf stappen
+
+De afsluiting maakt geen automatische kopie. De holdout heeft wel een eigen `record`-commando
+(`scripts/holdout/run.mjs`). Elke stap vraagt vooraf apart akkoord van Brent.
+
+1. **Status aflezen.** Zie privé in `/status`: `lab.cutoff.state = vast`, `lab.provisional = false` en
+   `lab.retest = 0`. Noteer uit diezelfde aflezing de tijd `time` bovenaan (niet `decidedAt`) en
+   `lab.cutoff.export.sha256`.
+2. **Wachten op opslag.** Zie na die aflezing een geslaagde opslag van de bot. Maak pas daarna een
+   goedgekeurde private kopie van de opgeslagen staat.
+3. **Versheid controleren.** Controleer privé dat `savedAt` (een getal) groter is dan
+   `Date.parse(time)`. Dit veronderstelt een consistente klok: `savedAt` is het grootste van de klok en
+   de vorige `savedAt` + 1 (`bot/stateFile.ts:834–839`). Zijn de tijden niet betrouwbaar, zie dan nog een
+   latere geslaagde opslag, maak een nieuwe goedgekeurde kopie en vergelijk het laatste `[run, saves]`-item
+   van `line` (`stateFile.ts:30–36`) in beide kopieën: zelfde `run`, strikt grotere `saves`. Is `run`
+   anders, begin dan opnieuw bij stap 1.
+4. **SHA-256 vergelijken.** Vergelijk privé de SHA-256 van de onveranderde bytes van de export met de
+   genoteerde waarde, zonder de inhoud te tonen. Overzetten van de server is hiermee niet goedgekeurd.
+5. **Gecombineerde controle.** Draai privé
+   `checkSnapshot(parseSnapshot(snapshotText), parseDevData(exportText), calendar(0).T)`
+   (`scripts/holdout/selection.ts:64–130`, `236–294`). `checkSnapshot` neemt de standaardinstellingen
+   uit `DEFAULT_LAB`, met commissie 3,5 (`src/core/lab.ts:145`), en vergelijkt hun identiteit met de
+   `settingsId` in de kopie; de operator geeft zelf geen commissie op. Ook data-identiteit, aantal bars,
+   laatste bar, de bekende bordregels en hun scores moeten kloppen. Alleen als deze controle slaagt,
+   horen kopie en export bij elkaar. De overige voorwaarden controleert de holdout, niet de bot: minstens
+   150 geteste regels, acht kiesbare regels uit minstens drie families, een geslaagde controleselectie en
+   de financieringstabel (`selectEight`, `drawControls`, `chooseRound`; `src/core/autopilot.ts:246`,
+   `523`, `569`; `scripts/holdout/record.ts:31`). Een goedgekeurde `record` moet nog vóór S af zijn.
+
+Mislukt een kopie, dan mag een nieuwe goedgekeurde kopie die vervangen, maar alleen zolang de toestand
+**vast** is. T met hele weken verschuiven, met een nieuwe goedgekeurde deployment, is alleen bedoeld als
+vóór S geen geldige, opneembare ronde lukt.
+
+## Alleen de parser, zonder inhoud te tonen
+
+Los daarvan kan privé gecontroleerd worden of de holdoutparser de export leest. Dat gaat met een
+eenmalige, niet-interactieve evaluatie met de TypeScript-ondersteuning die het project al heeft (Vite,
+zoals `scripts/holdout/run.mjs`): laad `scripts/holdout/selection.ts`, lees de export als UTF-8-tekst en
+roep `parseDevData` aan binnen een afgeschermde stap. Gooi de uitkomst weg, vang lees- en parsefouten op
+zonder de fout te tonen, en druk alleen een vaste tekst af voor gelukt of mislukt. Gebruik geen
+interactieve evaluator die objecten, fouten of inhoud terugtoont. Dit controleert alleen het lezen en
+vervangt de SHA-256-vergelijking en `checkSnapshot` niet.
 
 ## Aparte goedkeuring van Brent
 
