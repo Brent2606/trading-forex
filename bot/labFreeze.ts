@@ -168,8 +168,8 @@ interface Pin {
 type Read = { ok: true; pin: Pin } | { ok: false; reason: string; foreign?: true };
 
 const FOREIGN = 'export hoort bij een andere bron';
-/** What the log calls the ordinary data the lab gets back at S: fixed words, never the source. */
-export const RESUMED_LABEL = 'koersgeschiedenis na de afsluiting';
+/** What the research log line calls the data a lab gets when it leaves the export (at S or on a failure): fixed words, never the source. */
+export const RESUMED_LABEL = 'gewone koersgeschiedenis na de vastgelegde export';
 const WAIT_RESEARCH = 'wacht op koersgeschiedenis die na T is opgehaald';
 const iso = (t: number) => (Number.isFinite(t) && Math.abs(t) < 8.64e15 ? new Date(t).toISOString() : '');
 
@@ -186,6 +186,8 @@ export class LabFreeze {
   private latched = '';
   private pin: Pin | null = null;
   private summary: CutoffStatus['export'] = null;
+  /** The last select() left a selection that was vast. */
+  private leftVast = false;
   private readonly dir: string;
   private readonly file: string;
 
@@ -196,9 +198,22 @@ export class LabFreeze {
 
   /** The ordinary choice of chooseLabData, or the frozen export while it is vast. */
   select(ordinary: LabData, s: FreezeInputs): LabData {
+    const wasVast = this.last?.state === 'vast';
+    const out = this.choose(ordinary, s);
+    this.leftVast = wasVast && this.last?.state !== 'vast';
+    return out;
+  }
+
+  /** The label for bot/main.ts's research log line: fixed words when the last select() left the export, whatever triggered it. */
+  logLabel(d: LabData): string {
+    return this.leftVast ? RESUMED_LABEL : d.label;
+  }
+
+  private choose(ordinary: LabData, s: FreezeInputs): LabData {
     const now = this.d.now();
-    if (!(now >= LAB_CUTOFF_T)) return this.decide('wacht', '', ordinary);
-    if (now >= LAB_CUTOFF_S) return this.decide('voorbij', '', ordinary);
+    // Decided and timestamped with this one reading: no wacht is ever recorded at or after T.
+    if (!(now >= LAB_CUTOFF_T)) return this.record('wacht', '', now), ordinary;
+    if (now >= LAB_CUTOFF_S) return this.record('voorbij', '', now), ordinary;
     if (!s.ctrader || s.tf !== 'H1') return this.decide('uit', '', ordinary);
     if (this.latched) return this.decide('ongeldig', this.latched, ordinary);
     try {
@@ -212,9 +227,9 @@ export class LabFreeze {
     }
   }
 
-  /** At S: only a lab that is on the export gets its ordinary data again, at once (logged under fixed words). */
-  boundary(refresh: (shown: string) => void): void {
-    if (this.last?.state === 'vast') refresh(RESUMED_LABEL);
+  /** At S: only a lab that is on the export gets its ordinary data again, at once (see logLabel). */
+  boundary(refresh: () => void): void {
+    if (this.last?.state === 'vast') refresh();
     else this.record('voorbij', '', this.d.now());
   }
 
@@ -267,9 +282,11 @@ export class LabFreeze {
   private pinProblem(s: FreezeInputs): string {
     const pin = this.pin!;
     const dm = this.d.fs.lstat(this.dir);
-    const fm = dm && this.d.fs.lstat(this.file);
-    if (!dm || !fm) return 'de export is verdwenen';
+    if (!dm) return 'de export is verdwenen';
+    // The folder first: nothing is looked up through a folder that is no longer the private one.
     if (!this.privateDir(dm)) return 'de map van de export is niet privé';
+    const fm = this.d.fs.lstat(this.file);
+    if (!fm) return 'de export is verdwenen';
     if (!fm.isFile() || fm.isSymbolicLink() || fm.uid !== this.d.uid) return 'de export is gewijzigd';
     if (fm.mode & 0o077) return 'de export is niet privé';
     const m = pin.meta;
@@ -417,7 +434,7 @@ export class LabFreeze {
     // A close can report a late storage error: then the file is not adopted either.
     if (!closeAll(fs, fds) || !written) return this.fail('de export kon niet volledig worden geschreven', ordinary);
     const r = this.readFile(s, label);
-    if (!r.ok || !sameBytes(r.pin.data.bytes, bytes)) return this.fail('de teruggelezen export klopt niet', ordinary);
+    if (!r.ok || !sameBytes(r.pin.data.bytes, bytes)) return this.fail(!r.ok && r.foreign ? FOREIGN : 'de teruggelezen export klopt niet', ordinary);
     return this.adopt(r, ordinary);
   }
 }
@@ -438,4 +455,4 @@ function closeAll(fs: FreezeFs, fds: number[]): boolean {
 const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
 
 /** The callback for S (see scheduleAt): registered once, before the first refresh. */
-export const boundaryHandler = (freeze: LabFreeze, refresh: (shown: string) => void) => (): void => freeze.boundary(refresh);
+export const boundaryHandler = (freeze: LabFreeze, refresh: () => void) => (): void => freeze.boundary(refresh);

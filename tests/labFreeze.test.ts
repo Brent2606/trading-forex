@@ -24,6 +24,7 @@ const UNI = ['EURUSD', 'USDJPY'];
 const A = 'cTrader demo · SENTINEL-ACCOUNT-123';
 const B = 'cTrader demo · ICM 456';
 const UID = process.getuid!();
+const FOREIGN = 'export hoort bij een andere bron';
 
 /** `count` invented bars in market hours up to the final bar, then the later ones before `to`. */
 function series(symbol: string, to: number, count = 3100): Candle[] {
@@ -48,6 +49,8 @@ interface Deferred {
 class FakeMarket {
   research: Record<string, Candle[]> = {};
   researchReady = false;
+  /** Connected to the broker; as in CTraderMarket, losing the connection leaves research and label as they are. */
+  online = true;
   calls: Deferred[] = [];
   constructor(public label = A) {}
   loadResearch(): Promise<number> {
@@ -449,6 +452,14 @@ describe('creating the export', () => {
     const r = await failing(() => ({ read: (_fd, buf, off, len, pos) => (buf.set(other.subarray(pos, pos + len), off), len) }));
     expect(r.b.reason()).toBe('de teruggelezen export klopt niet');
     await latched(r);
+    // A read-back that belongs to another source (same size) gives the foreign reason, never its account.
+    const foreign = expected(A.replace('123', '999')).bytes;
+    expect(foreign.length).toBe(EXP.bytes.length);
+    const f = await failing(() => ({ read: (_fd, buf, off, len, pos) => (buf.set(foreign.subarray(pos, pos + len), off), len) }));
+    expect([f.b.reason(), f.b.env.logs.filter((l) => l[1] === 'err')]).toEqual([FOREIGN, [[`LAB afsluiting: ongeldig (${FOREIGN})`, 'err']]]);
+    expect(JSON.stringify([f.b.freeze.status(), f.b.env.logs])).not.toContain('ACCOUNT');
+    await latched(f);
+    expect(f.b.reason()).toBe(FOREIGN);
   });
 
   it('a close that reports an error, of any descriptor, is not adopted; every other descriptor is still closed', async () => {
@@ -656,6 +667,27 @@ describe('the pin', () => {
     }
   });
 
+  it('a pinned folder that became a link or opened up is refused before anything inside it is looked up', async () => {
+    for (const change of ['link', 'chmod'] as const) {
+      const base = nodeFreezeFs();
+      const looked: string[] = [];
+      const b = bot({ fs: { ...base, lstat: (p) => (looked.push(p), base.lstat(p)) } });
+      const m = new FakeMarket();
+      await b.qualify(m);
+      isFrozen(b.refresh(m).got);
+      if (change === 'link') {
+        const elsewhere = join(b.env.data, 'elders');
+        renameSync(b.env.dir, elsewhere);
+        symlinkSync(elsewhere, b.env.dir);
+      } else chmodSync(b.env.dir, 0o750);
+      looked.length = 0;
+      const { got, ordinary } = b.refresh(m);
+      expect(got).toBe(ordinary);
+      expect([b.state(), b.reason()]).toEqual(['ongeldig', 'de map van de export is niet privé']);
+      expect(looked).toEqual([b.env.dir]);
+    }
+  });
+
   it('the known limit: a rewrite in place with the same size and mtime goes unseen, the selection stays; a new coordinator reads anew', async () => {
     const { b, m } = await pinned();
     utimesSync(b.env.file, 1_800_000_000, 1_800_000_000);
@@ -728,11 +760,20 @@ describe('moving windows, restarts and reconnects', () => {
     // A restart after the install.
     const r2 = bot({ data: b.env.data });
     isFrozen(r2.refresh(m).got);
-    // Offline and back with the same label: nothing changes.
-    m.researchReady = false;
+    // The same installed market goes offline (its research and label stay) and reconnects: the
+    // reconnect itself sends nothing, the next normal refresh still reuses the pin.
+    expect([m.online, m.researchReady]).toEqual([true, true]);
+    m.online = false;
+    isFrozen(r2.refresh(m, 'H1', { waiting: true }).got);
+    const sent = r2.sent.length;
+    m.online = true;
+    expect(r2.sent.length).toBe(sent);
     isFrozen(r2.refresh(m).got);
-    m.researchReady = true;
-    isFrozen(r2.refresh(m).got);
+    expect([m.label, m.researchReady, m.calls.length]).toEqual([A, true, 0]);
+    // Separately: installed and online, but the feed is unready and on hold, ownership unknown.
+    r2.env.hold = true;
+    r2.env.owner = 'unknown';
+    isFrozen(r2.refresh(m, 'H1', { waiting: true }).got);
     expect(r2.env.logs.length).toBe(1);
   });
 
@@ -745,9 +786,9 @@ describe('moving windows, restarts and reconnects', () => {
     expect(src).toContain('void researchTracker\n      .load(c)');
     const schedule = src.indexOf('scheduleAt(LAB_CUTOFF_S, boundaryHandler(freeze, refreshData)');
     expect(src.match(/scheduleAt\(/g)!.length).toBe(1);
-    expect(schedule).toBeGreaterThan(src.indexOf('const refreshData = (shown?: string) =>'));
-    // The log line of a refresh names the fixed words it is handed, else the label as before.
-    expect(src).toContain('log(`LAB researching ${shown ?? d.label} · newest closed bar');
+    expect(schedule).toBeGreaterThan(src.indexOf('const refreshData = () =>'));
+    // The log line of a refresh names fixed words when it leaves the export, whatever triggered it, else the label as before.
+    expect(src).toContain('log(`LAB researching ${freeze.logLabel(d)} · newest closed bar');
     expect(src.match(/refreshData\([^)]/g)).toBeNull();
     expect(schedule).toBeLessThan(src.indexOf('  refreshData();\n'));
     expect(src).toContain('cutoff: freeze.status(),');
@@ -765,11 +806,11 @@ describe('S', () => {
     const m = new FakeMarket();
     await b.qualify(m);
     const t = timers(b);
-    // As refreshData in bot/main.ts: the research log line names `shown` when given, else the label.
+    // As refreshData in bot/main.ts: the research log line names freeze.logLabel.
     const mainLog: string[] = [];
-    const refresh = (shown?: string) => {
+    const refresh = () => {
       const r = b.refresh(m);
-      mainLog.push(`LAB researching ${shown ?? r.got.label}`);
+      mainLog.push(`LAB researching ${b.freeze.logLabel(r.got)}`);
       return r;
     };
     b.env.clock = S - 2 * HOUR;
@@ -786,6 +827,34 @@ describe('S', () => {
     expect(b.sent[2]).toEqual(chooseLabData({ tf: 'H1', universe: UNI, mid: () => undefined, market: { label: 'cTrader live', real: true, series: (s) => live[s] }, ctrader: m, files: () => ({ datasets: [], names: [] }) }));
     expect(b.state()).toBe('voorbij');
     expect(b.freeze.status().export).not.toBeNull();
+  });
+
+  it('leaving the export by a failure or by an ordinary refresh at S logs fixed words, then the label as before', async () => {
+    for (const leave of ['chmod', 'S'] as const) {
+      const b = bot();
+      const m = new FakeMarket();
+      await b.qualify(m);
+      const t = timers(b);
+      scheduleAt(S, boundaryHandler(b.freeze, () => b.refresh(m)), t.deps);
+      const label = () => b.freeze.logLabel(b.sent.at(-1)!);
+      isFrozen(b.refresh(m).got);
+      expect(label()).toBe(FROZEN_LABEL);
+      if (leave === 'chmod') chmodSync(b.env.file, 0o640);
+      else b.env.clock = S;
+      const { got, ordinary } = b.refresh(m);
+      expect(got).toBe(ordinary);
+      expect(got.label).toContain('SENTINEL-ACCOUNT-123');
+      expect(b.state()).toBe(leave === 'chmod' ? 'ongeldig' : 'voorbij');
+      expect(label()).toBe(RESUMED_LABEL);
+      // The timer comes late: nothing is sent again.
+      b.env.clock = S;
+      t.list.shift()!();
+      expect(b.sent.length).toBe(2);
+      // A later ordinary refresh logs as it did before the freeze.
+      b.refresh(m);
+      expect(label()).toBe(b.sent.at(-1)!.label);
+      expect(JSON.stringify(b.env.logs)).not.toContain('SENTINEL-ACCOUNT-123');
+    }
   });
 
   it('from wacht, zoekt, uit and ongeldig the callback only reports voorbij, also when the ordinary data moved on', async () => {
@@ -854,6 +923,22 @@ describe('the status', () => {
     expect(b.freeze.status().export).toEqual(s1.export);
     expect(b.env.logs.map((l) => l[0].split(' ')[2].replace(':', ''))).toEqual(['wacht', 'zoekt', 'vast', 'ongeldig', 'voorbij']);
     expect(b.env.logs.filter((l) => l[1] === 'err')).toEqual([['LAB afsluiting: ongeldig (export hoort bij een andere bron)', 'err']]);
+  });
+
+  it('a refresh that starts at T-1 and ends at T is wacht at T-1; wacht is never timestamped at or after T', () => {
+    const readings: number[] = [];
+    let clock = T - 1;
+    const b = bot({ now: () => (readings.push(clock), clock++) });
+    writeExport(b.env.data);
+    const m = new FakeMarket();
+    const { got, ordinary } = b.refresh(m);
+    expect(got).toBe(ordinary);
+    expect([b.state(), b.freeze.status().decidedAt]).toEqual(['wacht', new Date(T - 1).toISOString()]);
+    expect(readings).toEqual([T - 1]);
+    // The next refresh, at T, applies the export already on disk.
+    isFrozen(b.refresh(m).got);
+    expect(b.state()).toBe('vast');
+    expect(Date.parse(b.freeze.status().decidedAt)).toBeGreaterThanOrEqual(T);
   });
 
   it('a foreign export never shows its account: not in the status, the selection or a log', () => {
