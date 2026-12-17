@@ -448,3 +448,146 @@ describe('Trades panel daily totals stay in sync with floating paper P/L', () =>
     expect(ui.headers()[0].amount).toBe('-$6.00');
   });
 });
+
+describe('Trades panel keeps the selected trade accurate through partial and final closes', () => {
+  // One synthetic paper position (#1, 10,000 EURUSD units) that closes in two portions. Every
+  // portion keeps the original openTime and positionId but has its own closed-trade id.
+  const OPEN = () => at(10, 9);
+
+  function partial(closeTime: number): ClosedTrade {
+    return { ...closed(11, OPEN(), closeTime, 2), positionId: 1, units: 4_000, exit: 1.1005, pips: 5, reason: 'manual' };
+  }
+  function final(closeTime: number): ClosedTrade {
+    return { ...closed(12, OPEN(), closeTime, -6), positionId: 1, units: 6_000, exit: 1.099, pips: -10, reason: 'sl' };
+  }
+  /** An unrelated position, same opening time, closed after the intended exit. */
+  function other(closeTime: number): ClosedTrade {
+    return closed(13, OPEN(), closeTime, 3);
+  }
+
+  function start() {
+    const positions = [position(1, OPEN())];
+    const history = [closed(5, at(10, 8), at(10, 8, 30), 1)];
+    const ui = setup(positions, history, { 1: 1 });
+    ui.panel.render();
+    ui.panel.select('p1');
+    const ex = ui.els.get('explain-body')!;
+    const panel = ui.els.get('explain')!;
+    const selRows = () => ui.body.querySelectorAll('tr.sel').map((r) => r.getAttribute('data-k'));
+    const text = (sel: string) => ex.querySelector(sel)?.textContent ?? '';
+    return { ui, positions, history, ex, panel, selRows, text };
+  }
+
+  function closePartially(s: ReturnType<typeof start>, closeTime: number): void {
+    s.history.push(partial(closeTime));
+    s.positions[0].units = 6_000;
+    s.positions[0].initialRisk = 30.84;
+    s.ui.panel.render();
+  }
+
+  it('shows the remaining lots and risk of the selected open position after a partial close', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(Y, JUN, 10, 12, 0));
+    const s = start();
+    expect(s.text('.ex-title')).toContain('0.10 lots');
+    expect(s.text('.ex-plan')).toContain('At risk: $51.40');
+
+    closePartially(s, at(10, 10));
+    expect(s.selRows()).toEqual(['p1']);
+    expect(s.panel.hidden).toBe(false);
+    expect(s.text('.ex-title')).toContain('0.06 lots');
+    expect(s.text('.ex-title')).not.toContain('0.10 lots');
+    expect(s.text('.ex-plan')).toContain('At risk: $30.84');
+    expect(s.text('.ex-plan')).not.toContain('$51.40');
+    const zone = s.ui.panel.chart().zone!;
+    expect(zone.t1).toBeNull();
+    expect(zone.exit).toBeNull();
+  });
+
+  it('refreshes the explanation when only the units or only the initial risk change', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(Y, JUN, 10, 12, 0));
+    const s = start();
+    expect(s.text('.ex-title')).toContain('0.10 lots');
+
+    s.positions[0].units = 6_000;
+    s.ui.panel.render();
+    expect(s.text('.ex-title')).toContain('0.06 lots');
+    expect(s.text('.ex-plan')).toContain('At risk: $51.40');
+
+    s.positions[0].initialRisk = 30.84;
+    s.ui.panel.render();
+    expect(s.text('.ex-title')).toContain('0.06 lots');
+    expect(s.text('.ex-plan')).toContain('At risk: $30.84');
+    expect(s.selRows()).toEqual(['p1']);
+  });
+
+  it.each([
+    ['distinct', at(10, 10), at(10, 11)],
+    ['identical', at(10, 11), at(10, 11)],
+  ])('selects the final exit, not an earlier portion or a later unrelated trade (%s close times)', (_, partialAt, finalAt) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(Y, JUN, 10, 12, 0));
+    const s = start();
+    closePartially(s, partialAt);
+    expect(s.selRows()).toEqual(['p1']);
+
+    s.positions.splice(0);
+    s.history.push(final(finalAt), other(at(10, 11, 30)));
+    s.ui.panel.render();
+
+    const sel = s.ui.body.querySelectorAll('tr.sel');
+    expect(sel).toHaveLength(1);
+    expect(sel[0].getAttribute('data-k')).toBe('c12');
+    expect(s.panel.hidden).toBe(false);
+    const outcome = s.text('#ex-outcome');
+    expect(outcome).toContain('stop loss');
+    expect(outcome).toContain('1.09900');
+    expect(outcome).toContain('-$6.00');
+    expect(outcome).not.toContain('+$2.00');
+    expect(outcome).not.toContain('-$4.00');
+    const result = s.ex.querySelector('#ex-result')!;
+    expect(result.textContent).toBe('-$6.00');
+    expect(result.classList.contains('neg')).toBe(true);
+
+    const { zone, markers } = s.ui.panel.chart();
+    expect(zone!.exit).toBe(1.099);
+    expect(zone!.t1).toBe(finalAt);
+    const outs = markers.filter((m) => m.label?.startsWith('OUT'));
+    expect(outs).toHaveLength(1);
+    expect(outs[0].price).toBe(1.099);
+    expect(outs[0].t).toBe(finalAt);
+    expect(outs[0].label).toBe('OUT -$6.00');
+  });
+
+  it('keeps an explicitly selected earlier partial close selected after the remainder closes', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(Y, JUN, 10, 12, 0));
+    const s = start();
+    closePartially(s, at(10, 10));
+    s.ui.panel.select('c11');
+    expect(s.selRows()).toEqual(['c11']);
+
+    s.positions.splice(0);
+    s.history.push(final(at(10, 11)), other(at(10, 11, 30)));
+    s.ui.panel.render();
+
+    expect(s.selRows()).toEqual(['c11']);
+    expect(s.panel.hidden).toBe(false);
+    const outcome = s.text('#ex-outcome');
+    expect(outcome).toContain('closed by hand');
+    expect(outcome).toContain('1.10050');
+    expect(outcome).toContain('+$2.00');
+    expect(outcome).not.toContain('-$6.00');
+    const result = s.ex.querySelector('#ex-result')!;
+    expect(result.textContent).toBe('+$2.00');
+    expect(result.classList.contains('pos')).toBe(true);
+
+    const { zone, markers } = s.ui.panel.chart();
+    expect(zone!.exit).toBe(1.1005);
+    expect(zone!.t1).toBe(at(10, 10));
+    const outs = markers.filter((m) => m.label?.startsWith('OUT'));
+    expect(outs).toHaveLength(1);
+    expect(outs[0]).toMatchObject({ price: 1.1005, t: at(10, 10), label: 'OUT +$2.00' });
+  });
+});

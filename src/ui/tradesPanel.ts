@@ -498,10 +498,20 @@ export function initTrades(app: App, notes: NoteSource): TradesPanel {
   function render(): void {
     renderedDay = dayKey(Date.now());
     rows = build();
-    // A selected open trade that just closed: keep it selected as a closed trade.
+    // A selected open trade that just closed: keep it selected as a closed trade. After partial
+    // closes several rows share the position id; the last one shown (history append order is
+    // kept by the stable sort) is the final exit.
     if (selected && !rows.some((r) => r.key === selected) && selected.startsWith('p')) {
       const id = Number(selected.slice(1));
-      selected = rows.find((r) => r.positionId === id && r.closeTime !== null)?.key ?? null;
+      let next: string | null = null;
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const r = rows[i];
+        if (r.positionId === id && r.closeTime !== null) {
+          next = r.key;
+          break;
+        }
+      }
+      selected = next;
     }
     const days = daily(rows);
     const today = days.get(renderedDay) ?? { count: 0, net: 0 };
@@ -703,7 +713,8 @@ export function initTrades(app: App, notes: NoteSource): TradesPanel {
     const html = parts.join('');
     // An open trade changes every tick: update only the live numbers then, so buttons and
     // text selection inside the panel survive.
-    const stat = `${r.key}|${getLang()}|${r.sl}|${r.tp}|${note ? note.dep : ''}|${stLabel}|${!!w}`;
+    // Units and risk shrink on a partial close; they are in the title and the plan.
+    const stat = `${r.key}|${getLang()}|${r.sl}|${r.tp}|${note ? note.dep : ''}|${stLabel}|${!!w}|${r.units}|${r.risk}`;
     if (stat === explainSig && open) {
       const live = document.createElement('div');
       live.innerHTML = html;
