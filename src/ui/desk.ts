@@ -366,9 +366,13 @@ export function initDesk(app: App): Desk {
   $('al-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const symbol = alSym.value;
-    const price = Number($<HTMLInputElement>('al-price').value);
+    const raw = Number($<HTMLInputElement>('al-price').value);
     const q = app.market.quote(symbol);
-    if (!q || !(price > 0)) {
+    // Round to the instrument's precision before inference and validation, so a threshold that
+    // rounds onto the bid is rejected instead of firing at once. Check finiteness after
+    // rounding: the multiplication inside roundPrice can overflow.
+    const price = q ? roundPrice(raw, getInstrument(symbol).digits) : NaN;
+    if (!q || !Number.isFinite(price) || !(price > 0)) {
       app.toast('Alert', 'Enter a positive price', 'err');
       return;
     }
@@ -379,8 +383,7 @@ export function initDesk(app: App): Desk {
       app.toast('Alert', err, 'err');
       return;
     }
-    const inst = getInstrument(symbol);
-    app.alerts.push({ id: app.nextAlertId(), symbol, cond, price: roundPrice(price, inst.digits), createdAt: Date.now(), triggeredAt: null });
+    app.alerts.push({ id: app.nextAlertId(), symbol, cond, price, createdAt: Date.now(), triggeredAt: null });
     app.saveAlerts();
     renderAlerts();
     app.log(`Alert set: ${displaySymbol(symbol)} bid ${cond === 'above' ? '≥' : '≤'} ${price}`, 'info');
