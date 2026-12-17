@@ -4,6 +4,7 @@ import { DEFAULT_PREFS, type App, type OrderIntent, type UiPrefs } from '../src/
 import { sizeOrder } from '../src/ui/orders';
 import type { Candle } from '../src/core/candles';
 import type { Quote } from '../src/core/rates';
+import { displaySymbol } from '../src/core/instruments';
 
 // PAPER/DEMO only: synthetic quotes and candles, a fake DOM and a placeOrder spy. No real prices,
 // no external services, no host clock.
@@ -141,9 +142,12 @@ function setup(ticket: Partial<UiPrefs['ticket']> = {}, candles: Candle[] = synt
   vi.stubGlobal('document', { getElementById: (id: string) => els.get(id) ?? null });
 
   let quote: Quote = { ...BASE_QUOTE };
+  // Per-test synthetic quotes and mids for other symbols; EURUSD keeps its defaults and setQuote().
+  const quotes: Record<string, Quote> = {};
+  const mids: Record<string, number> = { ...MIDS };
   const market = {
-    quote: (s: string) => (s === 'EURUSD' ? quote : undefined),
-    mid: (s: string) => MIDS[s],
+    quote: (s: string) => (s === 'EURUSD' ? quote : quotes[s]),
+    mid: (s: string) => mids[s],
     series: () => candles,
     isOpen: () => true,
   };
@@ -188,8 +192,20 @@ function setup(ticket: Partial<UiPrefs['ticket']> = {}, candles: Candle[] = synt
   const setQuote = (q: Partial<Quote>) => {
     quote = { ...quote, ...q };
   };
+  /** Adds a synthetic quote (and its mid lookup) for a non-EURUSD symbol, fixed quote time. */
+  const setSymbolQuote = (symbol: string, bid: number, ask: number, mid: number, spread: number) => {
+    expect(symbol).not.toBe('EURUSD');
+    quotes[symbol] = { symbol, bid, ask, mid, spread, t: 1_000_000 };
+    mids[symbol] = mid;
+  };
+  /** Selects a symbol and/or timeframe the way app.ts select() does: prefs first, then refresh(). */
+  const select = (symbol: string, tf: UiPrefs['tf'] = app.prefs.tf) => {
+    app.prefs.symbol = symbol;
+    app.prefs.tf = tf;
+    tk.refresh();
+  };
 
-  return { app, tk, el, fire, input, toggle, segClick, click, confirmVisible, confirmText, placeOrder, setQuote };
+  return { app, tk, el, fire, input, toggle, segClick, click, confirmVisible, confirmText, placeOrder, setQuote, setSymbolQuote, select };
 }
 
 type Ctx = ReturnType<typeof setup>;
@@ -231,7 +247,7 @@ function expectedText(ctx: Ctx, o: OrderIntent): string {
   expect(s.ok).toBe(true);
   const size = s.ok ? `${s.lots.toFixed(2)} lots` : '?';
   const where = o.type === 'market' ? 'at market' : `${o.type} @ ${o.price}`;
-  const parts = [`${o.side.toUpperCase()} ${size} EUR/USD ${where}`];
+  const parts = [`${o.side.toUpperCase()} ${size} ${displaySymbol(o.symbol)} ${where}`];
   if (o.slPips) parts.push(`SL ${o.slPips}p`);
   if (o.tpPips) parts.push(`TP ${o.tpPips}p`);
   if (o.trailPips) parts.push(`trail ${o.trailPips}p`);
@@ -464,5 +480,153 @@ describe('ticket confirmation outside edits', () => {
     expectStaleBlocked(ctx);
     expectFreshSubmit(ctx, intentOf({ side: 'buy' }), false);
     expect(ctx.confirmVisible()).toBe(false);
+  });
+});
+
+describe('pending entry price stays tied to the selected pair', () => {
+  // Synthetic PAPER/DEMO quotes (not real market prices) with a fixed quote time.
+  const GBP = { bid: 1.25, ask: 1.2501, mid: 1.25005, spread: 1 };
+  const JPY = { bid: 150.2, ask: 150.21, mid: 150.205, spread: 1 };
+  const addGbp = (ctx: Ctx) => ctx.setSymbolQuote('GBPUSD', GBP.bid, GBP.ask, GBP.mid, GBP.spread);
+  const addJpy = (ctx: Ctx) => ctx.setSymbolQuote('USDJPY', JPY.bid, JPY.ask, JPY.mid, JPY.spread);
+
+  it('regression: EURUSD limit 1.09500 → market → GBPUSD refresh → limit uses the GBPUSD mid, not the hidden EURUSD price', () => {
+    const ctx = setup({ type: 'limit' });
+    addGbp(ctx);
+    ctx.input('tk-price', '1.09500');
+    ctx.segClick('tk-type', 'market');
+    expect(ctx.el('tk-price-row').hidden).toBe(true);
+    expect(ctx.el('tk-price').value).toBe('1.09500');
+
+    ctx.select('GBPUSD');
+    expect(ctx.el('tk-pair').textContent).toBe('GBP/USD');
+    expect(ctx.el('tk-price').value).toBe('');
+
+    ctx.segClick('tk-type', 'limit');
+    expect(ctx.app.prefs.ticket.type).toBe('limit');
+    expect(ctx.el('tk-price-row').hidden).toBe(false);
+    expect(ctx.el('tk-price').value).toBe('1.25005');
+    expect(ctx.el('tk-buy').disabled).toBe(false);
+    expect(ctx.placeOrder).not.toHaveBeenCalled();
+    expectFreshSubmit(ctx, intentOf({ side: 'buy', type: 'limit', symbol: 'GBPUSD', price: 1.25005 }));
+  });
+
+  interface SwitchCase {
+    type: 'limit' | 'stop';
+    symbol: 'GBPUSD' | 'USDJPY';
+    add: (ctx: Ctx) => void;
+    /** EURUSD entry visible before the switch. */
+    before: string;
+    /** The new symbol's mid at its instrument precision. */
+    filled: string;
+    /** A valid new-symbol entry for `side` (a stop cannot sit at the mid). */
+    side: 'buy' | 'sell';
+    entry: string;
+  }
+  const switches: SwitchCase[] = [
+    { type: 'limit', symbol: 'USDJPY', add: addJpy, before: '1.09500', filled: '150.205', side: 'sell', entry: '150.300' },
+    { type: 'stop', symbol: 'GBPUSD', add: addGbp, before: '1.10200', filled: '1.25005', side: 'buy', entry: '1.25100' },
+    { type: 'stop', symbol: 'USDJPY', add: addJpy, before: '1.10200', filled: '150.205', side: 'sell', entry: '150.100' },
+  ];
+
+  it.each(switches)(
+    'a direct switch to $symbol with a visible $type entry refills it with the $symbol mid ($filled) and submits a valid $side $type',
+    (tc) => {
+      const ctx = setup({ type: tc.type });
+      tc.add(ctx);
+      ctx.input('tk-price', tc.before);
+      expect(ctx.el('tk-price-row').hidden).toBe(false);
+      openBuy(ctx, expectedText(ctx, intentOf({ side: 'buy', type: tc.type, price: Number(tc.before) })));
+
+      ctx.select(tc.symbol);
+      expect(ctx.el('tk-pair').textContent).toBe(displaySymbol(tc.symbol));
+      expect(ctx.el('tk-price').value).toBe(tc.filled);
+      expectStaleBlocked(ctx);
+      if (tc.type === 'stop') {
+        // The mid is neither above the ask nor below the bid.
+        expect(ctx.el('tk-buy').disabled).toBe(true);
+        expect(ctx.el('tk-sell').disabled).toBe(true);
+      } else {
+        expect(ctx.el('tk-buy').disabled).toBe(false);
+        expect(ctx.el('tk-sell').disabled).toBe(false);
+      }
+
+      ctx.input('tk-price', tc.entry);
+      expect(ctx.el(tc.side === 'buy' ? 'tk-buy' : 'tk-sell').disabled).toBe(false);
+      expectFreshSubmit(ctx, intentOf({ side: tc.side, type: tc.type, symbol: tc.symbol, price: Number(tc.entry) }));
+    },
+  );
+
+  it('a switch to a symbol without a quote discards the previous entry and leaves the visible field empty', () => {
+    const ctx = setup({ type: 'limit' });
+    ctx.input('tk-price', '1.09500');
+    openBuy(ctx, 'BUY 0.10 lots EUR/USD limit @ 1.095 · SL 20p · TP 40p?');
+    ctx.select('AUDUSD');
+    expect(ctx.el('tk-pair').textContent).toBe('AUD/USD');
+    expect(ctx.el('tk-price').value).toBe('');
+    expectStaleBlocked(ctx);
+    ctx.tk.refresh();
+    ctx.segClick('tk-type', 'stop');
+    ctx.segClick('tk-type', 'limit');
+    ctx.click('tk-price-fill');
+    expect(ctx.el('tk-price').value).toBe('');
+
+    // Once a synthetic quote exists, a refresh fills the empty entry from it.
+    ctx.setSymbolQuote('AUDUSD', 0.66, 0.6601, 0.66005, 1);
+    ctx.tk.refresh();
+    expect(ctx.el('tk-price').value).toBe('0.66005');
+  });
+
+  it('a switch to a symbol without a quote in market mode leaves the pending field empty after switching back to limit', () => {
+    const ctx = setup({ type: 'limit' });
+    ctx.input('tk-price', '1.09500');
+    ctx.segClick('tk-type', 'market');
+    ctx.select('AUDUSD');
+    expect(ctx.el('tk-price').value).toBe('');
+    ctx.segClick('tk-type', 'limit');
+    expect(ctx.el('tk-price-row').hidden).toBe(false);
+    expect(ctx.el('tk-price').value).toBe('');
+    expect(ctx.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { type: 'limit' as const, manual: '1.09500' },
+    { type: 'stop' as const, manual: '1.10200' },
+  ])('a manual $type entry survives same-symbol refreshes (M15 → H1) and type changes; MKT replaces it', (tc) => {
+    const ctx = setup({ type: tc.type });
+    const open = () => openBuy(ctx, expectedText(ctx, intentOf({ side: 'buy', type: tc.type, price: Number(tc.manual) })));
+    ctx.input('tk-price', tc.manual);
+    ctx.tk.refresh();
+    ctx.tk.refresh();
+    expect(ctx.el('tk-price').value).toBe(tc.manual);
+
+    expect(ctx.app.prefs.tf).toBe('M15');
+    open();
+    ctx.select('EURUSD', 'H1');
+    expect(ctx.app.prefs.tf).toBe('H1');
+    expect(ctx.el('tk-price').value).toBe(tc.manual);
+    expectStaleBlocked(ctx);
+    ctx.tk.refresh();
+    expect(ctx.el('tk-price').value).toBe(tc.manual);
+
+    ctx.segClick('tk-type', 'market');
+    ctx.segClick('tk-type', tc.type === 'limit' ? 'stop' : 'limit');
+    ctx.segClick('tk-type', tc.type);
+    expect(ctx.el('tk-price').value).toBe(tc.manual);
+
+    // A new synthetic quote does not touch the entry; MKT overwrites it with the latest mid.
+    ctx.setQuote({ bid: 1.1002, ask: 1.1003, mid: 1.10025, t: 1_000_500 });
+    ctx.tk.tick();
+    expect(ctx.el('tk-price').value).toBe(tc.manual);
+    open();
+    ctx.click('tk-price-fill');
+    expect(ctx.el('tk-price').value).toBe('1.10025');
+    expectStaleBlocked(ctx);
+    if (tc.type === 'limit') {
+      expectFreshSubmit(ctx, intentOf({ side: 'buy', type: 'limit', price: 1.10025 }));
+    } else {
+      expect(ctx.el('tk-buy').disabled).toBe(true);
+      expect(ctx.el('tk-sell').disabled).toBe(true);
+    }
   });
 });
