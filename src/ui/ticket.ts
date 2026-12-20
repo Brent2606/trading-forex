@@ -320,7 +320,7 @@ export function initTicket(app: App): Ticket {
       setText(rows.pip, money(pv.pipValue));
       setText(rows.margin, money(pv.margin));
       setText(rows.comm, money(pv.commission));
-      setText(rows.risk, pv.riskUsd === null ? 'no stop' : `${money(pv.riskUsd)} · ${pv.riskPct!.toFixed(2)}%`);
+      setText(rows.risk, pv.riskUsd === null ? 'no stop' : `${money(pv.riskUsd)} · ${pv.riskPct === null ? '—' : `${pv.riskPct.toFixed(2)}%`}`);
       rows.risk.className = pv.riskPct !== null && g.enabled && pv.riskPct > g.maxRiskPct ? 'neg' : '';
       setText(rows.reward, pv.rewardUsd === null ? 'no target' : money(pv.rewardUsd));
       setText(rows.rr, pv.rr === null ? '—' : `${pv.rr.toFixed(2)} : 1`);

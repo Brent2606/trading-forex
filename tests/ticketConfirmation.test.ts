@@ -151,8 +151,10 @@ function setup(ticket: Partial<UiPrefs['ticket']> = {}, candles: Candle[] = synt
     series: () => candles,
     isOpen: () => true,
   };
+  // Per-test synthetic paper account metrics; both default to 10_000.
+  let metrics = { equity: 10_000, freeMargin: 10_000 };
   const engine = {
-    metrics: () => ({ equity: 10_000, freeMargin: 10_000 }),
+    metrics: () => ({ ...metrics }),
     state: {
       guard: { enabled: true, maxRiskPct: 2, requireStopLoss: true },
       day: { locked: false, lockReason: '' },
@@ -205,7 +207,12 @@ function setup(ticket: Partial<UiPrefs['ticket']> = {}, candles: Candle[] = synt
     tk.refresh();
   };
 
-  return { app, tk, el, fire, input, toggle, segClick, click, confirmVisible, confirmText, placeOrder, setQuote, setSymbolQuote, select };
+  /** Sets the synthetic paper equity and free margin returned by engine.metrics(). */
+  const setMetrics = (equity: number, freeMargin = equity) => {
+    metrics = { equity, freeMargin };
+  };
+
+  return { app, tk, el, fire, input, toggle, segClick, click, confirmVisible, confirmText, placeOrder, setQuote, setSymbolQuote, select, setMetrics };
 }
 
 type Ctx = ReturnType<typeof setup>;
@@ -480,6 +487,87 @@ describe('ticket confirmation outside edits', () => {
     expectStaleBlocked(ctx);
     expectFreshSubmit(ctx, intentOf({ side: 'buy' }), false);
     expect(ctx.confirmVisible()).toBe(false);
+  });
+});
+
+describe('fixed-lot risk preview regressions at zero or negative paper equity', () => {
+  // Synthetic PAPER/DEMO account: 0.10 lots EURUSD, 20-pip stop, $3.50 per lot per side →
+  // 0.1 × 20 × $10 + 2 × 3.5 × 0.1 = $20.70 risk. No real accounts or prices.
+  const MARGIN_WARN = 'exceeds free margin';
+  const GUARD_WARN = 'is above the guard limit of 2%';
+  const STOP_WARN = 'Risk guard requires a stop loss or trailing stop';
+
+  const risk = (ctx: Ctx) => ctx.el('pv-risk');
+  const warn = (ctx: Ctx) => ctx.el('tk-warn').innerHTML;
+  const expectNoBadNumbers = (ctx: Ctx) => {
+    for (const s of [risk(ctx).textContent, warn(ctx)]) {
+      expect(s).not.toContain('NaN');
+      expect(s).not.toContain('Infinity');
+    }
+  };
+
+  const stops = [
+    { name: '20-pip stop loss', prefs: {} },
+    { name: 'trailing-only 20-pip stop', prefs: { sl: 0, trailOn: true, trail: 20 } },
+  ];
+  const equities = [0, -100];
+  const stopCases = stops.flatMap((s) => equities.map((equity) => ({ ...s, equity })));
+
+  it.each(stopCases)('$name at equity $equity: tick() and refresh() render "$20.70 · —" without throwing', (tc) => {
+    const ctx = setup(tc.prefs);
+    ctx.setMetrics(tc.equity);
+    expect(() => ctx.tk.tick()).not.toThrow();
+    expect(risk(ctx).textContent).toBe('$20.70 · —');
+    expect(risk(ctx).className).toBe('');
+    expect(warn(ctx)).toContain(MARGIN_WARN);
+    expect(warn(ctx)).not.toContain(GUARD_WARN);
+    expect(warn(ctx)).not.toContain(STOP_WARN);
+    expectNoBadNumbers(ctx);
+
+    expect(() => ctx.tk.refresh()).not.toThrow();
+    expect(risk(ctx).textContent).toBe('$20.70 · —');
+    expect(risk(ctx).className).toBe('');
+    expect(warn(ctx)).toContain(MARGIN_WARN);
+    expect(warn(ctx)).not.toContain(GUARD_WARN);
+    expectNoBadNumbers(ctx);
+    expect(ctx.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it.each(equities)('no stop at equity %d keeps "no stop" and the required-stop guard warning', (equity) => {
+    const ctx = setup({ sl: 0, trailOn: false });
+    ctx.setMetrics(equity);
+    expect(() => ctx.tk.tick()).not.toThrow();
+    expect(risk(ctx).textContent).toBe('no stop');
+    expect(risk(ctx).className).toBe('');
+    expect(warn(ctx)).toContain(STOP_WARN);
+    expect(warn(ctx)).toContain(MARGIN_WARN);
+    expect(() => ctx.tk.refresh()).not.toThrow();
+    expect(risk(ctx).textContent).toBe('no stop');
+    expect(warn(ctx)).toContain(STOP_WARN);
+    expectNoBadNumbers(ctx);
+    expect(ctx.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('consecutive ticks at equity 10_000 → 0 → -100 → 1_000 update the risk row without stale percentages', () => {
+    const ctx = setup();
+    const steps = [
+      { equity: 10_000, text: '$20.70 · 0.21%', neg: false, guard: false, margin: false },
+      { equity: 0, text: '$20.70 · —', neg: false, guard: false, margin: true },
+      { equity: -100, text: '$20.70 · —', neg: false, guard: false, margin: true },
+      { equity: 1_000, text: '$20.70 · 2.07%', neg: true, guard: true, margin: false },
+    ];
+    for (const s of steps) {
+      ctx.setMetrics(s.equity);
+      expect(() => ctx.tk.tick()).not.toThrow();
+      expect(risk(ctx).textContent).toBe(s.text);
+      expect(risk(ctx).className).toBe(s.neg ? 'neg' : '');
+      if (s.guard) expect(warn(ctx)).toContain(`Risk 2.07% ${GUARD_WARN}`);
+      else expect(warn(ctx)).not.toContain(GUARD_WARN);
+      if (s.margin) expect(warn(ctx)).toContain(MARGIN_WARN);
+      else expect(warn(ctx)).not.toContain(MARGIN_WARN);
+      expectNoBadNumbers(ctx);
+    }
+    expect(ctx.placeOrder).not.toHaveBeenCalled();
   });
 });
 
