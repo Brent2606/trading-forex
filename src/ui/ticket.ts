@@ -38,6 +38,8 @@ export function initTicket(app: App): Ticket {
   let pending: 'buy' | 'sell' | null = null;
   let lastBid = '';
   let lastAsk = '';
+  /** The symbol the entry price in priceIn belongs to (also while the field is hidden). */
+  let entrySymbol = app.prefs.symbol;
 
   const rows: Record<string, HTMLElement> = {};
   const defs: [string, string, boolean][] = [
@@ -88,12 +90,25 @@ export function initTicket(app: App): Ticket {
     if (q) priceIn.value = fmtPrice(q.mid, inst.digits);
   }
 
+  /** Drops an entry price that belongs to a previously selected symbol, even in market mode. */
+  function syncEntrySymbol(): void {
+    if (entrySymbol === app.prefs.symbol) return;
+    priceIn.value = '';
+    entrySymbol = app.prefs.symbol;
+  }
+
+  /** Ties the entry to the selected symbol and fills an empty pending entry with the current mid. */
+  function syncEntry(): void {
+    syncEntrySymbol();
+    if (t.type !== 'market' && !priceIn.value) fillPrice();
+  }
+
   typeSeg.addEventListener('click', (e) => {
     const v = (e.target as HTMLElement).closest('button')?.dataset.v as OrderKind | undefined;
     if (!v) return;
     cancelConfirm();
     t.type = v;
-    if (v !== 'market' && !priceIn.value) fillPrice();
+    syncEntry();
     syncInputs();
     save();
     tick();
@@ -150,6 +165,7 @@ export function initTicket(app: App): Ticket {
   });
   $('tk-price-fill').addEventListener('click', () => {
     cancelConfirm();
+    syncEntrySymbol();
     fillPrice();
     tick();
   });
@@ -338,7 +354,7 @@ export function initTicket(app: App): Ticket {
     tick,
     refresh: () => {
       syncInputs();
-      if (t.type !== 'market') fillPrice();
+      syncEntry();
       lastBid = '';
       lastAsk = '';
       cancelConfirm();
