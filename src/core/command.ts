@@ -66,6 +66,14 @@ function tfOf(tok: string): Timeframe | undefined {
   return (TIMEFRAMES as readonly string[]).includes(u) ? (u as Timeframe) : undefined;
 }
 
+// A command symbol must be the whole token: two three-letter codes with at most one
+// /, - or _ between them. Only then may the shared lookup canonicalise it.
+const PAIR_TOKEN = /^[a-z]{3}[/_-]?[a-z]{3}$/i;
+
+function commandSymbol(tok: string): string | undefined {
+  return PAIR_TOKEN.test(tok) ? normalizeSymbol(tok) : undefined;
+}
+
 const err = (message: string): Command => ({ kind: 'error', message });
 
 export function parseCommand(input: string): Command {
@@ -103,7 +111,7 @@ export function parseCommand(input: string): Command {
       if (a === 'losers' || a === 'loss' || a === 'losses') return { kind: 'close', target: 'losers' };
       const id = a.replace(/^#/, '');
       if (/^\d+$/.test(id)) return { kind: 'close', target: { id: Number(id) } };
-      const sym = normalizeSymbol(a);
+      const sym = commandSymbol(a);
       if (sym) return { kind: 'close', target: { symbol: sym } };
       return err(`Unknown close target "${a}"`);
     }
@@ -135,7 +143,7 @@ export function parseCommand(input: string): Command {
       let symbol: string | undefined;
       let tf: Timeframe | undefined;
       for (const t of tokens) {
-        const s = normalizeSymbol(t);
+        const s = commandSymbol(t);
         const f = tfOf(t);
         if (s) symbol = s;
         else if (f) tf = f;
@@ -149,7 +157,7 @@ export function parseCommand(input: string): Command {
       let cond: 'above' | 'below' | undefined;
       let price: number | undefined;
       for (const t of tokens) {
-        const s = normalizeSymbol(t);
+        const s = commandSymbol(t);
         if (s) symbol = s;
         else if (t === '>' || t === 'above' || t === '>=') cond = 'above';
         else if (t === '<' || t === 'below' || t === '<=') cond = 'below';
@@ -189,8 +197,8 @@ export function parseCommand(input: string): Command {
 
   // Bare pair and/or timeframe: "eurusd", "h4", "gbpjpy m15"
   const all = [head, ...tokens];
-  if (all.every((t) => normalizeSymbol(t) || tfOf(t))) {
-    const symbol = all.map((t) => normalizeSymbol(t)).find(Boolean);
+  if (all.every((t) => commandSymbol(t) || tfOf(t))) {
+    const symbol = all.map((t) => commandSymbol(t)).find(Boolean);
     const tf = all.map(tfOf).find(Boolean);
     return { kind: 'chart', symbol, tf };
   }
@@ -224,7 +232,7 @@ function parseOrder(side: 'buy' | 'sell', typeRaw: string | undefined, tokens: s
       cmd.price = v;
       continue;
     }
-    const sym = normalizeSymbol(t);
+    const sym = commandSymbol(t);
     if (sym) {
       cmd.symbol = sym;
       continue;
