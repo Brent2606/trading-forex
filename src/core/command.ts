@@ -53,8 +53,12 @@ const NUM = /^(\d+\.?\d*|\.\d+)$/;
 
 function num(tok: string | undefined): number | undefined {
   if (tok === undefined) return undefined;
-  const t = tok.replace(/(pips?|p)$/, '');
-  return NUM.test(t) ? Number(t) : undefined;
+  return NUM.test(tok) ? Number(tok) : undefined;
+}
+
+// Only sl/tp/trail distances may carry one terminal p, pip or pips unit.
+function pipDistance(tok: string | undefined): number | undefined {
+  return num(tok?.replace(/(pips?|p)$/, ''));
 }
 
 function tfOf(tok: string): Timeframe | undefined {
@@ -207,7 +211,7 @@ function parseOrder(side: 'buy' | 'sell', typeRaw: string | undefined, tokens: s
     const t = tokens[i];
     const key = t === 'ts' || t === 'trailing' ? 'trail' : t;
     if (key === 'sl' || key === 'tp' || key === 'trail') {
-      const v = num(tokens[++i]);
+      const v = pipDistance(tokens[++i]);
       if (v === undefined || v <= 0) return err(`${key} needs a positive number of pips, e.g. "${key} 20"`);
       if (key === 'sl') cmd.slPips = v;
       else if (key === 'tp') cmd.tpPips = v;
