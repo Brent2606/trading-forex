@@ -8,7 +8,7 @@
  *     ticket gets the same instant answer as before, and are then sent to the bot, whose state
  *     replaces the mirror on the next poll. Stops and pending orders are only evaluated by the bot.
  */
-import { TradingEngine, type AccountState, type ClosedTrade, type CloseReason, type MarketView, type OrderRequest, type PendingOrder, type Position, type Result } from '../core/account';
+import { HISTORY_CAP, TradingEngine, type AccountState, type ClosedTrade, type CloseReason, type MarketView, type OrderRequest, type PendingOrder, type Position, type Result } from '../core/account';
 import type { CandleRow, EngineOp, EngineOpResult, LiveDump, MarketDump } from '../core/botTypes';
 import { aggregate, applyTick, TIMEFRAMES, type Candle, type Timeframe } from '../core/candles';
 import { INSTRUMENTS } from '../core/instruments';
@@ -160,8 +160,16 @@ export class RemoteEngine extends TradingEngine {
   onSent: () => void = () => {};
   private depth = 0;
   private synced = false;
-  /** Trades the bot has confirmed: the next poll asks for history after this index. */
+  /**
+   * The history index the next poll asks for. Below HISTORY_CAP it is the number of trades the bot
+   * has confirmed. At the cap the bot drops its oldest trades, so the poll asks for its last trade
+   * again (HISTORY_CAP - 1) to see whether the history shifted, and for zero to get it all again.
+   */
   confirmed = 0;
+  /** True while `confirmed` points at the overlap trade of a capped history. */
+  private overlap = false;
+  /** The bot's history as last confirmed; local actions on the mirror do not change it. */
+  private mirrored: ClosedTrade[] = [];
   private readonly seenOpen = new Set<number>();
   private readonly seenClose = new Set<string>();
   private readonly seenOrder = new Set<number>();
@@ -271,14 +279,34 @@ export class RemoteEngine extends TradingEngine {
   /** Replaces the mirror with the bot's account and raises events for what the bot did. */
   sync(d: LiveDump): boolean {
     const prev = this.state;
-    const history = d.historyFrom === 0 ? d.state.history : prev.history.slice(0, d.historyFrom).concat(d.state.history);
+    const from = d.historyFrom;
+    const suffix = d.state.history;
+    let confirmed: ClosedTrade[] | null;
+    if (from === 0) {
+      confirmed = suffix;
+    } else if (this.overlap) {
+      // Capped: the bot sent its last trade again. The same trade there means nothing was closed
+      // (so nothing was evicted); anything else means the history shifted by an unknown amount.
+      const same = from === HISTORY_CAP - 1 && suffix.length > 0 && suffix.length === this.mirrored.length - from && suffix.every((t, i) => t.id === this.mirrored[from + i].id);
+      confirmed = same ? this.mirrored.slice(0, from).concat(suffix) : null;
+    } else {
+      // Below the cap the bot only appends. Once it reaches the cap it may have evicted trades as
+      // well, and a suffix cannot tell how many, so that needs a complete refresh.
+      const merged = from <= this.mirrored.length ? this.mirrored.slice(0, from).concat(suffix) : null;
+      confirmed = merged && merged.length < HISTORY_CAP ? merged : null;
+    }
+    // Until that refresh arrives the mirror keeps the history it showed, not a guessed mixture.
+    const history = confirmed ? confirmed.slice() : prev.history;
+    if (confirmed) this.mirrored = confirmed;
+    this.overlap = confirmed !== null && confirmed.length >= HISTORY_CAP;
+    this.confirmed = confirmed === null ? 0 : this.overlap ? HISTORY_CAP - 1 : confirmed.length;
     const next: AccountState = { ...d.state, history };
     this.owned = new Set(d.owned);
-    this.confirmed = history.length;
     const changed =
       next.positions.length !== prev.positions.length ||
       next.orders.length !== prev.orders.length ||
       next.history.length !== prev.history.length ||
+      next.history.some((t, i) => t.id !== prev.history[i]?.id) ||
       next.balance !== prev.balance ||
       next.positions.some((p, i) => p.id !== prev.positions[i]?.id || p.sl !== prev.positions[i]?.sl || p.tp !== prev.positions[i]?.tp || p.units !== prev.positions[i]?.units);
     this.state = next;
