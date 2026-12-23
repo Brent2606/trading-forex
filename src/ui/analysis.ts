@@ -25,10 +25,20 @@ export function initAnalysis(app: App) {
     const candles = tail(app.chartCandles());
     const label = app.chartSource === 'csv' && app.csv ? app.csv.name : displaySymbol(app.prefs.symbol);
     setText($('tech-note'), `${label} · ${app.prefs.tf}`);
-    if (candles.length < 2) return;
-    const s = technicalSummary(candles);
-    drawGauge($<HTMLCanvasElement>('gauge'), s.score);
+    const gauge = $<HTMLCanvasElement>('gauge');
     const v = $('tech-verdict');
+    if (candles.length < 2) {
+      // Not enough history: clear the previous chart's readings instead of leaving them on screen.
+      setText(v, '—');
+      v.className = 'verdict';
+      gauge.hidden = true;
+      $('tech-counts').innerHTML = '';
+      $('tech-table').innerHTML = '';
+      return;
+    }
+    const s = technicalSummary(candles);
+    gauge.hidden = false; // drawGauge measures the canvas and skips hidden ones
+    drawGauge(gauge, s.score);
     setText(v, s.verdict);
     v.className = 'verdict ' + (s.verdict.includes('BUY') ? 'buy' : s.verdict.includes('SELL') ? 'sell' : 'neutral');
     const count = (list: typeof s.oscillators) => ({
