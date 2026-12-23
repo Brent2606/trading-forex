@@ -53,7 +53,13 @@ export function seriesProblem(candles: readonly Candle[], tf: Timeframe, rules: 
     const open = new Set<number>();
     for (let t = bucketStart(first, 'H1'); t <= last; t += HOUR) if (isFxOpen(t)) open.add(TF_MS[tf] < HOUR ? t : bucketStart(t, tf));
     const want = open.size * Math.max(1, HOUR / TF_MS[tf]);
-    const missing = 1 - candles.length / want;
+    // Hourly bars outside market hours never stand in for missing ones within them.
+    let supplied = candles.length;
+    if (tf === 'H1') {
+      supplied = 0;
+      for (const c of candles) if (open.has(c.t)) supplied++;
+    }
+    const missing = 1 - supplied / want;
     if (want > 0 && missing > rules.maxMissing) return `${Math.round(missing * 100)}% of the bars in market hours are missing`;
   }
   return '';
