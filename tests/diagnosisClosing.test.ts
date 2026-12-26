@@ -96,9 +96,9 @@ describe('closing a direction: few weeks', () => {
   const repeat = (n: number, week: [number, number]) => Array.from({ length: n }, () => week);
 
   it('never excludes the target when one or two weeks hold most trades', () => {
-    const first = weeks([[52, 24], ...Array.from({ length: 24 }, (_, i): [number, number] => [1, i % 2 === 0 ? 1 : 0])]);
+    const first = weeks([[76, 24], ...Array.from({ length: 24 }, (_, i): [number, number] => [1, i % 2 === 0 ? 1 : 0])]);
     const second = weeks([...repeat(2, [250, 75]), ...repeat(20, [4, 1]), ...repeat(230, [4, 2])]);
-    expect([first.length, second.length]).toEqual([76, 1500]);
+    expect([first.length, second.length]).toEqual([100, 1500]);
     for (const trades of [first, second]) {
       const a = analyse(input(trades, { targetR: 0.15 }), 'week');
       expect(a.targetExcluded).toBe(false);
