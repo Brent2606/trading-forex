@@ -450,8 +450,8 @@ describe('diagnosis verdict: every reason and gate', () => {
     expect(v(run(two(7, 7, 7, 7)))).toEqual(failed('too-little-evidence'));
   });
 
-  it('2: selection luck needs more than one try and a computable selection t at most the bar, and wins over real but thin', () => {
-    // Two test days cannot exclude the target, so selection luck alone is a border case here.
+  it('2: selection luck needs more than one try and a computable selection t at most the bar', () => {
+    // Selection luck wins over real but thin. Two test days cannot exclude the target, so selection luck alone is a border case here.
     const thin = (extra: Trade[], tries: number) => v(run([...THIN.trades, ...extra], { targetR: THIN.targetR, tries }));
     expect(thin(LOW_SEL, 2)).toEqual(borderline('selection-luck'));
     expect(thin(LOW_SEL, 1)).toEqual(failed('real-but-thin'));
@@ -492,7 +492,8 @@ describe('diagnosis verdict: every reason and gate', () => {
     expect(v(run(block('test', [{ b: 4, a: 5 }, { b: 4, a: 3, n: 14 }]), { targetR: 6.000001 }))).toEqual(failed('too-little-evidence'));
   });
 
-  it('4: no signal before costs for a noncomputable or low before-cost t, a border case while the target is not excluded', () => {
+  it('4: no signal before costs for a noncomputable or low before-cost t, before signal below costs', () => {
+    // A border case while the target is not excluded.
     expect(v(run(two(3, 3, 7, 5), { targetR: 6.000001 }))).toEqual(borderline('no-signal-before-costs'));
     expect(v(run(two(3, 1, 7, 5), { targetR: 6.000001 }))).toEqual(failed('real-but-thin'));
     expect(v(run(nudge(two(3, 1, 7, 5), LAST, 'rBefore', -1), { targetR: 6.000001 }))).toEqual(borderline('no-signal-before-costs'));
