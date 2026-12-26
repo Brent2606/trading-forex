@@ -52,6 +52,7 @@ export function renderDiagnosis(a: Analysis): string {
     `- primary reason: ${reasonText(a.primary)}`,
     ...secondary.map((c) => `- secondary reason: ${reasonText(c)}`),
     `- border: ${a.border ? 'yes' : 'no'}`,
+    `- target excluded: ${a.targetExcluded ? 'yes' : 'no'}`,
     '',
     `- target (R): ${r(a.targetR)}`,
     `- checks: ${a.checksFailed ? 'failed' : 'passed'}`,

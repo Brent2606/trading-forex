@@ -1,5 +1,6 @@
 import { luckBar } from '../core/evidence';
 import { SESSION_NAMES, sessionBucket } from '../core/genome';
+import { tradingDayKey } from '../core/time';
 import { isRecord } from '../core/record';
 import { REASONS, type ReasonCode, type ResultRecord } from '../memory/types';
 
@@ -8,6 +9,9 @@ import { REASONS, type ReasonCode, type ResultRecord } from '../memory/types';
  * prices, and places no order. Every decision (verdict, reasons, border) is made on whole micro-R units with exact
  * integer and BigInt arithmetic; the doubles it returns are for display only.
  */
+
+/** How the statistics cluster trades: by UTC day, or by FX trading week (from Sunday 17:00 New York). */
+export type Cluster = 'day' | 'week';
 
 export type Segment = 'selection' | 'test';
 
@@ -45,6 +49,14 @@ const REGIME = /^[a-z]{1,20}(-[a-z]{1,20})?$/;
 const DAY = 86_400_000;
 const UNIT = 1e6;
 const MIN_TRADES = 30;
+/** Ruling out the target needs at least this many clusters and the three concentration limits below. */
+const MIN_GROUPS = 25;
+/** n² ≥ 15 × Σ clusterCount²: enough effective clusters by count. */
+const COUNT_SPREAD = 15;
+/** M × G ≤ 5 × n: no cluster holds more than five times the average count. */
+const MAX_SHARE = 5;
+/** Q² ≥ 5 × Σx⁴: the spread is not carried by a few clusters. */
+const SPREAD_SHARE = 5;
 
 class Stop {
   constructor(readonly error: InputError) {}
@@ -117,12 +129,19 @@ export function parseInput(value: unknown): ParseResult {
 // Exact statistics
 // ---------------------------------------------------------------------------
 
-/** Exact sums of one series in micro-R: count, sum, populated UTC days and the clustered spread Q. */
+/**
+ * Exact sums of one series in micro-R: count n, sum S, populated clusters G (UTC days or trading weeks), the
+ * clustered spread Q = Σx² with x = n × clusterSum − clusterCount × S, C = Σ clusterCount², the largest cluster
+ * count M and F = Σx⁴.
+ */
 interface Exact {
   n: number;
   S: number;
   G: number;
   Q: bigint;
+  C: bigint;
+  M: number;
+  F: bigint;
 }
 
 export interface Stat {
@@ -133,12 +152,13 @@ export interface Stat {
 
 const units = (r: number) => Math.round(r * UNIT);
 
-function exact(items: readonly { time: number; u: number }[]): Exact {
+function exact(items: readonly { time: number; u: number }[], cluster: Cluster): Exact {
   let S = 0;
   const days = new Map<number, { s: number; c: number }>();
   for (const { time, u } of items) {
     S += u;
-    const d = Math.floor(time / DAY);
+    // Trading day 4 is a Monday, so a week runs from Sunday 17:00 New York, daylight saving included.
+    const d = cluster === 'day' ? Math.floor(time / DAY) : Math.floor((tradingDayKey(time) - 4) / 7);
     const g = days.get(d);
     if (g) {
       g.s += u;
@@ -149,11 +169,18 @@ function exact(items: readonly { time: number; u: number }[]): Exact {
   const bn = BigInt(n);
   const bS = BigInt(S);
   let Q = 0n;
+  let C = 0n;
+  let M = 0;
+  let F = 0n;
   for (const g of days.values()) {
     const x = bn * BigInt(g.s) - BigInt(g.c) * bS;
-    Q += x * x;
+    const x2 = x * x;
+    Q += x2;
+    F += x2 * x2;
+    C += BigInt(g.c) * BigInt(g.c);
+    if (g.c > M) M = g.c;
   }
-  return { n, S, G: days.size, Q };
+  return { n, S, G: days.size, Q, C, M, F };
 }
 
 const computable = (e: Exact) => e.n > 0 && e.G >= 2 && e.Q > 0n;
@@ -264,9 +291,11 @@ function breakdowns(items: readonly Unit[]): Breakdowns {
 export interface Analysis {
   verdict: 'passed' | 'failed';
   primary: ReasonCode | null;
-  /** Every reason, in REASONS order: none for a pass, one, or two for a border case. */
+  /** Every reason, in REASONS order: none for a pass, one, or two for a two-reason border case. */
   reasons: ReasonCode[];
   border: boolean;
+  /** The after-cost test rules out the target: its mean lies more than 1.96 SE below it, on enough even clusters. */
+  targetExcluded: boolean;
   targetR: number;
   checksFailed: boolean;
   tries: number;
@@ -284,7 +313,8 @@ export interface Analysis {
 
 const ORDER: readonly ReasonCode[] = REASONS.map((r) => r.code);
 
-export function analyse(input: Input): Analysis {
+/** Analyses one test; the statistics cluster by UTC day unless `cluster` is 'week'. */
+export function analyse(input: Input, cluster: Cluster = 'day'): Analysis {
   const T = units(input.targetR);
   const test: Unit[] = [];
   const selection: { time: number; u: number }[] = [];
@@ -294,9 +324,9 @@ export function analyse(input: Input): Analysis {
     if (t.segment === 'test') test.push({ time: t.time, symbol: t.symbol, regime: t.regime, b, a });
     else selection.push({ time: t.time, u: a });
   }
-  const before = exact(test.map((x) => ({ time: x.time, u: x.b })));
-  const after = exact(test.map((x) => ({ time: x.time, u: x.a })));
-  const sel = exact(selection);
+  const before = exact(test.map((x) => ({ time: x.time, u: x.b })), cluster);
+  const after = exact(test.map((x) => ({ time: x.time, u: x.a })), cluster);
+  const sel = exact(selection, cluster);
 
   // Chronological halves; Array.prototype.sort is stable, so equal times keep their input order.
   const sorted = [...test].sort((x, y) => x.time - y.time);
@@ -326,14 +356,28 @@ export function analyse(input: Input): Analysis {
   const passed =
     !input.checksFailed && a2 !== null && a6 !== null && a2 >= 0 && a6 <= 0 && meanAtTarget && after.n >= MIN_TRADES && lateSum > 0;
 
+  // The target is ruled out when T − mean > 1.96 SE with 1.96 = 49/25, squared: 625 D² n² (G − 1) > 2401 G Q for
+  // D = n T − S > 0, and only on enough clusters that are not concentrated by count or by spread. A pass has D ≤ 0.
+  const D = n * bT - BigInt(after.S);
+  const bG = BigInt(after.G);
+  const targetExcluded =
+    after.n >= MIN_TRADES &&
+    after.G >= MIN_GROUPS &&
+    n * n >= BigInt(COUNT_SPREAD) * after.C &&
+    BigInt(after.M) * bG <= BigInt(MAX_SHARE) * n &&
+    after.Q * after.Q >= BigInt(SPREAD_SHARE) * after.F &&
+    afterOk &&
+    D > 0n &&
+    625n * D * D * n * n * (bG - 1n) > 2401n * bG * after.Q;
+
   let primary: ReasonCode | null = null;
   let second: ReasonCode | null = null;
   if (!passed) {
     if (input.checksFailed || (a6 !== null && a6 > 0)) primary = 'measurement-error';
+    else if (!targetExcluded && (after.n < MIN_TRADES || !afterOk || mdrAbove)) primary = 'too-little-evidence';
+    else if (b2 !== null && b2 >= 0 && a2 !== null && a2 < 0) primary = 'signal-below-costs';
     else if (selLuck) primary = 'selection-luck';
-    else if (after.n < MIN_TRADES || !afterOk || mdrAbove) primary = 'too-little-evidence';
     else if (b2 === null || b2 < 0) primary = 'no-signal-before-costs';
-    else if (a2 !== null && a2 < 0) primary = 'signal-below-costs';
     else if (lateSum <= 0) primary = 'not-persistent';
     else primary = 'real-but-thin';
 
@@ -348,7 +392,9 @@ export function analyse(input: Input): Analysis {
     verdict: passed ? 'passed' : 'failed',
     primary,
     reasons,
-    border: second !== null,
+    // Luck or no signal closes a direction only when the test ruled out the target; otherwise it is a border case.
+    border: second !== null || (!targetExcluded && (primary === 'selection-luck' || primary === 'no-signal-before-costs')),
+    targetExcluded,
     targetR: T / UNIT,
     checksFailed: input.checksFailed,
     tries: input.tries,

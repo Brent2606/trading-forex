@@ -76,10 +76,24 @@ describe('renderDiagnosis', () => {
     expect(line(text, '- luck bar:')).toBe(`- luck bar: ${Math.sqrt(2 * Math.log(7)).toFixed(2)}`);
     expect(line(text, '- minimum detectable R:')).toBe('- minimum detectable R: 2.8000');
     expect(line(text, '- second-half mean after costs (R):')).toBe('- second-half mean after costs (R): 0.7000');
-    const order = ['# Failure analysis', '- verdict:', '- primary reason:', '- secondary reason:', '- border:', '- target', '- checks:', '- test trades:', '- selection trades:', '- test mean before', '- test t before', '- test mean after', '- test t after', '- selection t after', '- luck bar', '- minimum detectable', '- second-half', '## Where it lost', '### By year', '### By symbol', '### By regime', '### By session'];
+    const order = ['# Failure analysis', '- verdict:', '- primary reason:', '- secondary reason:', '- border:', '- target excluded:', '- target (R):', '- checks:', '- test trades:', '- selection trades:', '- test mean before', '- test t before', '- test mean after', '- test t after', '- selection t after', '- luck bar', '- minimum detectable', '- second-half', '## Where it lost', '### By year', '### By symbol', '### By regime', '### By session'];
     const at = order.map((p) => lines.findIndex((l) => l.startsWith(p)));
     expect(at.every((i) => i >= 0)).toBe(true);
     expect([...at].sort((x, y) => x - y)).toEqual(at);
+  });
+
+  it('shows whether the target is excluded directly after the border line', () => {
+    // 30 trades on 25 days, mean 0 and SE 0.5: a target of 100 is excluded; two days never exclude it.
+    const days = Array.from({ length: 30 }, (_, i) => Math.min(i, 24));
+    const r30 = days.map((_, i) => (i >= 24 ? 0 : i % 2 === 0 ? 3 : -3));
+    const spread = r30.map((x, i): Trade => ({ time: BASE + days[i] * DAY + i * 60_000, symbol: 'EURUSD', segment: 'test', rBefore: x, rAfter: x, regime: null }));
+    for (const [a, want, border] of [[run(spread, 100), 'yes', 'no'], [run(two(3, 1, 2.7, 0.7), 3), 'no', 'yes']] as const) {
+      expect(a.targetExcluded).toBe(want === 'yes');
+      const lines = renderDiagnosis(a).split('\n');
+      const i = lines.indexOf(`- border: ${border}`);
+      expect(i).toBeGreaterThan(0);
+      expect(lines.slice(i + 1, i + 3)).toEqual([`- target excluded: ${want}`, '']);
+    }
   });
 
   it('shows the primary reason alone, no border, failed checks and a numeric selection t', () => {

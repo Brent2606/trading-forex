@@ -377,6 +377,8 @@ const failed = (primary: string, second?: string) => {
   const reasons = second === undefined ? [primary] : [primary, second].sort((x, y) => order.indexOf(x) - order.indexOf(y));
   return { verdict: 'failed', primary, reasons, border: second !== undefined };
 };
+/** A single reason that is still a border case: luck or no signal while the target is not excluded. */
+const borderline = (primary: string) => ({ ...failed(primary), border: true });
 
 describe('diagnosis verdict: pass and its conditions', () => {
   it('passes at exactly t = 2, mean = target, 30 trades, with min detectable R above target', () => {
@@ -443,25 +445,26 @@ describe('diagnosis verdict: every reason and gate', () => {
     expect(v(run(SIX, { checksFailed: true }))).toEqual(failed('measurement-error'));
     expect(v(run(nudge(SIX, LAST, 'rAfter', 1), { tries: 1000 }))).toEqual(failed('measurement-error'));
     expect(v(run([...SIX, ...LOW_SEL], { tries: 2, checksFailed: true, targetR: 6.000001 }))).toEqual(failed('measurement-error'));
-    expect(v(run([...SIX, ...LOW_SEL], { tries: 2, checksFailed: false, targetR: 6.000001 }))).toEqual(failed('selection-luck'));
+    expect(v(run([...SIX, ...LOW_SEL], { tries: 2, checksFailed: false, targetR: 6.000001 }))).toEqual(borderline('selection-luck'));
     // A noncomputable t is no measurement error.
     expect(v(run(two(7, 7, 7, 7)))).toEqual(failed('too-little-evidence'));
   });
 
-  it('2: selection luck needs more than one try and a computable selection t at most the bar', () => {
+  it('2: selection luck needs more than one try and a computable selection t at most the bar, and wins over real but thin', () => {
+    // Two test days cannot exclude the target, so selection luck alone is a border case here.
     const thin = (extra: Trade[], tries: number) => v(run([...THIN.trades, ...extra], { targetR: THIN.targetR, tries }));
-    expect(thin(LOW_SEL, 2)).toEqual(failed('selection-luck'));
+    expect(thin(LOW_SEL, 2)).toEqual(borderline('selection-luck'));
     expect(thin(LOW_SEL, 1)).toEqual(failed('real-but-thin'));
     expect(thin([], 2)).toEqual(failed('real-but-thin'));
     expect(thin(LOW_SEL.map((t) => ({ ...t, time: BASE + 100 * DAY })), 2)).toEqual(failed('real-but-thin'));
     expect(thin(sel(1, 1), 2)).toEqual(failed('real-but-thin'));
-    expect(thin(sel(-2, 0), 2)).toEqual(failed('selection-luck'));
+    expect(thin(sel(-2, 0), 2)).toEqual(borderline('selection-luck'));
     // Selection t = -2: its magnitude is above the bar for two tries, but the sign makes it luck.
     close(run(sel(-3, -1)).selectionT, -2);
     expect(luckBar(2)).toBeLessThan(2);
-    expect(thin(sel(-3, -1), 2)).toEqual(failed('selection-luck'));
-    // Selection luck wins over too little evidence.
-    expect(v(run([...block('test', [{ b: 5, a: 5 }, { b: 3, a: 3, n: 14 }]), ...LOW_SEL], { targetR: 3, tries: 2 }))).toEqual(failed('selection-luck'));
+    expect(thin(sel(-3, -1), 2)).toEqual(borderline('selection-luck'));
+    // Too little evidence wins over selection luck while the target is not excluded.
+    expect(v(run([...block('test', [{ b: 5, a: 5 }, { b: 3, a: 3, n: 14 }]), ...LOW_SEL], { targetR: 3, tries: 2 }))).toEqual(failed('too-little-evidence'));
   });
 
   it('2: compares to the exact binary64 luck bar for two tries', () => {
@@ -473,7 +476,7 @@ describe('diagnosis verdict: every reason and gate', () => {
     expect(above.luckBar).toBe(bar);
     expect(v(above)).toEqual(failed('real-but-thin'));
     const below = run([...THIN.trades, ...sel(614.09985, 50.035348)], { targetR: THIN.targetR, tries: 2 });
-    expect(v(below)).toEqual(failed('selection-luck'));
+    expect(v(below)).toEqual(borderline('selection-luck'));
   });
 
   it('3: too little evidence by count, noncomputable t or min detectable R, before a weak before-cost t', () => {
@@ -489,18 +492,18 @@ describe('diagnosis verdict: every reason and gate', () => {
     expect(v(run(block('test', [{ b: 4, a: 5 }, { b: 4, a: 3, n: 14 }]), { targetR: 6.000001 }))).toEqual(failed('too-little-evidence'));
   });
 
-  it('4: no signal before costs for a noncomputable or low before-cost t, before signal below costs', () => {
-    expect(v(run(two(3, 3, 7, 5), { targetR: 6.000001 }))).toEqual(failed('no-signal-before-costs'));
+  it('4: no signal before costs for a noncomputable or low before-cost t, a border case while the target is not excluded', () => {
+    expect(v(run(two(3, 3, 7, 5), { targetR: 6.000001 }))).toEqual(borderline('no-signal-before-costs'));
     expect(v(run(two(3, 1, 7, 5), { targetR: 6.000001 }))).toEqual(failed('real-but-thin'));
-    expect(v(run(nudge(two(3, 1, 7, 5), LAST, 'rBefore', -1), { targetR: 6.000001 }))).toEqual(failed('no-signal-before-costs'));
+    expect(v(run(nudge(two(3, 1, 7, 5), LAST, 'rBefore', -1), { targetR: 6.000001 }))).toEqual(borderline('no-signal-before-costs'));
     // Before-cost t = -7: its magnitude is above 2, but the sign makes it no signal.
     const negative = run(two(-3, -4, 7, 5), { targetR: 6.000001 });
     close(negative.testBefore.t, -7);
-    expect(v(negative)).toEqual(failed('no-signal-before-costs'));
-    // Both before- and after-cost t below 1.7: reason 4 without a border.
+    expect(v(negative)).toEqual(borderline('no-signal-before-costs'));
+    // Both before- and after-cost t below 1.7: reason 4 without a second reason (two days: still a border case).
     const both = run(two(2, 0, 2, 0), { targetR: 3 });
     close(both.testAfter.t, 1);
-    expect(v(both)).toEqual(failed('no-signal-before-costs'));
+    expect(v(both)).toEqual(borderline('no-signal-before-costs'));
   });
 
   it('5: signal below costs, before not persistent', () => {
@@ -535,13 +538,14 @@ describe('diagnosis verdict: border cases', () => {
     const at17 = run(two(2.7, 0.7, 2.7, 0.7), { targetR: 3 });
     close(at17.testBefore.t, 1.7);
     expect(v(at17)).toEqual(failed('no-signal-before-costs', 'signal-below-costs'));
-    expect(v(run(nudge(two(2.7, 0.7, 2.7, 0.7), LAST, 'rBefore', -1), { targetR: 3 }))).toEqual(failed('no-signal-before-costs'));
+    // Below 1.7: no second reason, but two days do not exclude the target, so still a border case.
+    expect(v(run(nudge(two(2.7, 0.7, 2.7, 0.7), LAST, 'rBefore', -1), { targetR: 3 }))).toEqual(borderline('no-signal-before-costs'));
     // Just below 2 before costs.
     expect(v(run(nudge(two(3, 1, 2.7, 0.7), LAST, 'rBefore', -1), { targetR: 3 }))).toEqual(failed('no-signal-before-costs', 'signal-below-costs'));
-    // An after-cost t of 2 or more: no border.
-    expect(v(run(two(2.7, 0.7, 3, 1), { targetR: 2.8 }))).toEqual(failed('no-signal-before-costs'));
-    // A missing before-cost t: no border.
-    expect(v(run(two(3, 3, 2.7, 0.7), { targetR: 3 }))).toEqual(failed('no-signal-before-costs'));
+    // An after-cost t of 2 or more: no second reason.
+    expect(v(run(two(2.7, 0.7, 3, 1), { targetR: 2.8 }))).toEqual(borderline('no-signal-before-costs'));
+    // A missing before-cost t: no second reason.
+    expect(v(run(two(3, 3, 2.7, 0.7), { targetR: 3 }))).toEqual(borderline('no-signal-before-costs'));
   });
 
   it('reason 5 with a before-cost t in [2, 2.3] adds reason 4, ahead of the after-cost border', () => {
@@ -589,9 +593,9 @@ describe('diagnosis verdict: the luck bar at an exact dyadic value', () => {
     const a = at(equal);
     expect(a.luckBar).toBe(1.75);
     close(a.selectionT, 1.75);
-    expect(v(a)).toEqual(failed('selection-luck'));
+    expect(v(a)).toEqual(borderline('selection-luck'));
     expect(v(at(nudge(equal, 1, 'rAfter', 1)))).toEqual(failed('real-but-thin'));
-    expect(v(at(nudge(equal, 1, 'rAfter', -1)))).toEqual(failed('selection-luck'));
+    expect(v(at(nudge(equal, 1, 'rAfter', -1)))).toEqual(borderline('selection-luck'));
   });
 });
 
@@ -629,4 +633,119 @@ describe('diagnosis memory record', () => {
     const empty = check(run([]));
     expect(empty).toMatchObject({ reasons: ['too-little-evidence'], metrics: { trades: 0, beforeCosts: { meanR: null, t: null }, afterCosts: { meanR: null, t: null }, minDetectableR: null } });
   });
+
+  it('builds a single-reason border record the W-12 validator accepts', () => {
+    const a = run(pairs(B(1, 0.5), B(1, 0.5), LOW_SEL), { targetR: 1.5, tries: 2 });
+    expect(check(a)).toMatchObject({ outcome: 'failed', reasons: ['selection-luck'], border: true });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Ruling out the target
+// ---------------------------------------------------------------------------
+
+/** 30 R values: m + 6s, m − 6s alternating on days 1–24, then six of m on day 25. Mean m, day SE s, MDR 2.8s. */
+const B = (m: number, s: number) => [...Array.from({ length: 24 }, (_, i) => (i % 2 === 0 ? m + 6 * s : m - 6 * s)), ...Array(6).fill(m)];
+/** The day of each B value: one trade on each of days 1–24, six on day 25. */
+const B_DAYS = Array.from({ length: 30 }, (_, i) => Math.min(i, 24));
+/** Test trades pairing before and after values, on the given days (default B_DAYS), a minute apart within a day. */
+const pairs = (b: number[], a: number[], extra: Trade[] = [], days = B_DAYS): Trade[] => [
+  ...b.map((rBefore, i): Trade => ({ time: BASE + days[i] * DAY + i * 60_000, symbol: 'EURUSD', segment: 'test', rBefore, rAfter: a[i], regime: null })),
+  ...extra,
+];
+const same = (b: number[], extra: Trade[] = [], days?: number[]) => pairs(b, b, extra, days);
+/** Day groups, every trade of a group equal: the given counts with R alternating ±r per group (positive first), then zeros. */
+const groups = (signed: number[], r: number, zeros: number[]) => {
+  const values: number[] = [];
+  const days: number[] = [];
+  [...signed, ...zeros].forEach((c, d) => {
+    for (let k = 0; k < c; k++) {
+      values.push(d < signed.length ? (d % 2 === 0 ? r : -r) : 0);
+      days.push(d);
+    }
+  });
+  return same(values, [], days);
+};
+const x = (a: Analysis) => ({ excluded: a.targetExcluded, ...v(a) });
+const not = (expected: object) => ({ excluded: false, ...expected });
+const yes = (expected: object) => ({ excluded: true, ...expected });
+const LUCK = { tries: 2 };
+
+describe('diagnosis verdict: target excluded', () => {
+  it('excludes only beyond exactly 1.96 SE, before too little evidence and selection luck', () => {
+    expect(x(run(same(B(0, 0.5)), { targetR: 0.98 }))).toEqual(not(failed('too-little-evidence')));
+    expect(x(run(same(B(0, 0.5)), { targetR: 0.980001 }))).toEqual(yes(failed('no-signal-before-costs')));
+    expect(x(run(same(B(0, 0.5), LOW_SEL), { targetR: 0.98, ...LUCK }))).toEqual(not(failed('too-little-evidence')));
+    // Selection luck wins over no signal before costs.
+    expect(x(run(same(B(0, 0.5), LOW_SEL), { targetR: 0.980001, ...LUCK }))).toEqual(yes(failed('selection-luck')));
+    // 0.194 is exactly 1.96 SE above the mean −0.1 in micro-R, whatever the summed doubles say.
+    expect(x(run(same(B(-0.1, 0.15)), { targetR: 0.194 }))).toEqual(not(failed('too-little-evidence')));
+    expect(x(run(same(B(-0.1, 0.15)), { targetR: 0.194001 }))).toEqual(yes(failed('no-signal-before-costs')));
+  });
+
+  it('never excludes on a pass and keeps measurement error and signal below costs first', () => {
+    expect(x(run(same(B(6, 1)), { targetR: 2 }))).toEqual(not(PASSED));
+    expect(x(run(same(B(0, 0.5)), { targetR: 0.980001, checksFailed: true }))).toEqual(yes(failed('measurement-error')));
+    expect(x(run(pairs(B(6, 1), B(0.2, 0.5), LOW_SEL), { targetR: 1.5, ...LUCK }))).toEqual(yes(failed('signal-below-costs')));
+  });
+
+  it('needs 30 trades in 25 groups', () => {
+    expect(x(run(same(B(0, 0.5)), { targetR: 100 }))).toEqual(yes(failed('no-signal-before-costs')));
+    expect(x(run(same(B(0, 0.5).slice(0, 29)), { targetR: 100 }))).toEqual(not(failed('too-little-evidence')));
+    // The six day-25 trades one each on days 1–6: 30 trades in 24 groups.
+    expect(x(run(same(B(0, 0.5), [], [...B_DAYS.slice(0, 24), 0, 1, 2, 3, 4, 5]), { targetR: 100 }))).toEqual(not(borderline('no-signal-before-costs')));
+  });
+
+  it('isolates each concentration limit', () => {
+    const two20 = Array(20).fill(2);
+    // n² ≥ 15 C: 90² < 15 × 580, 80² ≥ 15 × 400.
+    expect(x(run(groups(two20, 3, Array(5).fill(10)), { targetR: 100 }))).toEqual(not(borderline('no-signal-before-costs')));
+    expect(x(run(groups(two20, 3, Array(5).fill(8)), { targetR: 100 }))).toEqual(yes(failed('no-signal-before-costs')));
+    // M G ≤ 5 n: 8 × 40 > 5 × 47, 5 × 40 ≤ 5 × 44.
+    const one38 = Array(38).fill(1);
+    expect(x(run(groups(one38, 3, [1, 8]), { targetR: 100 }))).toEqual(not(borderline('no-signal-before-costs')));
+    expect(x(run(groups(one38, 3, [1, 5]), { targetR: 100 }))).toEqual(yes(failed('no-signal-before-costs')));
+    // Q² ≥ 5 F: four equal nonzero groups give Q² = 4 F, six give 6 F.
+    expect(x(run(groups(Array(4).fill(2), 6, Array(26).fill(2)), { targetR: 1 }))).toEqual(not(failed('too-little-evidence')));
+    expect(x(run(groups(Array(6).fill(2), 6, Array(24).fill(2)), { targetR: 1 }))).toEqual(yes(failed('no-signal-before-costs')));
+  });
+
+  it('keeps luck and no signal a border case while the target is not excluded', () => {
+    expect(x(run(pairs(B(0.9, 0.5), B(1, 0.5)), { targetR: 1.5 }))).toEqual(not(borderline('no-signal-before-costs')));
+    expect(x(run(same(B(1, 0.5), LOW_SEL), { targetR: 1.5, ...LUCK }))).toEqual(not(borderline('selection-luck')));
+    expect(x(run(same(B(0.9, 0.5)), { targetR: 1.88 }))).toEqual(not(failed('no-signal-before-costs', 'signal-below-costs')));
+    expect(x(run(same(B(0.9, 0.5)), { targetR: 1.880001 }))).toEqual(yes(failed('no-signal-before-costs', 'signal-below-costs')));
+  });
+
+  it('never excludes with zero after-cost spread', () => {
+    const flat = pairs(B(0, 0.5), Array(30).fill(0));
+    for (const targetR of [0.5, 100, 1000]) expect(x(run(flat, { targetR }))).toEqual(not(failed('too-little-evidence')));
+  });
+});
+
+describe('diagnosis statistics: trading-week clusters', () => {
+  /** 15 trades of 3 R at the Friday instant and 15 of 1 R at the Sunday instant, as test and as selection trades. */
+  const layout = (friday: number, sunday: number) =>
+    (['test', 'selection'] as const).flatMap((segment) =>
+      Array.from({ length: 30 }, (_, k): Trade => ({ time: k < 15 ? friday : sunday, symbol: 'EURUSD', segment, rBefore: k < 15 ? 3 : 1, rAfter: k < 15 ? 3 : 1, regime: null })),
+    );
+  const ses = (a: Analysis) => [a.testBefore.se, a.testAfter.se, a.selectionAfter.se];
+  for (const [season, friday, boundary] of [
+    ['winter', '2015-01-09T10:00:00Z', '2015-01-11T22:00:00.000Z'],
+    ['summer', '2015-07-10T10:00:00Z', '2015-07-12T21:00:00.000Z'],
+  ]) {
+    it(`starts a week at Sunday 17:00 New York in ${season}`, () => {
+      const b = Date.parse(boundary);
+      for (const sunday of [b - 1, b]) {
+        const input: Input = { tries: 2, targetR: 1, checksFailed: false, trades: layout(Date.parse(friday), sunday) };
+        const week = analyse(input, 'week');
+        if (sunday < b) expect(ses(week)).toEqual([null, null, null]);
+        else for (const se of ses(week)) close(se, 1);
+        // Friday and Sunday are two UTC days either way; day grouping is the default.
+        const day = analyse(input, 'day');
+        expect(analyse(input)).toEqual(day);
+        for (const se of ses(day)) close(se, 1);
+      }
+    });
+  }
 });
