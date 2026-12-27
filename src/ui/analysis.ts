@@ -1,6 +1,7 @@
 import { correlationMatrix, currencyStrength } from '../core/analytics';
 import { TIMEFRAMES, type Candle, type Timeframe } from '../core/candles';
 import { duration, escapeHtml, hm } from '../core/format';
+import { atr, lastValue } from '../core/indicators';
 import { CURRENCIES, displaySymbol, INSTRUMENTS } from '../core/instruments';
 import { technicalSummary, type Verdict } from '../core/signals';
 import { isFxOpen, isSessionOpen, nextFxChange, nextSessionChange, SESSIONS, zonedParts } from '../core/time';
@@ -140,18 +141,12 @@ export function initAnalysis(app: App) {
         return `<td class="${VCLASS[s.verdict]}" data-s="${inst.symbol}" data-tf="${tf}" title="score ${s.score.toFixed(2)}">${s.verdict}</td>`;
       }).join('');
       const h1 = app.market.series(inst.symbol, 'H1');
-      let atr = 0;
-      const n = Math.min(14, h1.length - 1);
-      for (let i = h1.length - n; i < h1.length; i++) {
-        const b = h1[i];
-        const pc = h1[i - 1].c;
-        atr += Math.max(b.h - b.l, Math.abs(b.h - pc), Math.abs(b.l - pc));
-      }
-      atr = atr / n / inst.pip;
+      const a = lastValue(atr(h1, 14));
+      const atrCell = Number.isFinite(a) ? `${(a / inst.pip).toFixed(1)}p` : '—';
       const d1 = app.market.series(inst.symbol, 'D1');
       const day = d1[d1.length - 1];
       const range = day ? (day.h - day.l) / inst.pip : 0;
-      return `<tr><td class="pairc" data-s="${inst.symbol}"><b>${displaySymbol(inst.symbol)}</b></td>${cells}<td class="r">${atr.toFixed(1)}p</td><td class="r">${range.toFixed(1)}p</td></tr>`;
+      return `<tr><td class="pairc" data-s="${inst.symbol}"><b>${displaySymbol(inst.symbol)}</b></td>${cells}<td class="r">${atrCell}</td><td class="r">${range.toFixed(1)}p</td></tr>`;
     }).join('');
     scanTable.innerHTML = head + `<tbody>${body}</tbody>`;
   }
