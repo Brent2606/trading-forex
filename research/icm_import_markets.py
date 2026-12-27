@@ -37,6 +37,7 @@ import numpy as np
 import pandas as pd
 
 from common import GROUP, HOME
+from cutoff import prices_closed
 from icm_import import read_meta, read_rates, server_to_utc
 
 warnings.filterwarnings('ignore', category=DeprecationWarning)
@@ -131,6 +132,8 @@ def swap_per_night(row, price):
 
 
 def main(src, dst):
+    if prices_closed():
+        sys.exit("The lab's final test is running: no new prices in this folder until its outcome is on record (README.md).")
     info, meta = read_meta(src)
     print(f"Broker {info.get('company')} · server {info.get('server')} · account {info.get('account')} in {info.get('account_currency')} · "
           f"server minus UTC now {int(info.get('server_minus_utc_seconds', 0)) / 3600:+.1f} h · at most {info.get('max_bars')} bars per chart")

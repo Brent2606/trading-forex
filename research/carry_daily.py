@@ -49,14 +49,20 @@ DEFAULT_MARKUP = 0.011   # the broker's cut on overnight financing, per year, pe
 
 
 def fetch_rates(folder):
-    """Downloads the monthly policy rates once (a file under 30 days old is kept)."""
+    """Downloads the monthly policy rates once (a file under 30 days old is kept, and an older one when the download fails)."""
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, 'policy_rates.csv')
     if os.path.exists(path) and time.time() - os.path.getmtime(path) < 30 * 86400 and os.path.getsize(path) > 10_000:
         return
     req = urllib.request.Request(BIS_URL, headers={'user-agent': 'neonfx-research'})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        body = r.read().decode('utf-8', 'replace')
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            body = r.read().decode('utf-8', 'replace')
+    except OSError as e:
+        if not os.path.exists(path):
+            raise
+        print(f'policy rates: {e}; the existing file is used')
+        return
     if not body.startswith('FREQ,REF_AREA'):
         raise SystemExit('The rates download is not the expected data file: stopping')
     with open(path, 'w') as f:

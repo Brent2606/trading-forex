@@ -8,6 +8,8 @@ import urllib.request
 import numpy as np
 import pandas as pd
 
+from cutoff import prices_closed
+
 PAIRS = ['EURUSD', 'GBPUSD', 'USDJPY', 'USDCHF', 'AUDUSD', 'USDCAD', 'NZDUSD', 'EURGBP',
          'EURJPY', 'GBPJPY', 'AUDJPY', 'EURCHF', 'EURAUD', 'GBPCHF', 'CADJPY', 'AUDNZD']
 # Typical spread in pips, as in the bot (src/core/instruments.ts).
@@ -107,6 +109,9 @@ def fetch_daily(folder, pairs=PAIRS, first_year=2003):
         parts = []
         year = first_year
         while True:
+            if prices_closed():      # the final test runs: nothing new, the file stays as it is
+                parts = []
+                break
             p1 = int(pd.Timestamp(year=year, month=1, day=1, tz='UTC').timestamp())
             p2 = min(now, int(pd.Timestamp(year=year + 4, month=1, day=1, tz='UTC').timestamp()))
             url = f'https://query1.finance.yahoo.com/v8/finance/chart/{sym}=X?interval=1d&period1={p1}&period2={p2}'
@@ -123,6 +128,11 @@ def fetch_daily(folder, pairs=PAIRS, first_year=2003):
             if p2 >= now:
                 break
             year += 4
+        if not parts:
+            if not os.path.exists(path):
+                raise SystemExit(f'{sym}: no daily prices in {folder} and nothing downloaded: stopping')
+            print(f'{sym}: nothing downloaded, the existing file is used')
+            continue
         df = pd.concat(parts).dropna()
         df = df[(df[['open', 'high', 'low', 'close']] > 0).all(axis=1)].drop_duplicates('time').sort_values('time')
         df.to_csv(path, index=False)

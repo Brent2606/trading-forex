@@ -4,7 +4,7 @@
 # Data: mt5/NeonfxExportMarkets.mq5 -> mkt_raw/ -> icm_import_markets.py -> mkt/ (all checks passed).
 cd /opt/neonfx-research
 export SPREADS=/work/mkt/spreads.json CPU_SHARES=512 MARKETS=1 BOOKS=/work/mkt/books
-py() { name=$1; shift; docker run --rm --name "neonfx-research-$name" --cpus 1 --cpu-shares 512 -e SPREADS -e MARKETS -e SPREAD_MULT -e MIN_YEARS -v /opt/neonfx-research:/work -w /work neonfx-research sh -c "python -u $*; echo ==DONE" > "$name.log" 2>&1; }
+py() { name=$1; shift; docker run --rm --name "neonfx-research-$name" --network none --cpus 1 --cpu-shares 512 -e SPREADS -e MARKETS -e SPREAD_MULT -e MIN_YEARS -v /opt/neonfx-research:/work -w /work neonfx-research sh -c "python -u $* && echo ==DONE" > "$name.log" 2>&1; }
 v() { name=$1; shift; env "$@" LABEL="$name" ./run.sh "$name" ml_lab.py "mkt/hourly mkt/daily"; }
 rm -rf mkt/books
 # Step 1: the cost of a trade as a share of the hourly move, next to currencies.
