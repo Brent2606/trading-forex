@@ -15,7 +15,8 @@ The research lab: runs experiments around the clock next to the bot, in two lane
 - A script ends with a line "RESULT {json}" (verdict, headline, numbers). The runner keeps it in
   results.json and moves the job file to done/.
 - Every night it files the newest hourly bars of the bot's own broker feed in live/hourly/, read
-  from the bot's API on this machine: prices no model in this folder has seen.
+  from the bot's API on this machine: prices no model in this folder has seen. It stops asking at
+  the start of the final test (cutoff.py), and no experiment has a network.
 - After every step it writes the journal the terminal shows to the bot's data folder:
   journal.json (the tests done by hand), results.json (what the queue finished), what is running
   and what waits.
@@ -31,6 +32,8 @@ import subprocess
 import time
 import urllib.request
 from datetime import datetime, timezone
+
+from cutoff import prices_closed
 
 BASE = os.environ.get('RESEARCH_DIR', '/opt/neonfx-research')
 BOT_DATA = os.environ.get('BOT_DATA', '/opt/neonfx/data')
@@ -119,9 +122,9 @@ def publish(running=None, archive=None):
 
 
 def container(name, command, log_path, env=None, append=False):
-    """Starts one experiment in the research image, at low priority; returns the running process."""
+    """Starts one experiment in the research image, at low priority and without a network; returns the running process."""
     subprocess.run(['docker', 'rm', '-f', name], capture_output=True)
-    cmd = ['docker', 'run', '--rm', '--name', name, '--cpus', LANE_CPUS, '--cpu-shares', '256', '--memory', LANE_MEMORY]
+    cmd = ['docker', 'run', '--rm', '--name', name, '--network', 'none', '--cpus', LANE_CPUS, '--cpu-shares', '256', '--memory', LANE_MEMORY]
     for k, v in (env or {}).items():
         cmd += ['-e', f'{k}={v}']
     cmd += ['-v', f'{BASE}:/work', '-w', '/work', IMAGE, 'sh', '-c', command]
@@ -219,6 +222,8 @@ def refine_summary(state_file):
 
 def archive_bars():
     """Files the bot's newest hourly bars (its broker's prices) per pair; returns a summary or None."""
+    if prices_closed():
+        return None          # from here on they belong to the final test: not even asked for
     try:
         with open(os.path.join(BOT_DATA, 'neonfx-token.txt')) as f:
             token = f.read().strip()
@@ -227,8 +232,8 @@ def archive_bars():
             dump = json.load(r)
     except (OSError, ValueError):
         return None
-    if not dump.get('real'):
-        return None          # simulated prices are not worth keeping
+    if prices_closed() or not dump.get('real'):
+        return None          # an answer that came in too late; simulated prices are not worth keeping
     folder = os.path.join(BASE, 'live', 'hourly')
     os.makedirs(folder, exist_ok=True)
     total, first, last = 0, None, None

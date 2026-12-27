@@ -22,6 +22,7 @@ import numpy as np
 import pandas as pd
 
 from common import PAIRS
+from cutoff import prices_closed
 
 warnings.filterwarnings('ignore', category=DeprecationWarning)
 
@@ -102,6 +103,8 @@ def commission_pips(pair, last):
 
 
 def main(src, dst, yahoo=None):
+    if prices_closed():
+        sys.exit("The lab's final test is running: no new prices in this folder until its outcome is on record (README.md).")
     info, meta = read_meta(src)
     print(f"Broker {info.get('company')} · server {info.get('server')} · account {info.get('account')} · "
           f"server minus UTC now {int(info.get('server_minus_utc_seconds', 0)) / 3600:+.1f} h")

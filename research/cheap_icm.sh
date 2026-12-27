@@ -14,5 +14,5 @@ for seed in 7 11 23; do
 done
 v cheap_m1_stress HORIZON=24 FLAT_HOUR=23 SEED=7 SPREAD_MULT=2 $SET
 v cheap_m2_stress EXIT=time HORIZON=4 SEED=7 SPREAD_MULT=2 $SET
-docker run --rm --cpus 1 --cpu-shares 512 -e BAR_T=2.5 -e BUCKETS=10,5 -v /opt/neonfx-research:/work -w /work neonfx-research python -W ignore markets_verdict.py mkt/books_cheap 2017 > cheap_verdict.log 2>&1
+docker run --rm --network none --cpus 1 --cpu-shares 512 -e BAR_T=2.5 -e BUCKETS=10,5 -v /opt/neonfx-research:/work -w /work neonfx-research python -W ignore markets_verdict.py mkt/books_cheap 2017 > cheap_verdict.log 2>&1
 echo ALLDONE > cheap_icm.done

@@ -563,11 +563,30 @@ From here on experiments run from a queue on the server, around the clock, one a
 (`runner.py`, a systemd service). A job is a small file in `queue/` naming a script whose plan
 and bar are already in this README; the runner starts it next to the bot, keeps the log, and
 writes the outcome to the journal the terminal shows (`journal.json` plus what finished since).
-Every night it also files the newest hourly bars of the bot's own broker feed in `live/`, so
+Every night until T (below) it also files the newest hourly bars of the bot's own broker feed in `live/`, so
 that later tests can be judged on prices no model here has seen.
 
 Two tests were queued first. Both are well-documented effects rather than searches, and both
 have their rules, costs and bar fixed here, before any run.
+
+### The final test's prices (rule fixed before T)
+
+The final test of the lab (`docs/holdout-fase1.md`) is judged on prices that nobody has used. Its
+moment T is Friday 15 January 2027 17:00 New York (22:00 UTC, `cutoff.py`); its first scored week
+starts on 31 January, and the two weeks of rest before that are protected too. From T until the
+outcome of that test is on record, no new price reaches this folder:
+
+- `runner.py` no longer asks the bot for prices, so `live/` stops growing. The final test does not
+  need it: it takes its prices from the broker after its window has ended.
+- The daily download (`fetch_daily`) leaves its files as they are, and both imports of a broker
+  export stop at once.
+- Experiments have no network, already before T. A script that wants to refresh a file (daily prices,
+  interest rates, inflation) says so and uses the file it has.
+- A program cannot stop a person: nobody, no AI agent either, copies prices from T on into this folder
+  (a broker export, the bot's history, a download), starts a research container with a network, or works
+  out how a rule is doing on them.
+- What this file plans on newer prices waits until that outcome is on record: the paper test forward in
+  time on a new export, and a candidate of the search that has to hold on prices that did not exist yet.
 
 ### Trend following across all markets (`trend_all.py`; plan written down before the run)
 
@@ -1035,36 +1054,39 @@ when a model ranks better than any honest daily model can.
 
 ```sh
 # on the server, next to the bot
+# No network in any of these. From T on they run on the files that are here: no new export, no copy and no
+# import (the lines marked "before T only"), until the outcome of the final test ("The final test's prices" above).
 cd /opt/neonfx-research
 ./run.sh trend   trend_daily.py daily     # writes trend.log
-./run.sh ml      ml_hourly.py   hourly    # hourly CSVs as written by scripts/fetch-history.mjs
+./run.sh ml      ml_hourly.py   hourly    # hourly CSVs as written by scripts/fetch-history.mjs; copied here before T only
 ./run.sh signal  ml_signal.py   hourly
 ./run.sh mldaily ml_daily.py    daily
 ./variants.sh; ./variants2.sh             # the learning model on Yahoo data, several time scales
 
-# broker data: run mt5/NeonfxExport.mq5 in MetaTrader 5, copy MQL5/Files/neonfx/* to icm_raw/
-docker run --rm -v /opt/neonfx-research:/work -w /work neonfx-research python icm_import.py icm_raw icm hourly
+# broker data, before T only: run mt5/NeonfxExport.mq5 in MetaTrader 5, copy MQL5/Files/neonfx/* to icm_raw/
+docker run --rm --network none -v /opt/neonfx-research:/work -w /work neonfx-research python icm_import.py icm_raw icm hourly
 ./variants_icm.sh                         # the pre-registered tests
 ./check_icm.sh; ./check2_icm.sh           # where the hourly result comes from; away from the rollover
-docker run --rm -v /opt/neonfx-research:/work -w /work neonfx-research python carry_daily.py icm/daily rates icm_raw/meta.csv
-docker run --rm -v /opt/neonfx-research:/work -w /work neonfx-research python fx_styles.py icm/daily rates icm_raw/meta.csv
-docker run --rm -e SPREADS=/work/icm/spreads.json -v /opt/neonfx-research:/work -w /work neonfx-research python clock_effects.py icm/hourly rates icm_raw/meta.csv
+docker run --rm --network none -v /opt/neonfx-research:/work -w /work neonfx-research python carry_daily.py icm/daily rates icm_raw/meta.csv
+docker run --rm --network none -v /opt/neonfx-research:/work -w /work neonfx-research python fx_styles.py icm/daily rates icm_raw/meta.csv
+docker run --rm --network none -e SPREADS=/work/icm/spreads.json -v /opt/neonfx-research:/work -w /work neonfx-research python clock_effects.py icm/hourly rates icm_raw/meta.csv
 ./stack_icm.sh                            # the learning model with clock features, intraday with a fixed holding time
 ./fx_matched.sh                           # direction or cheap moments? the same runs with two more yardsticks
 ./fx_books.sh                             # three seeds with every trade written down, then:
-docker run --rm -v /opt/neonfx-research:/work -w /work neonfx-research python whatif_costs.py fxbooks icm/spreads.json
+docker run --rm --network none -v /opt/neonfx-research:/work -w /work neonfx-research python whatif_costs.py fxbooks icm/spreads.json
 
-# gold, oil and stock indices: run mt5/NeonfxExportMarkets.mq5 in MetaTrader 5, copy MQL5/Files/neonfx_markets/* to mkt_raw/
+# gold, oil and stock indices, before T only: run mt5/NeonfxExportMarkets.mq5 in MetaTrader 5, copy MQL5/Files/neonfx_markets/* to mkt_raw/
 # (mt5/NeonfxSpreads.mq5 measures the spread of named markets again when their ticks came too late)
-docker run --rm -v /opt/neonfx-research:/work -w /work neonfx-research python icm_import_markets.py mkt_raw mkt
+docker run --rm --network none -v /opt/neonfx-research:/work -w /work neonfx-research python icm_import_markets.py mkt_raw mkt
 ./markets_icm.sh                          # costs against the hourly move, the pattern rules, the learning model, the verdict
 
 # the COT report: cot/ holds one CSV per currency from the CFTC's public data service (legacy report, futures only)
-docker run --rm -v /opt/neonfx-research:/work -w /work neonfx-research python cot.py --selftest
-docker run --rm -v /opt/neonfx-research:/work -w /work neonfx-research python cot.py cot icm/daily icm/spreads.json icm_raw/meta.csv daily rates
+docker run --rm --network none -v /opt/neonfx-research:/work -w /work neonfx-research python cot.py --selftest
+docker run --rm --network none -v /opt/neonfx-research:/work -w /work neonfx-research python cot.py cot icm/daily icm/spreads.json icm_raw/meta.csv daily rates
 
 # the lab's best rules on older years: bundle labcheck.ts in the repository (vite, ssr build, noExternal: true), then
+# only with files that end before T: the weekly download keeps adding to the bot's own data/history
 node labcheck.mjs check labcheck_rules.json <the lab's former price files>
 node labcheck.mjs run labcheck_rules.json icm/hourly labcheck_out
-docker run --rm -v /opt/neonfx-research:/work -w /work neonfx-research python labcheck.py labcheck_rules.json labcheck_out icm/spreads.json rates
+docker run --rm --network none -v /opt/neonfx-research:/work -w /work neonfx-research python labcheck.py labcheck_rules.json labcheck_out icm/spreads.json rates
 ```

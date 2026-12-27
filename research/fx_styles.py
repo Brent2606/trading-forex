@@ -42,16 +42,22 @@ FILTER = '1. smaller when the basket gets rough'
 
 
 def load_cpi(folder):
-    """Consumer price index per currency area, monthly (Bank for International Settlements)."""
+    """Consumer price index per currency area, monthly (Bank for International Settlements); an older file is used when the download fails."""
     path = os.path.join(folder, 'consumer_prices.csv')
     if not (os.path.exists(path) and time.time() - os.path.getmtime(path) < 30 * 86400 and os.path.getsize(path) > 10_000):
         req = urllib.request.Request(CPI_URL, headers={'user-agent': 'neonfx-research'})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            body = r.read().decode('utf-8', 'replace')
-        if not body.startswith('FREQ,REF_AREA'):
-            raise SystemExit('The price-index download is not the expected data file: stopping')
-        with open(path, 'w') as f:
-            f.write(body)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                body = r.read().decode('utf-8', 'replace')
+        except OSError as e:
+            if not os.path.exists(path):
+                raise
+            print(f'consumer prices: {e}; the existing file is used')
+        else:
+            if not body.startswith('FREQ,REF_AREA'):
+                raise SystemExit('The price-index download is not the expected data file: stopping')
+            with open(path, 'w') as f:
+                f.write(body)
     df = pd.read_csv(path, usecols=['REF_AREA', 'TIME_PERIOD', 'OBS_VALUE'])
     df['OBS_VALUE'] = pd.to_numeric(df['OBS_VALUE'], errors='coerce')
     df['t'] = pd.to_datetime(df['TIME_PERIOD'] + '-01', utc=True)
