@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { BtTrade } from '../src/core/backtest';
 import * as backtest from '../src/core/backtest';
 import type { Candle } from '../src/core/candles';
+import type { Genome } from '../src/core/genome';
 import { HOUR, isFxOpen } from '../src/core/time';
 import { cell } from '../src/generate/report';
 import { genomeFingerprint } from '../src/memory/fingerprint';
@@ -12,7 +13,8 @@ import type { CorrectionRecord, MemoryRecord, ResultRecord } from '../src/memory
 import { runPair } from '../scripts/holdout/backtest';
 import { scheduledClosures, TEST_COSTS } from '../scripts/holdout/protocol';
 import { checkPeriod, coverage, parsePrices, periodOf } from '../scripts/cycle/input';
-import { chooseVariant, equityInRange, FALLBACK_TEXT, planProblem, resultRecord, runCycle, tradeCosts, type CycleResult } from '../scripts/cycle/run';
+import { fixed, renderDiagnosis } from '../src/diagnosis/report';
+import { chooseVariant, equityInRange, FALLBACK_TEXT, planProblem, resultRecord, runCycle, tradeCosts, type CycleResult, type CycleTrade } from '../scripts/cycle/run';
 import { renderCycle } from '../scripts/cycle/report';
 import { candles, donchian, hashOf, marketHours, memoryOf, pair, planMemory, prices, strategyRecord, testRecord, utc } from './cycleFixtures';
 
@@ -208,9 +210,9 @@ describe('cycle run: input refusals in order', () => {
 });
 
 /** The sawtooth: opens at 1 + 0.00005 × (i mod 20) and closes 0.00005 higher; from bar `from` on everything moves by `shift`. */
-function sawtooth(times: readonly number[], shift = 0, from = Infinity): Candle[] {
+function sawtooth(times: readonly number[], shift = 0, from = Infinity, offset = 0): Candle[] {
   return times.map((t, i) => {
-    const o = 1 + 0.00005 * (i % 20) + (i >= from ? shift : 0);
+    const o = 1 + 0.00005 * ((i + offset) % 20) + (i >= from ? shift : 0);
     return { t, o: round(o), h: round(o + 0.00005), l: round(o), c: round(o + 0.00005), v: 1 };
   });
 }
@@ -266,12 +268,17 @@ describe('cycle run: the account and every trade', () => {
     expect(tradeCosts(t, { nights: 0, financing: 0, net: 0, r: -1000 }, BARS, PAIR)).not.toBeNull();
     expect(tradeCosts(t, { nights: 0, financing: -0.5, net: 0, r: -1000 }, BARS, PAIR)).toBeNull();
     expect(tradeCosts(t, { nights: 0, financing: 0, net: 0, r: -999.7 }, BARS, PAIR)).not.toBeNull();
-    // 999.7 R after and 1000.2 R before is refused; 999.9 R before is accepted.
-    const big = tradeCosts(t, { nights: 0, financing: 0.5 - 0.00047, net: 0, r: 999.7 }, BARS, PAIR);
-    expect(big).toBeNull();
-    const fine = tradeCosts(t, { nights: 0, financing: 0.2 - 0.00047, net: 0, r: 999.7 }, BARS, PAIR)!;
-    expect(fine.before).toBeLessThanOrEqual(1_000_000_000n);
-    expect(Number(fine.before)).toBeCloseTo(999.9e6, -3);
+    // Spread 2 pips × 4 at the rollover = 800 micro-R and commission 70 micro-R: before = after + 870 micro-R + swap.
+    const at = (r: number, financing: number) => tradeCosts(t, { nights: 0, financing, net: 0, r }, BARS, PAIR);
+    expect([at(999.7, 0)!.spread, at(999.7, 0)!.commission, at(999.7, 0)!.before]).toEqual([800n, 70n, 999_700_870n]);
+    // 999.7 R after and exactly 1000.2 R before is refused; exactly 999.9 R before is accepted.
+    expect(at(999.7, 0.49913)).toBeNull();
+    expect(at(999.7, 0.19913)!.before).toBe(999_900_000n);
+    // The inclusive bounds of ±1,000,000,000 micro-R before costs, and one micro-R beyond each.
+    expect(at(999.7, 0.29913)!.before).toBe(1_000_000_000n);
+    expect(at(999.7, 0.299131)).toBeNull();
+    expect(at(-999.7, -0.30087)!.before).toBe(-1_000_000_000n);
+    expect(at(-999.7, -0.300871)).toBeNull();
   });
 
   it('keeps the trades of a rule that loses for six years', () => {
@@ -290,6 +297,44 @@ describe('cycle run: the account and every trade', () => {
   it('refuses an account that falls out of range on a sustained 30-pip spread loss', () => {
     const bytes = prices([pair('EURUSD', sawtooth(HOURS), { spreadPips: 30 })]);
     expect(runCycle(planMemory([donchian(5)], { sha: hashOf(bytes) }), 't-cycle', bytes)).toEqual({ ok: false, code: 'account-out-of-range' });
+  });
+
+  it('judges the engine equity itself, not a balance rebuilt from the net of the trades', () => {
+    const spy = vi.mocked(backtest.runBacktest);
+    spy.mockClear();
+    const bytes = prices([pair('EURUSD', sawtooth(HOURS, 0, Infinity, 5), { spreadPips: 30 })]);
+    expect(runCycle(planMemory([donchian(5)], { sha: hashOf(bytes) }), 't-cycle', bytes)).toEqual({ ok: false, code: 'account-out-of-range' });
+    expect(spy.mock.calls.length).toBe(1);
+    const res = spy.mock.results[0].value as backtest.BacktestResult;
+    // A balance rebuilt from 1e100 and the net of every trade stays in range; the engine's equity does not.
+    let balance = 1e100;
+    const rebuilt = res.trades.map((t) => (balance += t.net));
+    expect(rebuilt.length).toBeGreaterThan(1000);
+    expect(equityInRange(rebuilt)).toBe(true);
+    expect(Math.min(...res.equity)).toBeLessThan(1e20);
+  });
+
+  it('stops at the first runtime failure in variant order, then pair order, before running anything after it', () => {
+    const spy = vi.mocked(backtest.runBacktest);
+    const plain = prices([pair('EURUSD', sawtooth(HOURS), { spreadPips: 0.6 })]);
+    const base = ok(runCycle(planMemory([donchian(5)], { sha: hashOf(plain) }), 't-cycle', plain));
+    const held = base.selection[0].trades.find((t) => t.side === 'buy' && t.exitT > t.entryT + HOUR)!;
+    const gain = pair('EURUSD', sawtooth(HOURS, 0.2, HOURS.indexOf(held.exitT)), { spreadPips: 0.6 });
+    const loss = pair('GBPUSD', sawtooth(HOURS, 0, Infinity, 5), { spreadPips: 30 });
+    const run = (pairs: ReturnType<typeof pair>[], genomes = [donchian(5)]) => {
+      const bytes = prices(pairs);
+      spy.mockClear();
+      const r = runCycle(planMemory(genomes, { sha: hashOf(bytes) }), 't-cycle', bytes);
+      return [r.ok ? 'ok' : r.code, spy.mock.calls.map(([cfg]) => [cfg.spreadPips, cfg.params])];
+    };
+    expect(run([gain])).toEqual(['trade-without-r', [[0.6, { period: 5 }]]]);
+    expect(run([loss])).toEqual(['account-out-of-range', [[30, { period: 5 }]]]);
+    expect(run([gain, loss])).toEqual(['trade-without-r', [[0.6, { period: 5 }]]]);
+    expect(run([loss, gain])).toEqual(['account-out-of-range', [[30, { period: 5 }]]]);
+    // With two variants the smallest ID runs first, whatever the plan order, and nothing runs after its failure.
+    const two = [donchian(5), donchian(8)];
+    const first = [...two].sort((a, b) => (genomeFingerprint(a) < genomeFingerprint(b) ? -1 : 1))[0];
+    for (const genomes of [two, [...two].reverse()]) expect(run([loss, gain], genomes)).toEqual(['account-out-of-range', [[30, first.params]]]);
   });
 
   it('refuses a gap loss of 200..1000 R and below -1000 R on the account, and a gain over 1000 R as a trade without r', () => {
@@ -315,12 +360,38 @@ describe('cycle run: selection sees no later price', () => {
     ['GBPUSD', 1.5, 32],
     ['EURGBP', 0.87, 33],
   ] as const;
-  const input = (later: number) =>
-    prices(symbols.map(([s, start, seed]) => pair(s, candles(HOURS, { seed, start, reseedAt: { t: SPLIT, seed: seed * 100 + later } }), { spreadPips: s === 'EURGBP' ? 1.2 : 0.9 })));
-  const A = input(1);
-  const B = input(2);
+  /** From the split on a new path, every o, h, l and c then scaled by f; the bars before the split stay as they are. */
+  const later = (bars: Candle[], f: number) => bars.map((c) => (c.t < SPLIT ? c : { ...c, o: round(c.o * f), h: round(c.h * f), l: round(c.l * f), c: round(c.c * f) }));
+  const input = (seedLater: number, f: number) =>
+    prices(symbols.map(([s, start, seed]) => pair(s, later(candles(HOURS, { seed, start, reseedAt: { t: SPLIT, seed: seed * 100 + seedLater } }), f), { spreadPips: s === 'EURGBP' ? 1.2 : 0.9 })));
+  const A = input(1, 0.99);
+  const B = input(2, 1.01);
   const runA = ok(runCycle(planMemory(G, { sha: hashOf(A) }), 't-cycle', A));
   const runB = ok(runCycle(planMemory(G, { sha: hashOf(B) }), 't-cycle', B));
+
+  /** The rule a backtest ran, and the rule of a genome. */
+  const ranRule = (c: backtest.BacktestConfig) => [c.strategy.id, c.params, c.slAtr, c.tpAtr, c.exitOnOpposite];
+  const ruleOf = (g: Genome) => [g.strategy, g.params, g.slAtr, g.tpAtr, g.exitOnOpposite];
+
+  /** The whole-period run of a genome on every pair of A, independently: its test trades and the trades across the split. */
+  const wholeRun = (g: Genome) => {
+    const p = parsePrices(A);
+    if (!p.ok) throw new Error('fixture');
+    const per = checkPeriod(p.input, periodOf('2010-01-01', '2011-01-01', '2011-12-31'));
+    if (!per.ok) throw new Error('fixture');
+    const test: unknown[][] = [];
+    let across = 0;
+    p.input.pairs.forEach((q, k) => {
+      const meta = { symbol: q.symbol, pip: q.pip, spreadPips: q.spreadPips, conv: per.conv[k] };
+      const pr = runPair(g, q.candles, meta, { ...TEST_COSTS, startBalance: 1e100 }, { start: utc('2010-01-01') }, 'variabel', q.rates);
+      pr.trades.forEach((t, i) => {
+        const [signalT, exitT] = [q.candles[t.entryIdx - 1].t, q.candles[t.exitIdx].t];
+        if (signalT >= SPLIT) test.push([q.symbol, signalT, exitT, t.reason, BigInt(Math.round(pr.fin[i].r! * 1e6))]);
+        else if (exitT >= SPLIT) across++;
+      });
+    });
+    return { test, across };
+  };
 
   it('gives the same choice and exactly the same selection trades for every variant, EURGBP included', () => {
     expect(hashOf(A)).not.toBe(hashOf(B));
@@ -330,6 +401,11 @@ describe('cycle run: selection sees no later price', () => {
     for (let k = 0; k < 3; k++) {
       const after = (p: typeof pa) => p.input.pairs[k].candles.filter((c) => c.t >= SPLIT);
       expect(after(pa).every((c, i) => c.o !== after(pb)[i].o || c.c !== after(pb)[i].c)).toBe(true);
+      // Every field of every bar from the split on differs, at the same times.
+      const [a, b] = [after(pa), after(pb)];
+      expect(a.length).toBeGreaterThan(6000);
+      expect(b.map((c) => c.t)).toEqual(a.map((c) => c.t));
+      for (const f of ['o', 'h', 'l', 'c'] as const) expect(a.filter((c, i) => c[f] === b[i][f]).length, `${symbols[k][0]} ${f}`).toBe(0);
       expect(pa.input.pairs[k].candles.filter((c) => c.t < SPLIT)).toEqual(pb.input.pairs[k].candles.filter((c) => c.t < SPLIT));
     }
     expect(runA.chosen).toBe(runB.chosen);
@@ -366,9 +442,30 @@ describe('cycle run: selection sees no later price', () => {
     const again = ok(runCycle(planMemory(G, { sha: hashOf(A) }), 't-cycle', A));
     const full = spy.mock.calls.filter(([cfg]) => cfg.candles[cfg.candles.length - 1].t >= SPLIT);
     expect([spy.mock.calls.length, full.length]).toEqual([3 * 3 + 3, 3]);
+    const gA = G.find((g) => genomeFingerprint(g) === runA.chosen)!;
+    for (const [cfg] of full) expect(ranRule(cfg)).toEqual(ruleOf(gA));
     expect(again).toEqual(runA);
     const reversed = ok(runCycle(planMemory([...G].reverse(), { sha: hashOf(A) }), 't-cycle', A));
     expect(reversed).toEqual(runA);
+  });
+
+  it('runs the eligible winner on the whole period when it is not the smallest ID, and its test trades are those of the whole run', () => {
+    const G3 = [donchian(3), donchian(8), donchian(13)];
+    const spy = vi.mocked(backtest.runBacktest);
+    spy.mockClear();
+    const r3 = ok(runCycle(planMemory(G3, { sha: hashOf(A) }), 't-cycle', A));
+    expect(r3.fallback).toBe(false);
+    expect(r3.chosen).not.toBe(G3.map(genomeFingerprint).sort()[0]);
+    const winner = r3.selection.find((v) => v.id === r3.chosen)!;
+    expect(winner.eligible).toBe(true);
+    for (const v of r3.selection) if (v.id !== r3.chosen) expect(v.t!).toBeLessThan(winner.t!);
+    const g3 = G3.find((g) => genomeFingerprint(g) === r3.chosen)!;
+    const full = spy.mock.calls.filter(([cfg]) => cfg.candles[cfg.candles.length - 1].t >= SPLIT);
+    expect(full.length).toBe(3);
+    for (const [cfg] of full) expect(ranRule(cfg)).toEqual(ruleOf(g3));
+    const whole = wholeRun(g3);
+    expect(r3.testTrades.map((t) => [t.symbol, t.signalT, t.exitT, t.reason, t.after])).toEqual(whole.test);
+    expect(r3.summary.across).toBe(whole.across);
   });
 
   it('writes the note and the record, and refuses an invalid one with result-invalid only', () => {
@@ -382,6 +479,13 @@ describe('cycle run: selection sees no later price', () => {
     );
     expect(runA.note.length).toBeLessThanOrEqual(1000);
     expect(s.exits.sl.count + s.exits.tp.count + s.exits.signal.count + s.exits.end.count).toBe(runA.testTrades.length);
+    // The same note from figures aggregated here from the chosen test trades and an independent whole run.
+    const own = figures(runA.testTrades);
+    const across = wholeRun(G.find((g) => genomeFingerprint(g) === runA.chosen)!).across;
+    expect(runA.note).toBe(
+      `Chosen ${runA.chosen}. Input ${hashOf(A).slice(0, 12)}. Exits: ${own.exits.map(([e, n, sum]) => `${e} ${n} ${sum} R`).join(', ')}. ` +
+        `Mean costs: spread ${own.means[0]} R, commission ${own.means[1]} R, swap ${own.means[2]} R. Losers that won before costs: ${own.losers}. Across the split: ${across}.`,
+    );
     const m = planMemory(G, { sha: hashOf(A) });
     const rec = resultRecord(m, runA, 'r-cycle', '2020-01-05');
     if (!rec.ok) throw new Error('expected a record');
@@ -400,7 +504,12 @@ describe('cycle run: selection sees no later price', () => {
     expect(text).toContain(`- market: ${cell(market)} (EURUSD, GBPUSD, EURGBP)`);
     expect(text).not.toContain(market);
     expect(text).toContain('Stop slippage is not added back');
-    expect(text.endsWith(renderDiagnosis(r))).toBe(true);
+    const diagnosis = renderDiagnosis(r.analysis);
+    expect(diagnosis.startsWith('# Failure analysis')).toBe(true);
+    expect(text.endsWith(`\n\n${diagnosis}`)).toBe(true);
+    const own = figures(r.testTrades);
+    for (const [e, n, sum] of own.exits) expect(text).toContain(`| ${e} | ${n} | ${sum} |`);
+    for (const [k, name] of ['spread', 'commission', 'swap'].entries()) expect(text).toContain(`| ${name} | ${own.means[k]} |`);
     for (const v of r.selection) expect(text).toContain(`| ${v.id} | ${v.count} |`);
     for (const id of r.selection.map((v) => v.id).filter((id) => id !== r.chosen)) expect(text.split(id).length).toBe(2);
     expect(text).not.toContain('invented fixture');
@@ -420,7 +529,18 @@ describe('cycle run: selection sees no later price', () => {
   });
 });
 
-const renderDiagnosis = (r: CycleResult) => renderCycle(r).slice(renderCycle(r).indexOf('# Failure analysis'));
+/** Exit counts and signed sums after costs, mean costs and losers, aggregated here from the trades themselves. */
+function figures(trades: readonly CycleTrade[]) {
+  const r4 = (micro: bigint, n = 1) => fixed(Number(micro) / n / 1e6, 4);
+  const sum = (xs: readonly CycleTrade[], f: (t: CycleTrade) => bigint) => xs.reduce((s, t) => s + f(t), 0n);
+  const exits = (['sl', 'tp', 'signal', 'end'] as const).map((e) => {
+    const xs = trades.filter((t) => t.reason === e);
+    return [e, xs.length, r4(sum(xs, (t) => t.after))] as const;
+  });
+  const parts: ((t: CycleTrade) => bigint)[] = [(t) => t.spread, (t) => t.commission, (t) => t.swap];
+  const means = parts.map((f) => (trades.length === 0 ? '–' : r4(sum(trades, f), trades.length)));
+  return { exits, means, losers: trades.filter((t) => t.after < 0n && t.before > 0n).length };
+}
 
 describe('cycle run: the split and the choice', () => {
   const flat = (spikes: number[]) =>
@@ -470,40 +590,121 @@ describe('cycle run: the split and the choice', () => {
   });
 });
 
+describe('cycle run: equal signal times of different pairs', () => {
+  it('keeps input order for a tie on the chronological half boundary, in both pair orders', () => {
+    // Three spikes in the test part, on both pairs at the same hours: six test trades, the 3rd and 4th tied in time.
+    const spikes = [utc('2011-03-02', 10), utc('2011-06-08', 10), utc('2011-09-07', 10)];
+    const flat = HOURS.map((t): Candle => (spikes.includes(t) ? { t, o: 1, h: 1.001, l: 1, c: 1.001, v: 1 } : { t, o: 1, h: 1, l: 1, c: 1, v: 1 }));
+    const means: number[] = [];
+    for (const order of [['EURUSD', 'GBPUSD'], ['GBPUSD', 'EURUSD']]) {
+      const bytes = prices(order.map((s) => pair(s, flat, { spreadPips: s === 'EURUSD' ? 0.6 : 3 })));
+      const r = ok(runCycle(planMemory([donchian(5)], { sha: hashOf(bytes) }), 't-cycle', bytes));
+      expect(r.pairs).toEqual(order);
+      const tt = r.testTrades;
+      expect(tt.map((t) => t.symbol)).toEqual([order[0], order[0], order[0], order[1], order[1], order[1]]);
+      // Stable chronological order: by signal time, then input pair order.
+      const sorted = [...tt].sort((a, b) => a.signalT - b.signalT || order.indexOf(a.symbol) - order.indexOf(b.symbol));
+      expect(sorted[2].signalT).toBe(sorted[3].signalT);
+      expect(sorted[2].after).not.toBe(sorted[3].after);
+      const late = sorted.slice(3);
+      const expected = Number(late.reduce((s, t) => s + t.after, 0n)) / late.length / 1e6;
+      expect(r.analysis.secondHalfMeanR).toBe(expected);
+      means.push(expected);
+    }
+    expect(means[0]).not.toBe(means[1]);
+  });
+});
+
 describe('cycle run: locked by construction', () => {
   const root = join(__dirname, '..');
-  /** Every module specifier a source imports or re-exports: type-only, multi-line and side-effect forms included. */
-  function specifiers(source: string): string[] {
-    const out: string[] = [];
-    for (const m of source.matchAll(/(?:^|[\n;])\s*(?:import|export)\b(?!\s*\()[^;'"]*?\bfrom\s*(['"])([^'"]+)\1/g)) out.push(m[2]);
-    for (const m of source.matchAll(/(?:^|[\n;])\s*import\s*(['"])([^'"]+)\1/g)) out.push(m[2]);
+  interface Use {
+    spec: string;
+    /** The original names taken, aliases resolved. */
+    names: string[];
+    /** A default, namespace, wildcard or dynamic use: the whole module. */
+    whole: boolean;
+  }
+  /** Every import, re-export, side-effect import and dynamic import or require: type-only, multi-line and both quote styles included. */
+  function uses(source: string): Use[] {
+    const out: Use[] = [];
+    for (const m of source.matchAll(/(?:^|[\n;])\s*(?:import|export)\b(?!\s*\()([^;'"]*?)\bfrom\s*(['"])([^'"]+)\2/g)) {
+      const clause = m[1].replace(/^\s*type\b/, '');
+      const braces = /\{([^}]*)\}/.exec(clause);
+      const names = (braces?.[1] ?? '').split(',').map((n) => n.trim().replace(/^type\s+/, '').split(/\s+as\s+/)[0]).filter((n) => n !== '');
+      out.push({ spec: m[3], names, whole: clause.replace(/\{[^}]*\}/, '').replace(/[\s,]/g, '') !== '' });
+    }
+    for (const m of source.matchAll(/(?:^|[\n;])\s*import\s*(['"])([^'"]+)\1/g)) out.push({ spec: m[2], names: [], whole: false });
+    for (const m of source.matchAll(/\b(?:import|require)\s*\(\s*(['"`])([^'"`]+)\1/g)) out.push({ spec: m[2], names: [], whole: true });
     return out;
   }
-  /** The names a source imports from one module. */
-  const named = (source: string, spec: string) =>
-    [...source.matchAll(/import\s+(?:type\s+)?\{([^}]*)\}\s*from\s*'([^']+)'/g)].filter((m) => m[2] === spec).flatMap((m) => m[1].split(',').map((n) => n.trim().replace(/^type\s+/, '')).filter((n) => n !== ''));
-  const HOLDOUT: Record<string, readonly string[]> = {
+  const specifiers = (source: string) => uses(source).map((u) => u.spec);
+  /** The modules the cycle may use only in part, with the names it may take. */
+  const RESTRICTED: Record<string, readonly string[]> = {
     '../holdout/backtest': ['runPair', 'PairMeta'],
     '../holdout/protocol': ['TEST_COSTS', 'parseJson', 'exactKeys', 'sha256', 'scheduledClosures', 'expectedHour', 'Refusal', 'MAX_PRICE_FILE_BYTES', 'Closure'],
     '../holdout/selection': ['parseBars'],
     '../holdout/decision': ['microR'],
+    '../../src/generate/report': ['cell'],
   };
-  const allowed = (s: string) => /^\.\.\/\.\.\/src\/(core|memory|diagnosis)\/[a-zA-Z]+$/.test(s) || ['../../src/generate/rules', '../../src/generate/report', './input', './run', './report'].includes(s) || Object.hasOwn(HOLDOUT, s);
+  const allowed = (s: string) =>
+    (/^\.\.\/\.\.\/src\/(core|memory|diagnosis)\/[a-zA-Z]+$/.test(s) && !/cli$/i.test(s)) || ['../../src/generate/rules', './input', './run', './report'].includes(s) || Object.hasOwn(RESTRICTED, s);
+  const FORBIDDEN = /node:|\bprocess\b|\bfetch\b|\brequire\b|\bimport\s*\(|getBuiltinModule|globalThis|Math\.random|Date\.now|new Date\b|performance\.now|-cli'/;
+  /** Every boundary a cycle source breaks; empty when it keeps them all. */
+  function problems(source: string): string[] {
+    const out: string[] = [];
+    for (const u of uses(source)) {
+      if (!allowed(u.spec)) out.push(`module ${u.spec}`);
+      const names = RESTRICTED[u.spec];
+      if (names === undefined) continue;
+      if (u.whole) out.push(`whole ${u.spec}`);
+      for (const n of u.names) if (!names.includes(n)) out.push(`${n} from ${u.spec}`);
+    }
+    if (FORBIDDEN.test(source)) out.push('forbidden access');
+    return out;
+  }
 
   it('finds every import form in a sample', () => {
     const sample = "import a from 'a';\nimport type { B } from \"b\";\nimport {\n  c,\n  type D,\n} from 'c';\nimport 'd';\nexport { e } from 'e';\nexport * from 'f';\n";
     expect(specifiers(sample).sort()).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
+    expect(specifiers("const m = await import('../memory/store');\nconst n = require(\"../generate/rules\");\nimport(`../holdout/protocol`);")).toEqual(['../memory/store', '../generate/rules', '../holdout/protocol']);
+  });
+
+  it('refuses CLI modules, whole-module access, names outside the lists and dynamic access in every form', () => {
+    for (const s of ['../../src/memory/cli', '../../src/diagnosis/cli', '../../src/generate/cli', '../holdout/cli', '../../src/core/../memory/cli', '../../src/generate/plans']) expect(allowed(s), s).toBe(false);
+    expect(['../../src/memory/store', '../../src/diagnosis/analyse', '../../src/core/backtest'].every(allowed)).toBe(true);
+    const good = "import { cell } from \"../../src/generate/report\";\nimport type {\n  PairMeta,\n} from '../holdout/backtest';\nexport { microR as m } from '../holdout/decision';\nimport { type Refusal, sha256 as h } from '../holdout/protocol';";
+    expect(problems(good)).toEqual([]);
+    const bad = [
+      "import { runPair, testConfig } from '../holdout/backtest';",
+      'import { sha256, loadPrices } from "../holdout/protocol";',
+      "import type {\n  Refusal,\n  Calendar,\n} from '../holdout/protocol';",
+      "import { parseBars as p, selectRules } from '../holdout/selection';",
+      'import { decide as microR } from "../holdout/decision";',
+      "import * as protocol from '../holdout/protocol';",
+      "import report from '../../src/generate/report';",
+      "import report, { cell } from '../../src/generate/report';",
+      "import { cell, renderPlan } from '../../src/generate/report';",
+      "export { microR, decide } from '../holdout/decision';",
+      "export type { Calendar } from '../holdout/protocol';",
+      "export * from '../holdout/backtest';",
+      "export * as all from '../holdout/backtest';",
+      "import { main } from '../../src/memory/cli';",
+      'import "../../src/diagnosis/cli";',
+      "const p = await import('../holdout/protocol');",
+      "const fs = require('fs');",
+      'const x = globalThis["pro" + "cess"];',
+      "fetch('https://example.invalid');",
+      "import { readFileSync } from 'node:fs';",
+      'const now = Date.now();',
+    ];
+    for (const s of bad) expect(problems(s), s).not.toEqual([]);
   });
 
   for (const file of ['input.ts', 'run.ts', 'report.ts']) {
     it(`scripts/cycle/${file} imports only what it may and reads no file, argument, environment or network`, () => {
       const source = readFileSync(join(root, 'scripts', 'cycle', file), 'utf8');
-      const found = specifiers(source);
-      expect(found.length).toBeGreaterThan(0);
-      for (const s of found) expect(allowed(s), s).toBe(true);
-      for (const [spec, names] of Object.entries(HOLDOUT)) for (const n of named(source, spec)) expect(names).toContain(n);
-      for (const n of named(source, '../../src/generate/report')) expect(n).toBe('cell');
-      expect(source).not.toMatch(/node:|\bprocess\b|\bfetch\b|\brequire\b|\bimport\s*\(|getBuiltinModule|globalThis|Math\.random|Date\.now|new Date\b|performance\.now|-cli'/);
+      expect(specifiers(source).length).toBeGreaterThan(0);
+      expect(problems(source)).toEqual([]);
     });
   }
 
