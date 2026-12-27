@@ -15,6 +15,8 @@ export const MAX_TRIES = 90;
 export const PLAN_MAX_VARIANTS = 8;
 /** How much wider a `wider` plan makes stop and target. */
 export const WIDEN = 1.5;
+/** The last day the learning cycle may use: later periods stay out of reach of every learning-cycle test. */
+export const LAST_CYCLE_DAY = '2018-12-31';
 
 /** The next longer timescale; month and mixed have none. */
 export const NEXT_TIMESCALE: ReadonlyMap<Timescale, Timescale> = new Map<Timescale, Timescale>([

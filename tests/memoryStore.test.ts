@@ -202,6 +202,37 @@ describe('serializeRecord', () => {
     expect(() => serializeRecord(badNote)).toThrow('serializeRecord: not a valid record');
   });
 
+  it('keeps the bytes of a test without a judge and puts a judge last, from shuffled and spaced input', () => {
+    const legacy =
+      '{"kind":"test","id":"test-1","at":"2026-01-10","question":"Is there an edge?","retrospective":false,"plan":"Fixed plan.",' +
+      '"direction":{"info":"price","timescale":"day","market":"EURUSD"},"data":{"synthetic":true,"source":"generated","from":"2025-01-01","to":"2025-12-31","unseen":true},' +
+      '"tries":3,"strategies":["rule-a","rule-b"],"code":null}';
+    const shuffle = (o: Obj): Obj => Object.fromEntries(Object.entries(o).reverse().map(([k, v]) => [k, typeof v === 'object' && v !== null && !Array.isArray(v) ? shuffle(v as Obj) : v]));
+    const spaced = (o: Obj) => JSON.parse(JSON.stringify(shuffle(o), null, 3)) as MemoryRecord;
+    expect(serializeRecord(test('test-1', ['rule-a', 'rule-b']) as unknown as MemoryRecord)).toBe(legacy);
+    expect(serializeRecord(spaced(test('test-1', ['rule-a', 'rule-b'])))).toBe(legacy);
+    const parsedLegacy = parseMemory(file([strategy('rule-a'), strategy('rule-b')]) + legacy + '\n');
+    expect(parsedLegacy.ok && serializeRecord(parsedLegacy.memory.records[2])).toBe(legacy);
+    const judged = {
+      ...test('test-1', ['rule-a', 'rule-b']),
+      data: { synthetic: true, source: 'generated', from: '2016-01-01', to: '2017-12-30', unseen: false },
+      judge: { targetMilliR: 250, testFrom: '2016-12-31', inputSha256: 'c'.repeat(64) },
+    };
+    const line =
+      '{"kind":"test","id":"test-1","at":"2026-01-10","question":"Is there an edge?","retrospective":false,"plan":"Fixed plan.",' +
+      '"direction":{"info":"price","timescale":"day","market":"EURUSD"},"data":{"synthetic":true,"source":"generated","from":"2016-01-01","to":"2017-12-30","unseen":false},' +
+      `"tries":3,"strategies":["rule-a","rule-b"],"code":null,"judge":{"targetMilliR":250,"testFrom":"2016-12-31","inputSha256":"${'c'.repeat(64)}"}}`;
+    expect(serializeRecord(spaced(judged))).toBe(line);
+    const m = build([strategy('rule-a'), strategy('rule-b')]);
+    const checked = checkNext(m, spaced(judged));
+    expect(checked.ok && JSON.stringify(checked.record)).toBe(line);
+    if (!checked.ok) return;
+    const next = withRecord(m, checked.record);
+    expect(next.byId.get('test-1')).toEqual(checked.record);
+    const parsed = parseMemory(file([strategy('rule-a'), strategy('rule-b')]) + line + '\n');
+    expect(parsed.ok && serializeRecord(parsed.memory.records[2])).toBe(line);
+  });
+
   it('round-trips a whole memory through parseMemory', () => {
     const m = build([...BASE, correction('fix-1', 'result-1'), result('result-2', 'test-1', '2026-01-20', 'aborted')]);
     const text = m.records.map((r) => serializeRecord(r) + '\n').join('');

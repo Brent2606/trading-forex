@@ -7,6 +7,7 @@ import { REASONS, type Direction, type Memory, type MemoryError, type MemoryReco
 import {
   ACTIONS,
   ACTIONS_FOR,
+  LAST_CYCLE_DAY,
   MAX_TRIES,
   NEXT_TIMESCALE,
   PLAN_MAX_VARIANTS,
@@ -232,15 +233,16 @@ export function generate(memory: Memory): Generation {
 export type PlanRecords =
   | { ok: true; records: MemoryRecord[] }
   | { ok: false; kind: 'record'; error: MemoryError }
-  | { ok: false; kind: 'data'; rule: 'overlaps-source' | 'not-longer' };
+  | { ok: false; kind: 'data'; rule: 'overlaps-source' | 'not-longer' | 'not-hour' | 'after-limit' };
 
 /**
  * The records that write `plan` down before its run: a strategy record for every new variant, in order, then the
- * test record with the fixed list of variants, its tries counting from then on. Each is checked as the next line of
- * the memory; the data period may not overlap any earlier real test of the same strategy and market, and for
- * more-data it must be longer than the source test's.
+ * test record with the fixed list of variants, its tries counting from then on and its judge (target, split and
+ * input hash) committed. Each is checked as the next line of the memory; the data period may not overlap any earlier
+ * real test of the same strategy and market, and for more-data it must be longer than the source test's. Only an
+ * hourly plan whose data ends on or before LAST_CYCLE_DAY can be written: the learning cycle runs nothing else.
  */
-export function planRecords(memory: Memory, plan: Plan, data: { source: unknown; from: unknown; to: unknown }, at: string): PlanRecords {
+export function planRecords(memory: Memory, plan: Plan, data: { source: unknown; from: unknown; to: unknown; judge: unknown }, at: string): PlanRecords {
   const values: unknown[] = [];
   for (const v of plan.variants) {
     if (!v.isNew) continue;
@@ -258,6 +260,7 @@ export function planRecords(memory: Memory, plan: Plan, data: { source: unknown;
     tries: plan.variants.length,
     strategies: plan.variants.map((v) => v.id),
     code: null,
+    judge: data.judge,
   });
   let local = memory;
   const records: MemoryRecord[] = [];
@@ -275,5 +278,7 @@ export function planRecords(memory: Memory, plan: Plan, data: { source: unknown;
   if (plan.action === 'more-data' && plan.longerThanDays !== null && days(test.data.to) - days(test.data.from) <= plan.longerThanDays) {
     return { ok: false, kind: 'data', rule: 'not-longer' };
   }
+  if (test.direction.timescale !== 'hour') return { ok: false, kind: 'data', rule: 'not-hour' };
+  if (test.data.to > LAST_CYCLE_DAY) return { ok: false, kind: 'data', rule: 'after-limit' };
   return { ok: true, records };
 }

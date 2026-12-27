@@ -32,7 +32,9 @@ const USAGE = `Usage:
       print the ranked next test plans of a valid research memory file as Markdown
   write MEMORY_FILE PLAN_ID DATA_FILE DATE
       append the records of plan PLAN_ID (its new strategies, then its test) to the memory file; DATA_FILE holds one
-      JSON object {"source", "from", "to"} with the data the test will use, DATE (YYYY-MM-DD) is the date of the records
+      JSON object {"source", "from", "to", "judge"} with the data the test will use and its judge
+      {"targetMilliR", "testFrom", "inputSha256"}, DATE (YYYY-MM-DD) is the date of the records
+Only an hourly plan whose data ends on or before 2018-12-31 can be written.
 Writing a plan counts its tries at once: they count from the moment write appends the plan records, also if the
 test never runs. Running the test remains a separate decision.
 One writer at a time is assumed: never run two write commands, or any other writer, on the same memory file at once.
@@ -42,7 +44,13 @@ Build and run it with:
 `;
 
 const ARITY: Record<string, number> = { show: 1, write: 4 };
-const DATA_KEYS = ['source', 'from', 'to'] as const;
+const DATA_KEYS = ['source', 'from', 'to', 'judge'] as const;
+const DATA_RULES = {
+  'overlaps-source': 'the data overlaps the data of an earlier test of this strategy and market\n',
+  'not-longer': 'the data period is not longer than that of the source test\n',
+  'not-hour': 'only a plan on the hour timescale can be written\n',
+  'after-limit': 'the data period ends after the last day of the learning cycle\n',
+} as const;
 
 type Read =
   | { ok: true; text: string; fd: number; dev: bigint; ino: bigint; size: bigint }
@@ -224,14 +232,10 @@ export async function main(argv: readonly string[], io: CliIo = {}): Promise<num
     if (!isRecord(value)) return fail('data file: not-object\n');
     if (Reflect.ownKeys(value).some((k) => typeof k !== 'string' || !(DATA_KEYS as readonly string[]).includes(k))) return fail('data file: unknown-field\n');
     for (const key of DATA_KEYS) if (!Object.prototype.hasOwnProperty.call(value, key)) return fail(`data file: missing-field (${key})\n`);
-    const made = planRecords(memory, plan, { source: value.source, from: value.from, to: value.to }, date);
+    const made = planRecords(memory, plan, { source: value.source, from: value.from, to: value.to, judge: value.judge }, date);
     if (!made.ok) {
       if (made.kind === 'record') return fail(errorLine(made.error));
-      return fail(
-        made.rule === 'overlaps-source'
-          ? 'the data overlaps the data of an earlier test of this strategy and market\n'
-          : 'the data period is not longer than that of the source test\n',
-      );
+      return fail(DATA_RULES[made.rule]);
     }
     const bytes = new TextEncoder().encode(made.records.map((r) => serializeRecord(r) + '\n').join(''));
     if (input.size + BigInt(bytes.length) > BigInt(MAX_MEMORY)) return fail(errorLine({ line: 0, code: 'file-too-large' }));

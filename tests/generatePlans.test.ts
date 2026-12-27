@@ -419,7 +419,10 @@ describe('generate plans: ranking', () => {
 describe('generate plans: records', () => {
   const m = memory(WORKED);
   const [wider, longer] = generate(m).plans;
-  const data = { source: 'fixture-source', from: '2016-01-01', to: '2018-12-31' };
+  const JUDGE = { targetMilliR: 100, testFrom: '2017-07-01', inputSha256: 'a'.repeat(64) };
+  const data = { source: 'fixture-source', from: '2016-01-01', to: '2018-12-31', judge: JUDGE };
+  /** A judge whose split leaves at least 365 days on both sides of the given period. */
+  const split = (testFrom: string) => ({ ...JUDGE, testFrom });
 
   it('writes a new strategy, then the test, both checked', () => {
     const before = JSON.stringify(m.records);
@@ -440,6 +443,7 @@ describe('generate plans: records', () => {
           tries: 1,
           strategies: [ID1_WIDE],
           code: null,
+          judge: JUDGE,
         },
       ],
     });
@@ -455,9 +459,33 @@ describe('generate plans: records', () => {
   });
 
   it('reuses an existing strategy', () => {
-    const made = planRecords(m, longer, data, '2021-01-01');
-    expect(made.ok && made.records.map((r) => [r.kind, r.id])).toEqual([['test', LONGER_ID]]);
-    expect(made.ok && made.records[0].kind === 'test' && [made.records[0].strategies, made.records[0].direction.timescale, made.records[0].tries]).toEqual([[ID1], '4-hour', 1]);
+    // An hourly other-period plan reuses the strategy; the 4-hour longer plan is refused since W-16B.
+    const mm = memory([strategy(g1), test('t-ema-hour'), fail('r-ema-hour', 't-ema-hour', 'not-persistent')]);
+    const other = generate(mm).plans[0];
+    const OTHER_ID = planIdOf('t-ema-hour', 'other-period', HOUR);
+    expect([other.action, other.id]).toEqual(['other-period', OTHER_ID]);
+    const made = planRecords(mm, other, data, '2021-01-01');
+    expect(made.ok && made.records.map((r) => [r.kind, r.id])).toEqual([['test', OTHER_ID]]);
+    expect(made.ok && made.records[0].kind === 'test' && [made.records[0].strategies, made.records[0].direction.timescale, made.records[0].tries]).toEqual([[ID1], 'hour', 1]);
+    expect(longer.id).toBe(LONGER_ID);
+    expect(planRecords(m, longer, data, '2021-01-01')).toEqual({ ok: false, kind: 'data', rule: 'not-hour' });
+  });
+
+  it('requires a valid judge, an hourly plan and data up to the last cycle day, leaving the memory as it was', () => {
+    const before = JSON.stringify(m.records);
+    const { judge: _drop, ...noJudge } = data;
+    expect(planRecords(m, wider, noJudge as typeof data, '2021-01-01')).toEqual({ ok: false, kind: 'record', error: { line: 5, code: 'bad-type', field: 'judge' } });
+    expect(planRecords(m, wider, { ...data, judge: null }, '2021-01-01')).toEqual({ ok: false, kind: 'record', error: { line: 5, code: 'bad-type', field: 'judge' } });
+    expect(planRecords(m, wider, { ...data, judge: { ...JUDGE, targetMilliR: 49 } }, '2021-01-01')).toEqual({ ok: false, kind: 'record', error: { line: 5, code: 'bad-value', field: 'judge.targetMilliR' } });
+    expect(planRecords(m, wider, { ...data, judge: { ...JUDGE, extra: 1 } }, '2021-01-01')).toEqual({ ok: false, kind: 'record', error: { line: 5, code: 'unknown-field', field: 'judge' } });
+    expect(planRecords(m, wider, { ...data, judge: split('2016-12-30') }, '2021-01-01')).toEqual({ ok: false, kind: 'record', error: { line: 5, code: 'bad-value', field: 'judge.testFrom' } });
+    // The cutoff: data.to 2018-12-31 is written, 2019-01-01 refused; overlap comes first.
+    expect(planRecords(m, wider, { ...data, to: '2019-01-01' }, '2021-01-01')).toEqual({ ok: false, kind: 'data', rule: 'after-limit' });
+    expect(planRecords(m, wider, { ...data, from: '2015-12-31', to: '2019-01-01' }, '2021-01-01')).toEqual({ ok: false, kind: 'data', rule: 'overlaps-source' });
+    // Not-hour comes before the cutoff, and a record error before both.
+    expect(planRecords(m, longer, { ...data, to: '2019-01-01' }, '2021-01-01')).toEqual({ ok: false, kind: 'data', rule: 'not-hour' });
+    expect(planRecords(m, longer, { ...data, to: '2019-01-01', judge: null }, '2021-01-01')).toEqual({ ok: false, kind: 'record', error: { line: 4, code: 'bad-type', field: 'judge' } });
+    expect(JSON.stringify(m.records)).toBe(before);
   });
 
   it('refuses a date before a reused strategy and a source of the wrong type', () => {
@@ -470,10 +498,10 @@ describe('generate plans: records', () => {
   it('refuses inclusive overlap and accepts the adjacent day', () => {
     const overlaps = { ok: false, kind: 'data', rule: 'overlaps-source' };
     expect(planRecords(m, wider, { ...data, from: '2015-12-31' }, '2021-01-01')).toEqual(overlaps);
-    expect(planRecords(m, wider, { ...data, from: '2005-01-01', to: '2010-01-01' }, '2021-01-01')).toEqual(overlaps);
-    expect(planRecords(m, wider, { ...data, from: '2000-01-01', to: '2020-01-01' }, '2021-01-01')).toEqual(overlaps);
+    expect(planRecords(m, wider, { ...data, from: '2005-01-01', to: '2010-01-01', judge: split('2007-01-01') }, '2021-01-01')).toEqual(overlaps);
+    expect(planRecords(m, wider, { ...data, from: '2000-01-01', to: '2020-01-01', judge: split('2010-01-01') }, '2021-01-01')).toEqual(overlaps);
     expect(planRecords(m, wider, { ...data, from: '2016-01-01' }, '2021-01-01').ok).toBe(true);
-    expect(planRecords(m, wider, { ...data, from: '2005-01-01', to: '2009-12-31' }, '2021-01-01').ok).toBe(true);
+    expect(planRecords(m, wider, { ...data, from: '2005-01-01', to: '2009-12-31', judge: split('2007-01-01') }, '2021-01-01').ok).toBe(true);
   });
 
   it('refuses overlap with a test on another timescale, a withdrawn and an unseen one, not with synthetic or other markets', () => {
@@ -493,11 +521,12 @@ describe('generate plans: records', () => {
   });
 
   it('wants more-data strictly longer than the source period', () => {
-    const mm = memory([strategy(g1), test('t-src', { from: '2010-01-01', to: '2010-12-31' }), fail('r-src', 't-src', 'too-little-evidence')]);
+    // Two years each since W-16B: both parts of a judged test hold at least 365 days.
+    const mm = memory([strategy(g1), test('t-src', { from: '2010-01-01', to: '2011-12-31' }), fail('r-src', 't-src', 'too-little-evidence')]);
     const plan = generate(mm).plans[0];
-    expect([plan.action, plan.longerThanDays]).toEqual(['more-data', 364]);
-    expect(planRecords(mm, plan, { source: 'x', from: '2011-01-01', to: '2011-12-31' }, '2021-01-01')).toEqual({ ok: false, kind: 'data', rule: 'not-longer' });
-    const ok = planRecords(mm, plan, { source: 'x', from: '2012-01-01', to: '2012-12-31' }, '2021-01-01');
+    expect([plan.action, plan.longerThanDays]).toEqual(['more-data', 729]);
+    expect(planRecords(mm, plan, { source: 'x', from: '2012-01-01', to: '2013-12-30', judge: split('2012-12-31') }, '2021-01-01')).toEqual({ ok: false, kind: 'data', rule: 'not-longer' });
+    const ok = planRecords(mm, plan, { source: 'x', from: '2012-01-01', to: '2013-12-31', judge: split('2013-01-01') }, '2021-01-01');
     expect(ok.ok && ok.records.map((r) => r.kind)).toEqual(['test']);
   });
 
@@ -523,7 +552,7 @@ describe('generate plans: records', () => {
     expect([plan.action, plan.source, plan.direction.market, plan.variants.length]).toEqual(['other-period', sourceId, market, 8]);
     expect(plan.region).toContain(`${key(0)} -1.7976931348623157e+308..1.7976931348623157e+308`);
     expect(plan.region.endsWith('slAtr 0.1..7.1, tpAtr 1e+300')).toBe(true);
-    const made = planRecords(mm, plan, { source: 'x', from: '2016-01-01', to: '2016-12-31' }, '2021-01-01');
+    const made = planRecords(mm, plan, { source: 'x', from: '2016-01-01', to: '2017-12-31', judge: split('2017-01-01') }, '2021-01-01');
     expect(made.ok && made.records.length).toBe(1);
     expect(made.ok && made.records[0].kind === 'test' && made.records[0].strategies).toEqual(genomes.map(genomeFingerprint));
   });
@@ -533,7 +562,7 @@ describe('generate plans: records', () => {
     const plan = generate(mm).plans[0];
     expect(plan.planText.length).toBeGreaterThan(4000);
     expect(plan.planText.endsWith(`Judge with tries = 9 (luck bar ${luckBar(9).toFixed(2)}).`)).toBe(true);
-    expect(planRecords(mm, plan, { source: 'x', from: '2016-01-01', to: '2016-12-31' }, '2021-01-01')).toEqual({ ok: false, kind: 'record', error: { line: 11, code: 'bad-value', field: 'plan' } });
+    expect(planRecords(mm, plan, { source: 'x', from: '2016-01-01', to: '2017-12-31', judge: split('2017-01-01') }, '2021-01-01')).toEqual({ ok: false, kind: 'record', error: { line: 11, code: 'bad-value', field: 'plan' } });
   });
 
   it('renders parameters such as constructor as own keys', () => {

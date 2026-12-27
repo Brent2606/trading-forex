@@ -61,6 +61,17 @@ export interface TestRecord {
   tries: number;
   strategies: string[];
   code: string | null;
+  /** The commitment of a learning-cycle run, written before the run: target, split and hash of the price input. */
+  judge?: Judge;
+}
+
+export interface Judge {
+  /** The target mean after costs in thousandths of R, 50..500. */
+  targetMilliR: number;
+  /** The first day of the test part (YYYY-MM-DD); the selection part ends the day before. */
+  testFrom: string;
+  /** SHA-256 of the raw price input, 64 lowercase hexadecimal characters. */
+  inputSha256: string;
 }
 
 export interface MeanAndT {
