@@ -383,6 +383,67 @@ describe('validateGenome', () => {
   });
 });
 
+describe('validateRecord: the judge of a test', () => {
+  const JUDGE = { targetMilliR: 100, testFrom: '2016-12-31', inputSha256: 'b'.repeat(64) };
+  const judged = (): Obj => ({ ...test(), data: { synthetic: false, source: 'invented', from: '2016-01-01', to: '2017-12-30', unseen: false }, judge: { ...JUDGE } });
+  const withJudge = (change: (j: Obj & { [k: string]: any }) => void, o: Partial<Obj> = {}) => edit(judged, (r) => { Object.assign(r, o); change(r.judge); });
+
+  it('accepts a judge as the last key and keeps a test without one free of it', () => {
+    const r = accepted(reversed(judged()));
+    expect(Object.keys(r)).toEqual(['kind', 'id', 'at', 'question', 'retrospective', 'plan', 'direction', 'data', 'tries', 'strategies', 'code', 'judge']);
+    expect(Object.keys(r.judge)).toEqual(['targetMilliR', 'testFrom', 'inputSha256']);
+    expect(r.judge).toEqual(JUDGE);
+    expect(Object.prototype.hasOwnProperty.call(accepted(test()), 'judge')).toBe(false);
+  });
+
+  it('wants targetMilliR a whole number 50..500', () => {
+    for (const v of [50, 500, 100]) expect(accepted(withJudge((j) => (j.targetMilliR = v))).judge.targetMilliR).toBe(v);
+    for (const v of [49, 501, 50.5, 0, -100, 1e9]) expect(only(withJudge((j) => (j.targetMilliR = v)))).toEqual({ line: 1, code: 'bad-value', field: 'judge.targetMilliR' });
+    expect(only(withJudge((j) => (j.targetMilliR = '100')))).toEqual({ line: 1, code: 'bad-type', field: 'judge.targetMilliR' });
+  });
+
+  it('wants a real testFrom date and a lowercase 64-character hash', () => {
+    for (const v of ['2017-02-29', '2016-13-01', '2016-12-31T00:00', '1999-12-31']) expect(only(withJudge((j) => (j.testFrom = v)))).toEqual({ line: 1, code: 'bad-value', field: 'judge.testFrom' });
+    expect(only(withJudge((j) => (j.testFrom = 20161231)))).toEqual({ line: 1, code: 'bad-type', field: 'judge.testFrom' });
+    for (const v of ['B'.repeat(64), 'b'.repeat(63), 'b'.repeat(65), 'g'.repeat(64), ` ${'b'.repeat(63)}`]) expect(only(withJudge((j) => (j.inputSha256 = v)))).toEqual({ line: 1, code: 'bad-value', field: 'judge.inputSha256' });
+    expect(only(withJudge((j) => (j.inputSha256 = null)))).toEqual({ line: 1, code: 'bad-type', field: 'judge.inputSha256' });
+  });
+
+  it('refuses missing, unknown and wrongly typed judge keys, first problem first', () => {
+    expect(only(edit(judged, (r) => (r.judge = null)))).toEqual({ line: 1, code: 'bad-type', field: 'judge' });
+    expect(only(edit(judged, (r) => (r.judge = [])))).toEqual({ line: 1, code: 'bad-type', field: 'judge' });
+    expect(only(edit(judged, (r) => (r.judge = undefined)))).toEqual({ line: 1, code: 'bad-type', field: 'judge' });
+    expect(only(withJudge((j) => (j.extra = 1)))).toEqual({ line: 1, code: 'unknown-field', field: 'judge' });
+    expect(only(withJudge((j) => delete j.targetMilliR))).toEqual({ line: 1, code: 'missing-field', field: 'judge.targetMilliR' });
+    expect(only(withJudge((j) => delete j.testFrom))).toEqual({ line: 1, code: 'missing-field', field: 'judge.testFrom' });
+    expect(only(withJudge((j) => delete j.inputSha256))).toEqual({ line: 1, code: 'missing-field', field: 'judge.inputSha256' });
+    // In order: unknown keys, then targetMilliR, testFrom, inputSha256; code before judge, judge before the cross checks.
+    expect(only(withJudge((j) => Object.assign(j, { extra: 1, targetMilliR: 1 })))).toEqual({ line: 1, code: 'unknown-field', field: 'judge' });
+    expect(only(withJudge((j) => Object.assign(j, { targetMilliR: 1, testFrom: 'x', inputSha256: 'x' })))).toEqual({ line: 1, code: 'bad-value', field: 'judge.targetMilliR' });
+    expect(only(withJudge((j) => Object.assign(j, { testFrom: 'x', inputSha256: 'x' })))).toEqual({ line: 1, code: 'bad-value', field: 'judge.testFrom' });
+    expect(only(withJudge((j) => (j.targetMilliR = 1), { code: 'x' }))).toEqual({ line: 1, code: 'bad-value', field: 'code' });
+    expect(only(withJudge((j) => (j.targetMilliR = 1), { plan: null }))).toEqual({ line: 1, code: 'bad-value', field: 'judge.targetMilliR' });
+    expect(only(withJudge((j) => (j.testFrom = '2030-01-01'), { plan: null }))).toEqual({ line: 1, code: 'bad-value', field: 'plan' });
+    expect(only(withJudge((j) => (j.testFrom = '2030-01-01'), { data: { synthetic: false, source: 'x', from: '2017-01-01', to: '2016-01-01', unseen: false } }))).toEqual({ line: 1, code: 'bad-value', field: 'data.to' });
+  });
+
+  it('refuses a judge on a retrospective test before the part lengths', () => {
+    expect(only(withJudge(() => undefined, { retrospective: true }))).toEqual({ line: 1, code: 'bad-value', field: 'judge' });
+    expect(only(withJudge((j) => (j.testFrom = '2030-01-01'), { retrospective: true }))).toEqual({ line: 1, code: 'bad-value', field: 'judge' });
+  });
+
+  it('wants both parts at least 365 whole UTC days: for 2016-01-01 through 2017-12-30 only 2016-12-31 splits', () => {
+    expect(accepted(judged()).judge.testFrom).toBe('2016-12-31');
+    for (const v of ['2016-12-30', '2017-01-01', '2016-01-01', '2017-12-30', '2015-12-31', '2018-06-01']) expect(only(withJudge((j) => (j.testFrom = v)))).toEqual({ line: 1, code: 'bad-value', field: 'judge.testFrom' });
+    // 365 versus 364 days in each part on its own, a leap day included.
+    const period = (from: string, to: string, testFrom: string) => withJudge((j) => (j.testFrom = testFrom), { data: { synthetic: false, source: 'x', from, to, unseen: false } });
+    expect(accepted(period('2015-01-01', '2020-12-31', '2016-01-01')).judge.testFrom).toBe('2016-01-01');
+    expect(only(period('2015-01-02', '2020-12-31', '2016-01-01'))).toEqual({ line: 1, code: 'bad-value', field: 'judge.testFrom' });
+    expect(accepted(period('2010-01-01', '2020-02-29', '2019-03-02')).judge.testFrom).toBe('2019-03-02');
+    expect(only(period('2010-01-01', '2020-02-28', '2019-03-02'))).toEqual({ line: 1, code: 'bad-value', field: 'judge.testFrom' });
+  });
+});
+
 describe('every kind', () => {
   it('has a valid example', () => {
     for (const make of Object.values(MAKERS)) expect(validateRecord(make(), 1).ok).toBe(true);

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { luckBar } from '../src/core/evidence';
 import { validateRecord } from '../src/memory/validate';
-import { analyse, dyadic, parseInput, toResultRecord, type Analysis, type Input, type Segment, type Trade } from '../src/diagnosis/analyse';
+import { analyse, compareT, dyadic, parseInput, toResultRecord, type Analysis, type Input, type Segment, type Trade } from '../src/diagnosis/analyse';
 
 /** Synthetic trades only, at fixed UTC times: nothing here depends on the host clock, timezone or market data. */
 
@@ -749,4 +749,52 @@ describe('diagnosis statistics: trading-week clusters', () => {
       }
     });
   }
+});
+
+describe('compareT: the exact order of t after costs', () => {
+  const tOf = (trades: Trade[], cluster: 'day' | 'week' = 'day') => analyse({ tries: 1, targetR: 1, checksFailed: false, trades }, cluster).testAfter.t;
+  const POS = two(0, 0, 3, 1);
+  const NEG = two(0, 0, -3, -1);
+  const ZERO = two(0, 0, 1, -1);
+  const ONE_DAY = block('test', [{ b: 0, a: 2 }]);
+
+  it('ties equal lists and any scaled copy exactly, and orders a change of one micro-R', () => {
+    expect(compareT(POS, POS)).toBe(0);
+    expect(compareT(POS, two(0, 0, 6, 2))).toBe(0);
+    expect(compareT(NEG, two(0, 0, -0.3, -0.1))).toBe(0);
+    expect(compareT(nudge(POS, LAST, 'rAfter', 1), POS)).toBe(1);
+    expect(compareT(POS, nudge(POS, LAST, 'rAfter', 1))).toBe(-1);
+    expect(compareT(nudge(POS, LAST, 'rAfter', -1), POS)).toBe(-1);
+    expect(tOf(nudge(POS, LAST, 'rAfter', 1))!).toBeGreaterThan(tOf(POS)!);
+  });
+
+  it('orders negative sums by magnitude the other way, and zero between the signs', () => {
+    const worse = two(0, 0, -3, -2);
+    expect(tOf(worse)!).toBeLessThan(tOf(NEG)!);
+    expect([compareT(worse, NEG), compareT(NEG, worse)]).toEqual([-1, 1]);
+    // Raising the lower day of a negative series lowers its spread more than it raises its mean.
+    const raised = nudge(NEG, LAST, 'rAfter', 1);
+    expect(compareT(raised, NEG)).toBe(Math.sign(tOf(raised)! - tOf(NEG)!));
+    expect(tOf(ZERO)).toBe(0);
+    expect([compareT(ZERO, NEG), compareT(ZERO, POS), compareT(ZERO, two(0, 0, 2, -2)), compareT(NEG, POS)]).toEqual([1, -1, 0, -1]);
+  });
+
+  it('ranks a missing t below any computable t, also a negative one, and ties two missing ones', () => {
+    expect(tOf(ONE_DAY)).toBeNull();
+    expect([compareT(ONE_DAY, []), compareT([], []), compareT(ONE_DAY, POS), compareT(NEG, ONE_DAY), compareT(POS, [])]).toEqual([0, 0, -1, 1, 1]);
+    // Every trade equal: Q = 0, no t.
+    expect(compareT(two(0, 0, 1, 1), [])).toBe(0);
+  });
+
+  it('clusters by day by default and by trading week on request', () => {
+    expect([compareT(POS, []), compareT(POS, [], 'day'), compareT(POS, [], 'week')]).toEqual([1, 1, 0]);
+    const weeks = block('test', [{ b: 0, a: 3 }, { b: 0, a: 1 }].flatMap((d) => [d, d, d, d, d, d, d]));
+    expect(compareT(weeks, [], 'week')).toBe(1);
+    expect(compareT(weeks, nudge(weeks, weeks.length - 1, 'rAfter', 1), 'week')).toBe(-1);
+  });
+
+  it('ignores the segment and the value before costs', () => {
+    const relabelled = POS.map((t) => ({ ...t, segment: 'selection' as const, rBefore: 99 }));
+    expect([compareT(relabelled, POS), compareT(POS, relabelled)]).toEqual([0, 0]);
+  });
 });

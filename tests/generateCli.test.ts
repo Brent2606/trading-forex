@@ -173,7 +173,8 @@ const result = (reason: ResultRecord['reasons'][number] = 'signal-below-costs'):
 });
 const text = (records: MemoryRecord[]) => records.map((r) => serializeRecord(r) + '\n').join('');
 const VALID = text([strategy, source(), result()]);
-const DATA = JSON.stringify({ source: `vendor ${MARKER}`, from: '2016-01-01', to: '2018-12-31' });
+const JUDGE = { targetMilliR: 100, testFrom: '2017-07-01', inputSha256: 'a'.repeat(64) };
+const DATA = JSON.stringify({ source: `vendor ${MARKER}`, from: '2016-01-01', to: '2018-12-31', judge: JUDGE });
 const DATE = '2021-01-01';
 
 const showOutput = (memoryText: string) => {
@@ -305,6 +306,7 @@ describe('generate command: write', () => {
     tries: 1,
     strategies: [ID1_WIDE],
     code: null,
+    judge: JUDGE,
   };
 
   it('appends exactly the new strategy and the test, then leaves the direction waiting', async () => {
@@ -324,8 +326,14 @@ describe('generate command: write', () => {
   });
 
   it('writes a reused strategy plan as one record', async () => {
-    const file = put('memory.jsonl', VALID);
-    expect(await run(['write', file, LONGER_ID, put('data.json', DATA), DATE])).toEqual({ code: 0, out: `added ${LONGER_ID} (records: 1)\n`, err: '' });
+    // An hourly other-period plan reuses the strategy: the 4-hour longer plan can no longer be written (W-16B).
+    const memoryText = text([strategy, source(), result('not-persistent')]);
+    const parsed = parseMemory(memoryText);
+    if (!parsed.ok) throw new Error('fixture');
+    const plan = generate(parsed.memory).plans[0];
+    expect(plan.action).toBe('other-period');
+    const file = put('memory.jsonl', memoryText);
+    expect(await run(['write', file, plan.id, put('data.json', DATA), DATE])).toEqual({ code: 0, out: `added ${plan.id} (records: 1)\n`, err: '' });
   });
 
   /** Runs a write that must be refused, and checks that the memory bytes stayed the same. */
@@ -352,6 +360,8 @@ describe('generate command: write', () => {
     await refused({ data: '{}' }, 'data file: missing-field (source)\n');
     await refused({ data: JSON.stringify({ source: 'x', to: '2016-12-31' }) }, 'data file: missing-field (from)\n');
     await refused({ data: JSON.stringify({ source: 'x', from: '2016-01-01' }) }, 'data file: missing-field (to)\n');
+    await refused({ data: JSON.stringify({ source: 'x', from: '2016-01-01', to: '2018-12-31' }) }, 'data file: missing-field (judge)\n');
+    await refused({ data: JSON.stringify({ source: 'x', from: '2016-01-01', to: '2018-12-31', judge: JUDGE, extra: MARKER }) }, 'data file: unknown-field\n');
     await refused({ data: Buffer.from([0x7b, 0xc3, 0x28, 0x7d]) }, 'cannot read the data file\n');
     await refused({ dataPath: path('absent.json') }, 'cannot read the data file\n');
     const dir = path('data-dir');
@@ -368,23 +378,43 @@ describe('generate command: write', () => {
   it('refuses record errors in the memory format', async () => {
     await refused({ date: '2021-13-01' }, 'line 4: bad-value (at)\n');
     await refused({ date: MARKER }, 'line 4: bad-value (at)\n');
-    await refused({ data: JSON.stringify({ source: 7, from: '2016-01-01', to: '2016-12-31' }) }, 'line 5: bad-type (data.source)\n');
-    await refused({ data: JSON.stringify({ source: `${MARKER}\u0000`, from: '2016-01-01', to: '2016-12-31' }) }, 'line 5: bad-value (data.source)\n');
-    await refused({ data: JSON.stringify({ source: 'x', from: '2017-01-01', to: '2016-12-31' }) }, 'line 5: bad-value (data.to)\n');
+    await refused({ data: JSON.stringify({ source: 7, from: '2016-01-01', to: '2016-12-31', judge: JUDGE }) }, 'line 5: bad-type (data.source)\n');
+    await refused({ data: JSON.stringify({ source: `${MARKER}\u0000`, from: '2016-01-01', to: '2016-12-31', judge: JUDGE }) }, 'line 5: bad-value (data.source)\n');
+    await refused({ data: JSON.stringify({ source: 'x', from: '2017-01-01', to: '2016-12-31', judge: JUDGE }) }, 'line 5: bad-value (data.to)\n');
     await refused({ plan: LONGER_ID, date: '2019-12-31' }, 'line 4: bad-value (at)\n');
   });
 
+  it('refuses a missing or invalid judge, a non-hour plan and data after 2018-12-31, in order', async () => {
+    const judged = (judge: unknown, o: Record<string, string> = {}) => JSON.stringify({ source: 'x', from: '2016-01-01', to: '2018-12-31', ...o, judge });
+    await refused({ data: judged(null) }, 'line 5: bad-type (judge)\n');
+    await refused({ data: judged({ ...JUDGE, targetMilliR: 501 }) }, 'line 5: bad-value (judge.targetMilliR)\n');
+    await refused({ data: judged({ ...JUDGE, inputSha256: 'A'.repeat(64) }) }, 'line 5: bad-value (judge.inputSha256)\n');
+    await refused({ data: judged({ targetMilliR: 100, testFrom: '2017-07-01' }) }, 'line 5: missing-field (judge.inputSha256)\n');
+    await refused({ data: judged({ ...JUDGE, testFrom: '2018-01-02' }) }, 'line 5: bad-value (judge.testFrom)\n');
+    const notHour = 'only a plan on the hour timescale can be written\n';
+    const afterLimit = 'the data period ends after the last day of the learning cycle\n';
+    await refused({ plan: LONGER_ID }, notHour);
+    await refused({ plan: LONGER_ID, data: judged(JUDGE, { to: '2019-01-01' }) }, notHour);
+    await refused({ plan: LONGER_ID, data: judged(null) }, 'line 4: bad-type (judge)\n');
+    await refused({ data: judged(JUDGE, { to: '2019-01-01' }) }, afterLimit);
+    await refused({ data: judged(JUDGE, { from: '2015-12-31', to: '2019-01-01' }) }, 'the data overlaps the data of an earlier test of this strategy and market\n');
+    expect(notHour).not.toBe(afterLimit);
+    const file = put('memory.jsonl', VALID);
+    expect(await run(['write', file, WIDER_ID, put('data.json', judged(JUDGE, { to: '2018-12-31' })), DATE])).toMatchObject({ code: 0 });
+  });
+
   it('refuses overlapping and too short periods', async () => {
-    await refused({ data: JSON.stringify({ source: 'x', from: '2015-12-31', to: '2016-12-31' }) }, 'the data overlaps the data of an earlier test of this strategy and market\n');
-    const shortSource = text([strategy, source({ from: '2010-01-01', to: '2010-12-31' }), result('too-little-evidence')]);
+    await refused({ data: JSON.stringify({ source: 'x', from: '2015-12-31', to: '2018-12-31', judge: JUDGE }) }, 'the data overlaps the data of an earlier test of this strategy and market\n');
+    // Two-year periods since W-16B: both parts of a judged test hold at least 365 days.
+    const shortSource = text([strategy, source({ from: '2010-01-01', to: '2011-12-31' }), result('too-little-evidence')]);
     const plan = (() => {
       const parsed = parseMemory(shortSource);
       if (!parsed.ok) throw new Error('fixture');
       return generate(parsed.memory).plans[0].id;
     })();
-    await refused({ memory: shortSource, plan, data: JSON.stringify({ source: 'x', from: '2011-01-01', to: '2011-12-31' }) }, 'the data period is not longer than that of the source test\n');
+    await refused({ memory: shortSource, plan, data: JSON.stringify({ source: 'x', from: '2012-01-01', to: '2013-12-30', judge: { ...JUDGE, testFrom: '2012-12-31' } }) }, 'the data period is not longer than that of the source test\n');
     const file = put('memory.jsonl', shortSource);
-    expect(await run(['write', file, plan, put('data.json', JSON.stringify({ source: 'x', from: '2012-01-01', to: '2012-12-31' })), DATE])).toEqual({ code: 0, out: `added ${plan} (records: 1)\n`, err: '' });
+    expect(await run(['write', file, plan, put('data.json', JSON.stringify({ source: 'x', from: '2012-01-01', to: '2013-12-31', judge: { ...JUDGE, testFrom: '2013-01-01' } })), DATE])).toEqual({ code: 0, out: `added ${plan} (records: 1)\n`, err: '' });
   });
 
   it('refuses a missing, invalid, symlinked, oversized or piped memory without creating or changing it', async () => {

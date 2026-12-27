@@ -7,6 +7,7 @@ import {
   TIMESCALES,
   type CorrectionRecord,
   type ErrorCode,
+  type Judge,
   type MeanAndT,
   type MemoryError,
   type MemoryRecord,
@@ -36,7 +37,7 @@ const MAX_TRIES = 1_000_000_000;
 
 const KEYS = {
   strategy: ['kind', 'id', 'at', 'name', 'family', 'genome'],
-  test: ['kind', 'id', 'at', 'question', 'retrospective', 'plan', 'direction', 'data', 'tries', 'strategies', 'code'],
+  test: ['kind', 'id', 'at', 'question', 'retrospective', 'plan', 'direction', 'data', 'tries', 'strategies', 'code', 'judge'],
   result: ['kind', 'id', 'at', 'test', 'outcome', 'reasons', 'border', 'metrics', 'note'],
   correction: ['kind', 'id', 'at', 'corrects', 'note'],
 } as const;
@@ -45,6 +46,10 @@ const DIRECTION_KEYS = ['info', 'timescale', 'market'] as const;
 const DATA_KEYS = ['synthetic', 'source', 'from', 'to', 'unseen'] as const;
 const METRICS_KEYS = ['trades', 'beforeCosts', 'afterCosts', 'minDetectableR'] as const;
 const MEAN_T_KEYS = ['meanR', 't'] as const;
+const JUDGE_KEYS = ['targetMilliR', 'testFrom', 'inputSha256'] as const;
+const SHA256 = /^[0-9a-f]{64}$/;
+/** The shortest part of a judged test, selection or test, in whole UTC days. */
+const MIN_PART_DAYS = 365;
 const REASON_CODES: readonly string[] = REASONS.map((r) => r.code);
 
 /** Thrown inside a walk to stop at the first problem. */
@@ -183,6 +188,11 @@ function daysInMonth(year: number, month: number): number {
   return [4, 6, 9, 11].includes(month) ? 30 : 31;
 }
 
+/** Whole days since 1970-01-01 of a valid YYYY-MM-DD date, by UTC calendar arithmetic. */
+function dayNumber(date: string): number {
+  return Date.UTC(Number(date.slice(0, 4)), Number(date.slice(5, 7)) - 1, Number(date.slice(8, 10))) / 86_400_000;
+}
+
 function run<T>(fn: () => T): { ok: true; value: T } | { ok: false; errors: MemoryError[] } {
   try {
     return { ok: true, value: fn() };
@@ -233,9 +243,25 @@ function testRecord(w: Walk, o: Record<string, unknown>, id: string, at: string)
   const rawCode = w.get(o, 'code', 'code');
   const code = rawCode === null ? null : w.str(rawCode, 'code');
   if (code !== null && !CODE.test(code)) w.fail('bad-value', 'code');
+  let judge: Judge | undefined;
+  if (Object.prototype.hasOwnProperty.call(o, 'judge')) {
+    const j = w.object(o, 'judge', 'judge', JUDGE_KEYS);
+    const targetMilliR = w.int(w.get(j, 'targetMilliR', 'judge.targetMilliR'), 'judge.targetMilliR', 50, 500);
+    const testFrom = w.date(w.get(j, 'testFrom', 'judge.testFrom'), 'judge.testFrom');
+    const inputSha256 = w.str(w.get(j, 'inputSha256', 'judge.inputSha256'), 'judge.inputSha256');
+    if (!SHA256.test(inputSha256)) w.fail('bad-value', 'judge.inputSha256');
+    judge = { targetMilliR, testFrom, inputSha256 };
+  }
   if (plan === null && !retrospective) w.fail('bad-value', 'plan');
   if (data.to < data.from) w.fail('bad-value', 'data.to');
-  return { kind: 'test', id, at, question, retrospective, plan, direction, data, tries, strategies, code };
+  if (judge !== undefined) {
+    if (retrospective) w.fail('bad-value', 'judge');
+    const split = dayNumber(judge.testFrom);
+    if (split - dayNumber(data.from) < MIN_PART_DAYS || dayNumber(data.to) - split + 1 < MIN_PART_DAYS) w.fail('bad-value', 'judge.testFrom');
+  }
+  const record: TestRecord = { kind: 'test', id, at, question, retrospective, plan, direction, data, tries, strategies, code };
+  if (judge !== undefined) record.judge = judge;
+  return record;
 }
 
 function resultRecord(w: Walk, o: Record<string, unknown>, id: string, at: string): ResultRecord {

@@ -202,6 +202,29 @@ function cmpT(e: Exact, q: bigint, r: bigint): -1 | 0 | 1 {
   return left > right ? 1 : left < right ? -1 : 0;
 }
 
+/**
+ * The exact order of the after-cost t of two trade lists (time and rAfter only; the segment is ignored): -1 when a's t
+ * is lower, 0 when equal, 1 when higher. A list without a computable t ranks below any computable one and ties
+ * another such list. Decided by the sign of S, then by S² n² (G − 1) / (G Q) through BigInt cross products.
+ */
+export function compareT(a: readonly Trade[], b: readonly Trade[], cluster: Cluster = 'day'): -1 | 0 | 1 {
+  const ea = exact(a.map((x) => ({ time: x.time, u: units(x.rAfter) })), cluster);
+  const eb = exact(b.map((x) => ({ time: x.time, u: units(x.rAfter) })), cluster);
+  const okA = computable(ea);
+  const okB = computable(eb);
+  if (!okA || !okB) return okA === okB ? 0 : okA ? 1 : -1;
+  const sa = Math.sign(ea.S);
+  const sb = Math.sign(eb.S);
+  if (sa !== sb) return sa > sb ? 1 : -1;
+  if (sa === 0) return 0;
+  const square = (e: Exact) => BigInt(e.S) * BigInt(e.S) * BigInt(e.n) * BigInt(e.n) * (BigInt(e.G) - 1n);
+  const left = square(ea) * BigInt(eb.G) * eb.Q;
+  const right = square(eb) * BigInt(ea.G) * ea.Q;
+  const magnitude = left > right ? 1 : left < right ? -1 : 0;
+  // 0 - magnitude, never -magnitude: equal negatives give 0, not -0.
+  return (sa > 0 ? magnitude : 0 - magnitude) as -1 | 0 | 1;
+}
+
 /** A positive finite double as exactly q / r with whole q and r (r a power of two when the value has a fraction). */
 export function dyadic(x: number): { q: bigint; r: bigint } {
   const view = new DataView(new ArrayBuffer(8));
