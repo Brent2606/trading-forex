@@ -53,11 +53,23 @@ export function initBacktest(app: App): { onChartChange(): void } {
     const strategy = current();
     const params = defaultParams(strategy);
     for (const inp of paramsEl.querySelectorAll<HTMLInputElement>('input[data-k]')) {
+      const k = inp.dataset.k!;
+      // A blank field means "use the default": Number('') and Number('  ') are 0, not NaN.
+      if (inp.value.trim() === '') {
+        const def = Object.prototype.hasOwnProperty.call(params, k) ? params[k] : undefined;
+        if (typeof def === 'number') inp.value = String(def);
+        continue;
+      }
       const v = Number(inp.value);
-      if (Number.isFinite(v)) params[inp.dataset.k!] = v;
+      if (Number.isFinite(v)) params[k] = v;
     }
     const n = (id: string, fb: number) => {
-      const v = Number($<HTMLInputElement>(id).value);
+      const inp = $<HTMLInputElement>(id);
+      if (inp.value.trim() === '') {
+        inp.value = String(fb);
+        return fb;
+      }
+      const v = Number(inp.value);
       return Number.isFinite(v) && v >= 0 ? v : fb;
     };
     const useCsv = src.value === 'csv' && app.csv !== null;
