@@ -19,6 +19,25 @@ export function tfForBarMs(ms: number): Timeframe {
   return 'D1';
 }
 
+/** Origin of the chart's prices: never guessed from market hours, connectivity or a broker name. */
+type ChartSource = 'local-sim' | 'bot-sim' | 'bot-broker' | 'bot-unknown';
+
+const SOURCE_EN: Record<ChartSource, string> = {
+  'local-sim': 'simulated local prices',
+  'bot-sim': 'simulated prices from the bot',
+  'bot-broker': 'broker prices from the bot',
+  'bot-unknown': 'bot chart prices, origin unknown',
+};
+const SOURCE_NL: Record<ChartSource, string> = {
+  'local-sim': 'gesimuleerde lokale koersen',
+  'bot-sim': 'gesimuleerde koersen van de bot',
+  'bot-broker': 'brokerkoersen van de bot',
+  'bot-unknown': 'grafiekkoersen van de bot, herkomst onbekend',
+};
+
+const RANDOM_WALK =
+  'Simulated prices are a random walk, so no strategy has a real edge here and costs make most of them lose. Import real broker data (CSV) to test an idea for real.';
+
 export function initBacktest(app: App): { onChartChange(): void } {
   const sel = $<HTMLSelectElement>('bt-strategy');
   const src = $<HTMLSelectElement>('bt-source');
@@ -43,9 +62,31 @@ export function initBacktest(app: App): { onChartChange(): void } {
   const btTf = (): Timeframe => (TIMEFRAMES as readonly string[]).includes(tfSel.value) ? (tfSel.value as Timeframe) : 'H1';
   src.addEventListener('change', () => (tfSel.disabled = src.value === 'csv'));
 
-  function describeSource(): string {
-    if (src.value === 'csv' && app.csv) return `${app.csv.name} (${integer(app.csv.candles.length)} bars)`;
-    return `${displaySymbol(app.prefs.symbol)} ${btTf()} (simulated)`;
+  // Served by the bot, the chart may carry broker prices or the bot's simulator: keep the option neutral.
+  // The page translator renders it in Dutch. Without a bot the standalone "(simulated)" label stays.
+  const chartOpt = src.querySelector<HTMLOptionElement>('option[value="chart"]');
+  if (app.bot && chartOpt) chartOpt.textContent = 'Chart pair';
+
+  /** Where the chart's prices come from right now, read from the market's current metadata. */
+  function chartSource(): ChartSource {
+    if (!app.bot) return 'local-sim';
+    const m = app.market;
+    let real: unknown;
+    let label: unknown;
+    try {
+      real = m && typeof m === 'object' && 'real' in m ? m.real : undefined;
+      label = m?.seed?.label;
+    } catch {
+      return 'bot-unknown';
+    }
+    if (real === true) return 'bot-broker';
+    if (real === false && typeof label === 'string' && label.startsWith('SIM · ')) return 'bot-sim';
+    return 'bot-unknown';
+  }
+
+  function describeSource(kind: ChartSource | null, nl: boolean): string {
+    if (kind === null) return `${app.csv!.name} (${integer(app.csv!.candles.length)} bars)`;
+    return `${displaySymbol(app.prefs.symbol)} ${btTf()} (${(nl ? SOURCE_NL : SOURCE_EN)[kind]})`;
   }
 
   $('bt-form').addEventListener('submit', (e) => {
@@ -81,6 +122,7 @@ export function initBacktest(app: App): { onChartChange(): void } {
     let key: string;
     let note = '';
     const nl = getLang() === 'nl';
+    const kind = useCsv ? null : chartSource();
     if (useCsv) {
       const csv = app.csv!;
       candles = csv.candles;
@@ -116,9 +158,9 @@ export function initBacktest(app: App): { onChartChange(): void } {
         quoteToUsd = () => k;
       }
       key = `live:${app.prefs.symbol}:${btTf()}`;
-      note =
-        'Simulated prices are a random walk, so no strategy has a real edge here and costs make most of them lose. Import real broker data (CSV) to test an idea for real. ';
+      if (kind === 'local-sim' || kind === 'bot-sim') note = `${tr(RANDOM_WALK)} `;
     }
+    const source = describeSource(kind, nl);
     if (candles.length < 50) {
       app.toast('Backtest', 'Need at least 50 bars', 'err');
       return;
@@ -167,8 +209,8 @@ export function initBacktest(app: App): { onChartChange(): void } {
     setText(
       $('bt-note'),
       nl
-        ? `${tr(strategy.name)} op ${describeSource()} · ${integer(candles.length)} candles in ${ms.toFixed(0)} ms. ${s.trades < 30 ? `Maar ${s.trades} trades: te weinig om op te vertrouwen. ` : ''}${useCsv ? note : 'Gesimuleerde koersen zijn een random walk, dus geen enkele strategie heeft hier een echte voorsprong en door de kosten verliezen de meeste. Importeer echte broker-data (CSV) om een idee echt te testen. '}Instappen gebeurt op de open van de volgende candle met spread en commissie; stops worden ${LAB_STOP_SLIP_ATR}×ATR voorbij de stopprijs gevuld (slippage) en gaan binnen een candle vóór targets.`
-        : `${strategy.name} on ${describeSource()} · ${integer(candles.length)} bars in ${ms.toFixed(0)} ms. ${lowSample}${note}Entries fill at the next bar's open with spread and commission; stops fill ${LAB_STOP_SLIP_ATR}×ATR past the stop price (slippage) and are assumed hit before targets inside a bar.`,
+        ? `${tr(strategy.name)} op ${source} · ${integer(candles.length)} candles in ${ms.toFixed(0)} ms. ${s.trades < 30 ? `Maar ${s.trades} trades: te weinig om op te vertrouwen. ` : ''}${note}Instappen gebeurt op de open van de volgende candle met spread en commissie; stops worden ${LAB_STOP_SLIP_ATR}×ATR voorbij de stopprijs gevuld (slippage) en gaan binnen een candle vóór targets.`
+        : `${strategy.name} on ${source} · ${integer(candles.length)} bars in ${ms.toFixed(0)} ms. ${lowSample}${note}Entries fill at the next bar's open with spread and commission; stops fill ${LAB_STOP_SLIP_ATR}×ATR past the stop price (slippage) and are assumed hit before targets inside a bar.`,
     );
     const th = getComputedStyle(document.documentElement);
     const up = th.getPropertyValue('--up').trim() || '#00f0b5';
@@ -184,7 +226,7 @@ export function initBacktest(app: App): { onChartChange(): void } {
     if (useCsv && app.chartSource !== 'csv') app.showCsvOnChart();
     if (!useCsv && (app.chartSource !== 'live' || app.prefs.tf !== btTf())) app.select(app.prefs.symbol, btTf());
     app.log(
-      `Backtest ${strategy.name} on ${describeSource()}: ${s.trades} trades, net ${moneySigned(s.net)}, PF ${ratio(s.profitFactor)}, max DD ${pct(r.maxDrawdownPct, 1)}`,
+      `Backtest ${strategy.name} on ${source}: ${s.trades} trades, net ${moneySigned(s.net)}, PF ${ratio(s.profitFactor)}, max DD ${pct(r.maxDrawdownPct, 1)}`,
       s.net >= 0 ? 'ok' : 'warn',
     );
   });
