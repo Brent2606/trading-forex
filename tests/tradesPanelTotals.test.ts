@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ClosedTrade, Position } from '../src/core/account';
+import type { CloseReason, ClosedTrade, Position } from '../src/core/account';
 import { setLang } from '../src/core/i18n';
 import type { App } from '../src/ui/context';
 import { initTrades, type NoteSource } from '../src/ui/tradesPanel';
@@ -446,5 +446,348 @@ describe('Trades panel daily totals stay in sync with floating paper P/L', () =>
     expect(ex.querySelector('#ex-outcome')!.textContent).toContain('-$8.00');
     expect(ui.summary()).toEqual({ text: 'Today: 2 trades · -$6.00', amount: '-$6.00', cls: 'neg' });
     expect(ui.headers()[0].amount).toBe('-$6.00');
+  });
+});
+
+describe('Trades panel keeps the selected trade accurate through partial and final closes', () => {
+  // One synthetic paper position (#1, 10,000 EURUSD units) that closes in two portions. Every
+  // portion keeps the original openTime and positionId but has its own closed-trade id.
+  const OPEN = () => at(10, 9);
+
+  function partial(closeTime: number): ClosedTrade {
+    return { ...closed(11, OPEN(), closeTime, 2), positionId: 1, units: 4_000, exit: 1.1005, pips: 5, reason: 'manual' };
+  }
+  function final(closeTime: number): ClosedTrade {
+    return { ...closed(12, OPEN(), closeTime, -6), positionId: 1, units: 6_000, exit: 1.099, pips: -10, reason: 'sl' };
+  }
+  /** An unrelated position, same opening time, closed after the intended exit. */
+  function other(closeTime: number): ClosedTrade {
+    return closed(13, OPEN(), closeTime, 3);
+  }
+
+  function start() {
+    const positions = [position(1, OPEN())];
+    const history = [closed(5, at(10, 8), at(10, 8, 30), 1)];
+    const ui = setup(positions, history, { 1: 1 });
+    ui.panel.render();
+    ui.panel.select('p1');
+    const ex = ui.els.get('explain-body')!;
+    const panel = ui.els.get('explain')!;
+    const selRows = () => ui.body.querySelectorAll('tr.sel').map((r) => r.getAttribute('data-k'));
+    const text = (sel: string) => ex.querySelector(sel)?.textContent ?? '';
+    return { ui, positions, history, ex, panel, selRows, text };
+  }
+
+  function closePartially(s: ReturnType<typeof start>, closeTime: number): void {
+    s.history.push(partial(closeTime));
+    s.positions[0].units = 6_000;
+    s.positions[0].initialRisk = 30.84;
+    s.ui.panel.render();
+  }
+
+  it('shows the remaining lots and risk of the selected open position after a partial close', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(Y, JUN, 10, 12, 0));
+    const s = start();
+    expect(s.text('.ex-title')).toContain('0.10 lots');
+    expect(s.text('.ex-plan')).toContain('At risk: $51.40');
+
+    closePartially(s, at(10, 10));
+    expect(s.selRows()).toEqual(['p1']);
+    expect(s.panel.hidden).toBe(false);
+    expect(s.text('.ex-title')).toContain('0.06 lots');
+    expect(s.text('.ex-title')).not.toContain('0.10 lots');
+    expect(s.text('.ex-plan')).toContain('At risk: $30.84');
+    expect(s.text('.ex-plan')).not.toContain('$51.40');
+    const zone = s.ui.panel.chart().zone!;
+    expect(zone.t1).toBeNull();
+    expect(zone.exit).toBeNull();
+  });
+
+  it('refreshes the explanation when only the units or only the initial risk change', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(Y, JUN, 10, 12, 0));
+    const s = start();
+    expect(s.text('.ex-title')).toContain('0.10 lots');
+
+    s.positions[0].units = 6_000;
+    s.ui.panel.render();
+    expect(s.text('.ex-title')).toContain('0.06 lots');
+    expect(s.text('.ex-plan')).toContain('At risk: $51.40');
+
+    s.positions[0].initialRisk = 30.84;
+    s.ui.panel.render();
+    expect(s.text('.ex-title')).toContain('0.06 lots');
+    expect(s.text('.ex-plan')).toContain('At risk: $30.84');
+    expect(s.selRows()).toEqual(['p1']);
+  });
+
+  it.each([
+    ['distinct', at(10, 10), at(10, 11)],
+    ['identical', at(10, 11), at(10, 11)],
+  ])('selects the final exit, not an earlier portion or a later unrelated trade (%s close times)', (_, partialAt, finalAt) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(Y, JUN, 10, 12, 0));
+    const s = start();
+    closePartially(s, partialAt);
+    expect(s.selRows()).toEqual(['p1']);
+
+    s.positions.splice(0);
+    s.history.push(final(finalAt), other(at(10, 11, 30)));
+    s.ui.panel.render();
+
+    const sel = s.ui.body.querySelectorAll('tr.sel');
+    expect(sel).toHaveLength(1);
+    expect(sel[0].getAttribute('data-k')).toBe('c12');
+    expect(s.panel.hidden).toBe(false);
+    const outcome = s.text('#ex-outcome');
+    expect(outcome).toContain('stop loss');
+    expect(outcome).toContain('1.09900');
+    expect(outcome).toContain('-$6.00');
+    expect(outcome).not.toContain('+$2.00');
+    expect(outcome).not.toContain('-$4.00');
+    const result = s.ex.querySelector('#ex-result')!;
+    expect(result.textContent).toBe('-$6.00');
+    expect(result.classList.contains('neg')).toBe(true);
+
+    const { zone, markers } = s.ui.panel.chart();
+    expect(zone!.exit).toBe(1.099);
+    expect(zone!.t1).toBe(finalAt);
+    const outs = markers.filter((m) => m.label?.startsWith('OUT'));
+    expect(outs).toHaveLength(1);
+    expect(outs[0].price).toBe(1.099);
+    expect(outs[0].t).toBe(finalAt);
+    expect(outs[0].label).toBe('OUT -$6.00');
+  });
+
+  it('keeps an explicitly selected earlier partial close selected after the remainder closes', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(Y, JUN, 10, 12, 0));
+    const s = start();
+    closePartially(s, at(10, 10));
+    s.ui.panel.select('c11');
+    expect(s.selRows()).toEqual(['c11']);
+
+    s.positions.splice(0);
+    s.history.push(final(at(10, 11)), other(at(10, 11, 30)));
+    s.ui.panel.render();
+
+    expect(s.selRows()).toEqual(['c11']);
+    expect(s.panel.hidden).toBe(false);
+    const outcome = s.text('#ex-outcome');
+    expect(outcome).toContain('closed by hand');
+    expect(outcome).toContain('1.10050');
+    expect(outcome).toContain('+$2.00');
+    expect(outcome).not.toContain('-$6.00');
+    const result = s.ex.querySelector('#ex-result')!;
+    expect(result.textContent).toBe('+$2.00');
+    expect(result.classList.contains('pos')).toBe(true);
+
+    const { zone, markers } = s.ui.panel.chart();
+    expect(zone!.exit).toBe(1.1005);
+    expect(zone!.t1).toBe(at(10, 10));
+    const outs = markers.filter((m) => m.label?.startsWith('OUT'));
+    expect(outs).toHaveLength(1);
+    expect(outs[0]).toMatchObject({ price: 1.1005, t: at(10, 10), label: 'OUT +$2.00' });
+  });
+
+  // ---- Following a position whose closed-trade ids are provisional, late or renumbered. ----
+
+  type S = ReturnType<typeof start>;
+
+  /** Fixed fake time, then p1 selected (followed). */
+  function begin(): S {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(Y, JUN, 10, 12, 0));
+    return start();
+  }
+  /** A synthetic closed portion with the shared opening time unless overridden. */
+  function exit(id: number, positionId: number, units: number, net: number, price: number, closeTime: number, reason: CloseReason = 'sl'): ClosedTrade {
+    return { ...closed(id, OPEN(), closeTime, net), positionId, units, exit: price, reason };
+  }
+  /** Replaces the history in place, keeping only the unrelated c5. */
+  function setHistory(s: S, ...trades: ClosedTrade[]): void {
+    s.history.splice(1, s.history.length, ...trades);
+  }
+  /** Exactly this closed row is selected and shown, in the list, the explanation and the chart. */
+  function expectShown(s: S, key: string, net: string, price: number, closeTime: number): void {
+    expect(s.selRows()).toEqual([key]);
+    expect(s.panel.hidden).toBe(false);
+    expect(s.text('#ex-result')).toBe(net);
+    expect(s.text('#ex-outcome')).toContain(net);
+    const { zone, markers } = s.ui.panel.chart();
+    expect(zone!.exit).toBe(price);
+    expect(zone!.t1).toBe(closeTime);
+    const outs = markers.filter((m) => m.label?.startsWith('OUT'));
+    expect(outs).toHaveLength(1);
+    expect(outs[0]).toMatchObject({ price, t: closeTime, label: `OUT ${net}` });
+  }
+  /** Nothing selected: no row, a hidden explanation and no selected zone or labels on the chart. */
+  function expectNone(s: S): void {
+    expect(s.selRows()).toEqual([]);
+    expect(s.panel.hidden).toBe(true);
+    const { zone, markers } = s.ui.panel.chart();
+    expect(zone).toBeNull();
+    expect(markers.filter((m) => m.label)).toHaveLength(0);
+  }
+
+  it.each([
+    ['with', true],
+    ['without', false],
+  ])('follows position 1 to its real last exit after its provisional id goes to another position (%s a partial exit)', (_, withPartial) => {
+    const s = begin();
+    const rest = withPartial ? 6_000 : 10_000;
+    if (withPartial) closePartially(s, at(10, 10));
+    const kept = withPartial ? [partial(at(10, 10))] : [];
+
+    s.positions.splice(0);
+    s.history.push(exit(12, 1, rest, -6.91, 1.0989, at(10, 11)));
+    s.ui.panel.render();
+    expectShown(s, 'c12', '-$6.91', 1.0989, at(10, 11));
+
+    setHistory(s, ...kept, exit(12, 2, 10_000, 9, 1.109, at(10, 11, 20), 'tp'), exit(13, 1, rest, -6, 1.099, at(10, 11, 5)));
+    s.ui.panel.render();
+    expectShown(s, 'c13', '-$6.00', 1.099, at(10, 11, 5));
+    expect(s.ex.querySelector('#ex-result')!.classList.contains('neg')).toBe(true);
+    expect(s.text('#ex-outcome')).toContain('1.09900');
+    expect(s.text('#ex-outcome')).not.toContain('+$9.00');
+    expect(s.text('#ex-outcome')).not.toContain('-$6.91');
+  });
+
+  it('follows position 1 to its real last exit when its provisional id is given to no trade', () => {
+    const s = begin();
+    s.positions.splice(0);
+    s.history.push(exit(12, 1, 10_000, -6.91, 1.0989, at(10, 11)));
+    s.ui.panel.render();
+    expect(s.selRows()).toEqual(['c12']);
+
+    setHistory(s, exit(13, 1, 10_000, -6, 1.099, at(10, 11, 5)));
+    s.ui.panel.render();
+    expectShown(s, 'c13', '-$6.00', 1.099, at(10, 11, 5));
+  });
+
+  it('follows position 1 to the last exit that arrives after the position is gone (with a partial exit)', () => {
+    const s = begin();
+    closePartially(s, at(10, 10));
+    s.positions.splice(0);
+    s.ui.panel.render();
+    expectShown(s, 'c11', '+$2.00', 1.1005, at(10, 10));
+
+    s.history.push(final(at(10, 11)));
+    s.ui.panel.render();
+    expectShown(s, 'c12', '-$6.00', 1.099, at(10, 11));
+  });
+
+  it('selects nothing while the last exit is late and then selects it (without a partial exit)', () => {
+    const s = begin();
+    s.positions.splice(0);
+    s.ui.panel.render();
+    expectNone(s);
+
+    s.history.push(exit(12, 1, 10_000, -6, 1.099, at(10, 11)));
+    s.ui.panel.render();
+    expectShown(s, 'c12', '-$6.00', 1.099, at(10, 11));
+  });
+
+  it('goes back to the open row when position 1 returns without its provisional exit', () => {
+    const s = begin();
+    s.positions.splice(0);
+    s.history.push(exit(12, 1, 10_000, -6.91, 1.0989, at(10, 11)));
+    s.ui.panel.render();
+    expect(s.selRows()).toEqual(['c12']);
+
+    s.positions.push(position(1, OPEN()));
+    setHistory(s);
+    s.ui.panel.render();
+    expect(s.selRows()).toEqual(['p1']);
+    expect(s.panel.hidden).toBe(false);
+    expect(s.ui.panel.chart().zone!.t1).toBeNull();
+
+    s.positions.splice(0);
+    setHistory(s, exit(13, 1, 10_000, -6, 1.099, at(10, 11, 5)));
+    s.ui.panel.render();
+    expectShown(s, 'c13', '-$6.00', 1.099, at(10, 11, 5));
+  });
+
+  it('never follows position 1 to a row with the same id but another opening time', () => {
+    const s = begin();
+    s.positions.splice(0);
+    s.history.push({ ...exit(12, 1, 10_000, -6, 1.099, at(10, 11)), openTime: at(10, 9, 30) });
+    s.ui.panel.render();
+    expectNone(s);
+
+    setHistory(s);
+    s.ui.panel.render();
+    expectNone(s);
+    s.positions.push(position(1, at(10, 11)));
+    s.ui.panel.render();
+    expectNone(s);
+  });
+
+  it('keeps a continuously present selected open row when its opening time changes', () => {
+    const s = begin();
+    s.positions[0].openTime = at(10, 9, 30);
+    s.ui.panel.render();
+    expect(s.selRows()).toEqual(['p1']);
+    expect(s.panel.hidden).toBe(false);
+
+    s.positions.splice(0);
+    s.history.push(exit(12, 1, 10_000, -6, 1.099, at(10, 11), 'sl'), { ...exit(14, 1, 10_000, 4, 1.104, at(10, 11, 30), 'tp'), openTime: at(10, 9, 30) });
+    s.ui.panel.render();
+    expectShown(s, 'c14', '+$4.00', 1.104, at(10, 11, 30));
+  });
+
+  it.each<[string, (s: S) => void, string[]]>([
+    ['select(null)', (s) => s.ui.panel.select(null), []],
+    ['a click on the selected row', (s) => s.ui.body.listeners.click[0]({ target: s.ui.row('p1') }), []],
+    ['the close button', (s) => s.ui.els.get('explain-close')!.listeners.click[0]({}), []],
+    ['selecting another row', (s) => s.ui.panel.select('c5'), ['c5']],
+  ])('stops following position 1 after %s', (_, act, after) => {
+    const s = begin();
+    act(s);
+    expect(s.selRows()).toEqual(after);
+
+    s.positions.splice(0);
+    s.history.push(final(at(10, 11)));
+    s.ui.panel.render();
+    expect(s.selRows()).toEqual(after);
+    if (after.length) expect(s.text('#ex-result')).toBe('+$1.00');
+    else expectNone(s);
+  });
+
+  it.each([
+    ['returns under another key', true],
+    ['does not return', false],
+  ])('keeps an explicitly selected partial exit whose key goes to another position when it %s', (_, returns) => {
+    const s = begin();
+    closePartially(s, at(10, 10));
+    s.ui.panel.select('c11');
+    expect(s.selRows()).toEqual(['c11']);
+
+    s.positions.splice(0);
+    const moved = exit(14, 1, 4_000, 2, 1.1005, at(10, 10), 'manual');
+    setHistory(s, exit(11, 2, 10_000, 9, 1.109, at(10, 10, 30), 'tp'), final(at(10, 11)), ...(returns ? [moved] : []));
+    for (let i = 0; i < 2; i++) {
+      s.ui.panel.render();
+      if (returns) {
+        expectShown(s, 'c14', '+$2.00', 1.1005, at(10, 10));
+        expect(s.text('#ex-outcome')).toContain('closed by hand');
+      } else expectNone(s);
+      expect(s.text('#ex-outcome')).not.toContain('+$9.00');
+    }
+  });
+
+  it('shows no selection while the selected closed key is missing and shows it again when the key returns', () => {
+    const s = begin();
+    closePartially(s, at(10, 10));
+    s.ui.panel.select('c11');
+    s.positions.splice(0);
+    setHistory(s, exit(14, 1, 4_000, 2, 1.1005, at(10, 10), 'manual'), final(at(10, 11)));
+    s.ui.panel.render();
+    expectNone(s);
+
+    setHistory(s, partial(at(10, 10)), final(at(10, 11)));
+    s.ui.panel.render();
+    expectShown(s, 'c11', '+$2.00', 1.1005, at(10, 10));
   });
 });

@@ -407,6 +407,8 @@ export function initTrades(app: App, notes: NoteSource): TradesPanel {
   const panel = $('explain');
   const exBody = $('explain-body');
   let selected: string | null = null;
+  /** A snapshot of the row the user picked; only select() sets it. Following: that row was open. */
+  let memory: { positionId: number; openTime: number; units: number; following: boolean } | null = null;
   let rows: Row[] = [];
   let listSig = '';
   let explainSig = '';
@@ -498,11 +500,7 @@ export function initTrades(app: App, notes: NoteSource): TradesPanel {
   function render(): void {
     renderedDay = dayKey(Date.now());
     rows = build();
-    // A selected open trade that just closed: keep it selected as a closed trade.
-    if (selected && !rows.some((r) => r.key === selected) && selected.startsWith('p')) {
-      const id = Number(selected.slice(1));
-      selected = rows.find((r) => r.positionId === id && r.closeTime !== null)?.key ?? null;
-    }
+    resolve();
     const days = daily(rows);
     const today = days.get(renderedDay) ?? { count: 0, net: 0 };
     setText($('cnt-tr'), String(today.count));
@@ -538,6 +536,31 @@ export function initTrades(app: App, notes: NoteSource): TradesPanel {
       body.innerHTML = html;
     }
     renderExplain();
+  }
+
+  /**
+   * Points the selected key at the row the user's selection means in the current rows. Ids are
+   * not stable (the bot renumbers provisional exits), so match on the remembered identity. A
+   * followed open position ends on its last displayed exit; an explicitly chosen closed portion
+   * keeps its key while that row is still the same portion.
+   */
+  function resolve(): void {
+    const m = memory;
+    if (!m) {
+      selected = null;
+      return;
+    }
+    const cur = rows.find((r) => r.key === selected);
+    const same = (r: Row) => r.positionId === m.positionId && r.openTime === m.openTime && (m.following || r.units === m.units);
+    let last: string | null = null;
+    for (const r of rows) if (r.closeTime !== null && same(r)) last = r.key;
+    if (m.following) {
+      if (cur && cur.closeTime === null) {
+        m.openTime = cur.openTime;
+        return;
+      }
+      selected = rows.find((r) => r.closeTime === null && same(r))?.key ?? last;
+    } else if (cur && !same(cur)) selected = last;
   }
 
   function tick(): void {
@@ -703,7 +726,8 @@ export function initTrades(app: App, notes: NoteSource): TradesPanel {
     const html = parts.join('');
     // An open trade changes every tick: update only the live numbers then, so buttons and
     // text selection inside the panel survive.
-    const stat = `${r.key}|${getLang()}|${r.sl}|${r.tp}|${note ? note.dep : ''}|${stLabel}|${!!w}`;
+    // Units and risk shrink on a partial close; they are in the title and the plan.
+    const stat = `${r.key}|${getLang()}|${r.sl}|${r.tp}|${note ? note.dep : ''}|${stLabel}|${!!w}|${r.units}|${r.risk}`;
     if (stat === explainSig && open) {
       const live = document.createElement('div');
       live.innerHTML = html;
@@ -730,11 +754,12 @@ export function initTrades(app: App, notes: NoteSource): TradesPanel {
 
   function select(key: string | null): void {
     const was = selected;
-    selected = key && rows.some((r) => r.key === key) ? key : null;
+    const r = key ? rows.find((x) => x.key === key) : undefined;
+    selected = r ? r.key : null;
+    memory = r ? { positionId: r.positionId, openTime: r.openTime, units: r.units, following: r.closeTime === null } : null;
     for (const tr of body.querySelectorAll<HTMLElement>('tr[data-k]')) tr.classList.toggle('sel', tr.dataset.k === selected);
     listSig = '';
     renderExplain();
-    const r = rows.find((x) => x.key === selected);
     if (r) {
       showOnChart(r);
       panel.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
