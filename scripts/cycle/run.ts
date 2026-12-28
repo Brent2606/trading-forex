@@ -90,6 +90,7 @@ export interface CycleSummary {
 export interface CycleResult {
   ok: true;
   testId: string;
+  invented: boolean;
   market: string;
   from: string;
   to: string;
@@ -326,6 +327,7 @@ export function runCycle(memory: Memory, testId: string, bytes: Uint8Array): Cyc
   return {
     ok: true,
     testId,
+    invented: input.invented,
     market: test.direction.market,
     from: test.data.from,
     to: test.data.to,

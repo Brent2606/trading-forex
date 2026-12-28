@@ -36,6 +36,7 @@ export function renderCycle(result: CycleResult): string {
     '# Learning cycle',
     '',
     `- test: ${result.testId}`,
+    result.invented ? '- prices: invented; this result says nothing about a real market' : '- prices: real',
     `- period: ${result.from} to ${result.to}`,
     `- split: the test part starts on ${result.testFrom}`,
     `- direction tries: ${fixed(result.tries, 0)}`,
