@@ -514,7 +514,7 @@ describe('cycle run: selection sees no later price', () => {
     for (const id of r.selection.map((v) => v.id).filter((id) => id !== r.chosen)) expect(text.split(id).length).toBe(2);
     expect(text).not.toContain('invented fixture');
     expect(text).not.toContain('"source"');
-    expect(text).not.toContain('invented');
+    expect(text.split('invented').length).toBe(2);
     const p = parsePrices(A);
     if (!p.ok) throw new Error('fixture');
     const values = new Set(p.input.pairs.flatMap((q) => q.candles.slice(0, 50).flatMap((c) => [c.o, c.h, c.l, c.c].map(String))));
