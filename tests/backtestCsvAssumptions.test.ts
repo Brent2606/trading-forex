@@ -355,6 +355,14 @@ describe('backtest chart run: price source', () => {
       expectChartRun(lang, 'broker', r.note, r.log, r.trades, r.net);
     });
 
+    it(`bot with broker prices keeps the broker source when the label cannot be read in ${lang}`, () => {
+      setLang(lang);
+      const market = { real: true, get seed(): never { throw new Error('gone'); } };
+      const r = setup('chart', null, { bot: true, market });
+      expect(r.chartOption.textContent).toBe('Chart pair');
+      expectChartRun(lang, 'broker', r.note, r.log, r.trades, r.net);
+    });
+
     it(`bot with its simulator keeps the random-walk warning in ${lang}`, () => {
       setLang(lang);
       const r = setup('chart', null, { bot: true, market: botFeed(false, 'SIM · built-in rates') });

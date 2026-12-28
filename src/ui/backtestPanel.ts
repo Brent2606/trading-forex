@@ -71,17 +71,16 @@ export function initBacktest(app: App): { onChartChange(): void } {
   function chartSource(): ChartSource {
     if (!app.bot) return 'local-sim';
     const m = app.market;
-    let real: unknown;
-    let label: unknown;
     try {
-      real = m && typeof m === 'object' && 'real' in m ? m.real : undefined;
-      label = m?.seed?.label;
+      const real: unknown = m && typeof m === 'object' && 'real' in m ? m.real : undefined;
+      // A confirmed broker flag decides on its own; the label is only read to confirm simulation.
+      if (real === true) return 'bot-broker';
+      if (real !== false) return 'bot-unknown';
+      const label: unknown = m?.seed?.label;
+      return typeof label === 'string' && label.startsWith('SIM · ') ? 'bot-sim' : 'bot-unknown';
     } catch {
       return 'bot-unknown';
     }
-    if (real === true) return 'bot-broker';
-    if (real === false && typeof label === 'string' && label.startsWith('SIM · ')) return 'bot-sim';
-    return 'bot-unknown';
   }
 
   function describeSource(kind: ChartSource | null, nl: boolean): string {
