@@ -1,4 +1,4 @@
-import type { ClosedTrade, Position } from '../core/account';
+import type { AccountSettings, ClosedTrade, Position } from '../core/account';
 import { inferCondition, validateAlert } from '../core/alerts';
 import {
   dateTime,
@@ -456,10 +456,21 @@ export function initDesk(app: App): Desk {
     const fine = $('acct-form').querySelector<HTMLElement>('.fine');
     if (fine) fine.textContent = 'These settings and the risk guard apply to your 24/7 bot on the server. Stop-out closes the biggest loser when margin level falls below 50%. The bot follows real FX hours: closed from Friday 17:00 to Sunday 17:00 New York time.';
   }
+  // A new starting balance is only a proposal until the reset is confirmed. startDraft holds the
+  // exact amount that reset would use (null: the unchanged active balance, cents included). The
+  // draft and an open confirmation belong to one settings object: once the account is replaced
+  // (a reset by any path), renderRisk() drops both.
+  let startDraft: number | null = null;
+  let startFor: AccountSettings = app.engine.state.settings;
 
   function renderRisk(): void {
     const g = app.engine.state.guard;
     const s = app.engine.state.settings;
+    if (startFor !== s) {
+      startFor = s;
+      startDraft = null;
+      $('a-reset-confirm').hidden = true;
+    }
     gEnabled.checked = g.enabled;
     gSl.checked = g.requireStopLoss;
     gRisk.value = String(g.maxRiskPct);
@@ -468,7 +479,7 @@ export function initDesk(app: App): Desk {
     gFlat.checked = g.autoFlatten;
     aLev.value = String(s.leverage);
     aComm.value = String(s.commissionPerLot);
-    aStart.value = String(s.startBalance);
+    aStart.value = String(startDraft ?? s.startBalance);
     $<HTMLInputElement>('a-weekend').checked = app.prefs.weekendPractice;
     tickRisk();
   }
@@ -511,9 +522,15 @@ export function initDesk(app: App): Desk {
   $('acct-form').addEventListener('submit', (e) => e.preventDefault());
   $('acct-form').addEventListener('change', (e) => {
     const s = app.engine.state.settings;
+    if (e.target === aStart) {
+      // Only propose the amount; the active account changes on the confirmed reset.
+      const typed = aStart.validity.badInput ? NaN : Number(aStart.value);
+      startDraft = Number.isFinite(typed) ? Math.round(Math.min(100_000_000, Math.max(100, typed))) : null;
+      aStart.value = String(startDraft ?? s.startBalance);
+      return;
+    }
     if (e.target === aLev) s.leverage = Number(aLev.value) || s.leverage;
     if (e.target === aComm) s.commissionPerLot = clampNum(aComm, 0, 100, s.commissionPerLot);
-    if (e.target === aStart) s.startBalance = Math.round(clampNum(aStart, 100, 100_000_000, s.startBalance));
     if (e.target === $('a-weekend')) {
       app.prefs.weekendPractice = $<HTMLInputElement>('a-weekend').checked;
       app.market.respectHours = !app.prefs.weekendPractice;
@@ -528,10 +545,14 @@ export function initDesk(app: App): Desk {
   });
   $('a-reset-no').addEventListener('click', () => {
     $('a-reset-confirm').hidden = true;
+    startDraft = null;
+    aStart.value = String(app.engine.state.settings.startBalance);
   });
   $('a-reset-yes').addEventListener('click', () => {
+    const start = startDraft ?? app.engine.state.settings.startBalance;
+    startDraft = null;
     $('a-reset-confirm').hidden = true;
-    app.engine.reset(Math.round(clampNum(aStart, 100, 100_000_000, app.engine.state.settings.startBalance)));
+    app.engine.reset(start);
   });
 
   function render(): void {
