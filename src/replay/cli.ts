@@ -6,6 +6,7 @@ import type { Candle } from '../core/candles';
 import { parseCsv, symbolFromFilename } from '../core/csv';
 import { findInstrument } from '../core/instruments';
 import { sha256Hex } from '../core/sha256';
+import { checkCrossRates } from './crossRates';
 import { resolveSettings, type ReplayLabSettings, type ReplayOverrides } from './protocol';
 import { replaySeriesProblem, runReplay, type PriceSeries, type ReplayResult } from './replay';
 import { buildPayload, fileRef, NO_HASH, renderReport, type FileRef, type InputFile, type ReplayPayload, type SkippedFile } from './report';
@@ -306,6 +307,9 @@ export async function main(argv: readonly string[], io: CliIo = {}): Promise<num
     const { series, data, problems } = readPrices(args.prices);
     for (const s of data.skipped) stderr(`Skipped ${fileRef(s)}: ${s.reason}\n`);
     if (problems.length) throw new Diagnostic(problems.join('; '));
+    const rates = checkCrossRates(series);
+    for (const s of rates.notCompared) stderr(`${s}\n`);
+    if (rates.problems.length) throw new Diagnostic(`The price files contradict each other, so nothing was run: ${rates.problems.join('; ')}`);
     stdout(`PAPER replay of strategy swaps: ${data.files.map((f) => `${f.pair} (${f.bars} bars)`).join(', ')}\n`);
     let shown = -1;
     const result = await (io.replay ?? runReplay)(series, args.overrides, {

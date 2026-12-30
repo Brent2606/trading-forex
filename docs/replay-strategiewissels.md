@@ -152,6 +152,13 @@ hash. Eén bestand controleer je met de naam tussen enkele aanhalingstekens, ook
 volledige hash, het aantal bars en de eerste en laatste tijd. Staat er `hash unavailable`, dan waren er geen bytes te lezen: een
 map, een link zonder doel of een onleesbaar bestand. Dan helpen alleen het nummer en eventueel het paar.
 
+**Koersen die elkaar tegenspreken.** Een paar zonder dollar volgt uit twee dollarparen: CADJPY uit USDJPY en
+USDCAD. Ligt een uur meer dan 0,5% buiten wat die twee in hetzelfde uur toelaten, dan spreken de bestanden elkaar
+tegen. Gebeurt dat in één kalendermaand (UTC) 24 uur of meer, dan start de replay niet en geeft hij exitcode 1, met het
+paar, de twee dollarparen en de ergste maand. Welk van de drie fout is, zegt de melding niet. Ontbreekt een dollarpaar,
+dan meldt de replay dat het paar niet vergeleken is. Deze controle houdt hem dan niet tegen. De replay heeft zelf wel
+koersen nodig om naar dollars om te rekenen, en stopt nog steeds als die er niet zijn.
+
 **Uitvoermap.** Geef een map die nog niet bestaat (ook tussenliggende mappen worden gemaakt) of een
 echte, lege map, zonder verborgen bestanden. Een bestand, een link of een map met iets erin geeft
 meteen exitcode 1, nog vóór de koersen gelezen worden. Bestaande bestanden worden nooit overschreven of
