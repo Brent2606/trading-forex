@@ -19,6 +19,21 @@ export function tfForBarMs(ms: number): Timeframe {
   return 'D1';
 }
 
+/** Where the prices of a chart run come from, as far as the terminal can confirm it. */
+type ChartSource = 'local-sim' | 'bot-sim' | 'bot-broker' | 'bot-unknown';
+
+const SOURCE_TEXT: Record<ChartSource, { en: string; nl: string }> = {
+  'local-sim': { en: 'simulated local prices', nl: 'gesimuleerde lokale koersen' },
+  'bot-sim': { en: 'bot feed now: simulated prices', nl: 'botfeed nu: gesimuleerde koersen' },
+  'bot-broker': { en: 'bot feed now: broker prices', nl: 'botfeed nu: brokerkoersen' },
+  'bot-unknown': { en: 'bot chart prices, origin unknown', nl: 'grafiekkoersen van de bot, herkomst onbekend' },
+};
+
+const OLDER_BARS = { en: ', older bars may come from another feed', nl: ', oudere candles kunnen van een andere feed komen' };
+const SIM_BARS_ONLY = { en: 'For the simulated bars: ', nl: 'Voor de gesimuleerde candles: ' };
+const RANDOM_WALK =
+  'Simulated prices are a random walk, so no strategy has a real edge here and costs make most of them lose. Import real broker data (CSV) to test an idea for real.';
+
 export function initBacktest(app: App): { onChartChange(): void } {
   const sel = $<HTMLSelectElement>('bt-strategy');
   const src = $<HTMLSelectElement>('bt-source');
@@ -43,13 +58,51 @@ export function initBacktest(app: App): { onChartChange(): void } {
   const btTf = (): Timeframe => (TIMEFRAMES as readonly string[]).includes(tfSel.value) ? (tfSel.value as Timeframe) : 'H1';
   src.addEventListener('change', () => (tfSel.disabled = src.value === 'csv'));
 
-  function describeSource(): string {
-    if (src.value === 'csv' && app.csv) return `${app.csv.name} (${integer(app.csv.candles.length)} bars)`;
-    return `${displaySymbol(app.prefs.symbol)} ${btTf()} (simulated)`;
+  // The bot's feed can be simulated or a broker's, so its chart option does not claim either.
+  if (app.bot) {
+    const chartOpt = src.querySelector<HTMLOptionElement>('option[value="chart"]');
+    if (chartOpt) chartOpt.textContent = 'Chart pair';
   }
+
+  /** The source of the chart prices now. Only confirmed bot metadata names a feed. */
+  function chartSource(): ChartSource {
+    if (!app.bot) return 'local-sim';
+    try {
+      const m: unknown = app.market;
+      if (typeof m !== 'object' || m === null) return 'bot-unknown';
+      // A lost connection leaves the last metadata in place, so it says nothing about the feed now.
+      const connected = 'connected' in m ? m.connected : undefined;
+      if (connected !== true) return 'bot-unknown';
+      const real = 'real' in m ? m.real : undefined;
+      if (real === true) return 'bot-broker';
+      if (real !== false) return 'bot-unknown';
+      const seed = 'seed' in m ? m.seed : undefined;
+      const label = typeof seed === 'object' && seed !== null && 'label' in seed ? seed.label : undefined;
+      return typeof label === 'string' && label.startsWith('SIM · ') ? 'bot-sim' : 'bot-unknown';
+    } catch {
+      return 'bot-unknown';
+    }
+  }
+
+  // The first confirmed bot feed this panel saw, and whether another confirmed feed followed it.
+  // Loaded candles stay when the bot switches feeds, so after a switch older bars may come from
+  // the other feed. Unknown observations neither set nor clear this.
+  let firstFeed: 'sim' | 'broker' | null = null;
+  let mixed = false;
+  function observeSource(): ChartSource {
+    const source = chartSource();
+    const feed = source === 'bot-sim' ? 'sim' : source === 'bot-broker' ? 'broker' : null;
+    if (feed) {
+      if (firstFeed === null) firstFeed = feed;
+      else if (feed !== firstFeed) mixed = true;
+    }
+    return source;
+  }
+  observeSource();
 
   $('bt-form').addEventListener('submit', (e) => {
     e.preventDefault();
+    const source = observeSource();
     const strategy = current();
     const params = defaultParams(strategy);
     for (const inp of paramsEl.querySelectorAll<HTMLInputElement>('input[data-k]')) {
@@ -73,6 +126,11 @@ export function initBacktest(app: App): { onChartChange(): void } {
       return Number.isFinite(v) && v >= 0 ? v : fb;
     };
     const useCsv = src.value === 'csv' && app.csv !== null;
+    const nl = getLang() === 'nl';
+    const lang = nl ? 'nl' : 'en';
+    const description = useCsv
+      ? `${app.csv!.name} (${integer(app.csv!.candles.length)} bars)`
+      : `${displaySymbol(app.prefs.symbol)} ${btTf()} (${SOURCE_TEXT[source][lang]})${mixed ? OLDER_BARS[lang] : ''}`;
     const settings = app.engine.state.settings;
     let candles;
     let pip: number;
@@ -80,7 +138,6 @@ export function initBacktest(app: App): { onChartChange(): void } {
     let quoteToUsd: (p: number) => number;
     let key: string;
     let note = '';
-    const nl = getLang() === 'nl';
     if (useCsv) {
       const csv = app.csv!;
       candles = csv.candles;
@@ -116,8 +173,7 @@ export function initBacktest(app: App): { onChartChange(): void } {
         quoteToUsd = () => k;
       }
       key = `live:${app.prefs.symbol}:${btTf()}`;
-      note =
-        'Simulated prices are a random walk, so no strategy has a real edge here and costs make most of them lose. Import real broker data (CSV) to test an idea for real. ';
+      if (source === 'local-sim' || source === 'bot-sim') note = `${mixed ? SIM_BARS_ONLY[lang] : ''}${tr(RANDOM_WALK)} `;
     }
     if (candles.length < 50) {
       app.toast('Backtest', 'Need at least 50 bars', 'err');
@@ -167,8 +223,8 @@ export function initBacktest(app: App): { onChartChange(): void } {
     setText(
       $('bt-note'),
       nl
-        ? `${tr(strategy.name)} op ${describeSource()} · ${integer(candles.length)} candles in ${ms.toFixed(0)} ms. ${s.trades < 30 ? `Maar ${s.trades} trades: te weinig om op te vertrouwen. ` : ''}${useCsv ? note : 'Gesimuleerde koersen zijn een random walk, dus geen enkele strategie heeft hier een echte voorsprong en door de kosten verliezen de meeste. Importeer echte broker-data (CSV) om een idee echt te testen. '}Instappen gebeurt op de open van de volgende candle met spread en commissie; stops worden ${LAB_STOP_SLIP_ATR}×ATR voorbij de stopprijs gevuld (slippage) en gaan binnen een candle vóór targets.`
-        : `${strategy.name} on ${describeSource()} · ${integer(candles.length)} bars in ${ms.toFixed(0)} ms. ${lowSample}${note}Entries fill at the next bar's open with spread and commission; stops fill ${LAB_STOP_SLIP_ATR}×ATR past the stop price (slippage) and are assumed hit before targets inside a bar.`,
+        ? `${tr(strategy.name)} op ${description} · ${integer(candles.length)} candles in ${ms.toFixed(0)} ms. ${s.trades < 30 ? `Maar ${s.trades} trades: te weinig om op te vertrouwen. ` : ''}${note}Instappen gebeurt op de open van de volgende candle met spread en commissie; stops worden ${LAB_STOP_SLIP_ATR}×ATR voorbij de stopprijs gevuld (slippage) en gaan binnen een candle vóór targets.`
+        : `${strategy.name} on ${description} · ${integer(candles.length)} bars in ${ms.toFixed(0)} ms. ${lowSample}${note}Entries fill at the next bar's open with spread and commission; stops fill ${LAB_STOP_SLIP_ATR}×ATR past the stop price (slippage) and are assumed hit before targets inside a bar.`,
     );
     const th = getComputedStyle(document.documentElement);
     const up = th.getPropertyValue('--up').trim() || '#00f0b5';
@@ -184,7 +240,7 @@ export function initBacktest(app: App): { onChartChange(): void } {
     if (useCsv && app.chartSource !== 'csv') app.showCsvOnChart();
     if (!useCsv && (app.chartSource !== 'live' || app.prefs.tf !== btTf())) app.select(app.prefs.symbol, btTf());
     app.log(
-      `Backtest ${strategy.name} on ${describeSource()}: ${s.trades} trades, net ${moneySigned(s.net)}, PF ${ratio(s.profitFactor)}, max DD ${pct(r.maxDrawdownPct, 1)}`,
+      `Backtest ${strategy.name} on ${description}: ${s.trades} trades, net ${moneySigned(s.net)}, PF ${ratio(s.profitFactor)}, max DD ${pct(r.maxDrawdownPct, 1)}`,
       s.net >= 0 ? 'ok' : 'warn',
     );
   });
