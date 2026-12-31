@@ -163,7 +163,7 @@ export function symbolFromFilename(name: string): string | null {
  * Parses OHLC CSV exports from MetaTrader 4/5, Dukascopy, HistData, TradingView and
  * generic "time,open,high,low,close[,volume]" files.
  */
-export function parseCsv(text: string, filename = ''): CsvImport {
+export function parseCsv(text: string, filename = '', written?: Map<number, WrittenRange>): CsvImport {
   const lines = text.replace(/^﻿/, '').split(/\r?\n/).filter((l) => l.trim() !== '');
   if (lines.length === 0) throw new Error('The file is empty');
   const delim = detectDelimiter(lines);
@@ -203,6 +203,7 @@ export function parseCsv(text: string, filename = ''): CsvImport {
       continue;
     }
     out.push({ t: t!, o, h, l, c, v: Number.isFinite(v) && v >= 0 ? v : 0 });
+    written?.set(t!, { h: cells[map.h], l: cells[map.l] });
   }
   if (out.length < 2) throw new Error(`Found ${out.length} valid rows. Need at least 2 OHLC bars`);
   out.sort((a, b) => a.t - b.t);
@@ -220,4 +221,10 @@ export function parseCsv(text: string, filename = ''): CsvImport {
   const symbol = symbolFromFilename(filename);
   const { pip, digits } = guessPip(symbol, dedup[dedup.length - 1].c);
   return { candles: dedup, skipped, symbol, pip, digits, barMs };
+}
+
+/** The high and low cells of a valid row as the reader has them (trimmed, then without surrounding quotes). */
+export interface WrittenRange {
+  h: string;
+  l: string;
 }

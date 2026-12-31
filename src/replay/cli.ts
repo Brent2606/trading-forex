@@ -3,9 +3,10 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getSystemErrorMap } from 'node:util';
 import type { Candle } from '../core/candles';
-import { parseCsv, symbolFromFilename } from '../core/csv';
+import { parseCsv, symbolFromFilename, type WrittenRange } from '../core/csv';
 import { findInstrument } from '../core/instruments';
 import { sha256Hex } from '../core/sha256';
+import { checkCrossRates, mayDiffer, type WrittenPrices } from './crossRates';
 import { resolveSettings, type ReplayLabSettings, type ReplayOverrides } from './protocol';
 import { replaySeriesProblem, runReplay, type PriceSeries, type ReplayResult } from './replay';
 import { buildPayload, fileRef, NO_HASH, renderReport, type FileRef, type InputFile, type ReplayPayload, type SkippedFile } from './report';
@@ -171,8 +172,15 @@ export function parseArgs(argv: readonly string[]): { prices: string; out: strin
  * The whole folder in name order, each entry numbered from 1. Every readable regular file is hashed before it is parsed
  * or refused; what is not a usable hourly pair file is skipped with a fixed reason or the replay's own.
  */
-export function readPrices(dir: string): { series: Record<string, Candle[]>; data: { files: InputFile[]; skipped: SkippedFile[] }; problems: string[] } {
+export function readPrices(dir: string): {
+  series: Record<string, Candle[]>;
+  written: WrittenPrices;
+  data: { files: InputFile[]; skipped: SkippedFile[] };
+  problems: string[];
+} {
   const series: Record<string, Candle[]> = {};
+  // Per pair, the high and low texts that a number may not hold exactly, for the cross-rate check only.
+  const written: Record<string, Map<number, WrittenRange>> = {};
   const files: InputFile[] = [];
   const skipped: SkippedFile[] = [];
   const byPair = new Map<string, FileRef[]>();
@@ -204,8 +212,9 @@ export function readPrices(dir: string): { series: Record<string, Candle[]>; dat
     ref.sha256Prefix = sha256.slice(0, 12);
     if (!isCsv) return skip(NOT_CSV);
     let csv: ReturnType<typeof parseCsv>;
+    const texts = new Map<number, WrittenRange>();
     try {
-      csv = parseCsv(new TextDecoder().decode(bytes));
+      csv = parseCsv(new TextDecoder().decode(bytes), '', texts);
     } catch (e) {
       return skip(e instanceof Error && e.message === EMPTY ? EMPTY : NO_BARS);
     }
@@ -219,11 +228,12 @@ export function readPrices(dir: string): { series: Record<string, Candle[]>; dat
     byPair.set(pair, [...(byPair.get(pair) ?? []), { ...ref }]);
     if (series[pair]) return;
     const c = (series[pair] = csv.candles);
+    written[pair] = new Map([...texts].filter(([, r]) => mayDiffer(r.h) || mayDiffer(r.l)));
     files.push({ ...ref, pair, bars: c.length, first: new Date(c[0].t).toISOString(), last: new Date(c[c.length - 1].t).toISOString(), sha256 });
   });
   const problems = [...byPair].filter(([, f]) => f.length > 1).map(([pair, f]) => `Two usable files for ${pair}: ${f.map(fileRef).join(' and ')}`);
   if (!files.length) problems.push('No usable hourly price files in the price folder');
-  return { series, data: { files, skipped }, problems };
+  return { series, written, data: { files, skipped }, problems };
 }
 
 /** True when the output folder exists (and is a real, empty folder); throws when it cannot be used. */
@@ -303,9 +313,13 @@ export async function main(argv: readonly string[], io: CliIo = {}): Promise<num
     }
     const out = args.out.slice(0, end) || (args.out.startsWith('/') ? '/' : '.');
     outputReady(out);
-    const { series, data, problems } = readPrices(args.prices);
+    const { series, written, data, problems } = readPrices(args.prices);
     for (const s of data.skipped) stderr(`Skipped ${fileRef(s)}: ${s.reason}\n`);
     if (problems.length) throw new Diagnostic(problems.join('; '));
+    // Before anything is run or created: a pair that contradicts its two dollar pairs stops the command.
+    const cross = checkCrossRates(series, written);
+    for (const w of cross.notCompared) stderr(`${w}\n`);
+    if (cross.problems.length) throw new Diagnostic(`The price files contradict each other, so nothing was run: ${cross.problems.join('; ')}`);
     stdout(`PAPER replay of strategy swaps: ${data.files.map((f) => `${f.pair} (${f.bars} bars)`).join(', ')}\n`);
     let shown = -1;
     const result = await (io.replay ?? runReplay)(series, args.overrides, {
