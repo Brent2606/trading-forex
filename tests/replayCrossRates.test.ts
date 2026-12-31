@@ -438,6 +438,15 @@ describe('precision on dollar legs, duplicate rows and the kept texts (m–o)', 
     expect(decide(cad('1'))).toEqual(['CADJPY']);
   });
 
+  it('keeps inner zeros of a long spelling and drops only the trailing ones', () => {
+    const zeros = '0'.repeat(20000);
+    const eurgbp = (h: string, l: string) => ({ ...legs, 'EURGBP_H1.csv': literalCsv(30, () => ['1', h, l, '1']) });
+    expect(decide(eurgbp(`1.005${zeros}1`, '1'))).toEqual(['EURGBP']);
+    expect(decide(eurgbp(`1.005${zeros}`, `0.995${zeros}`))).toEqual([]);
+    expect(decide(eurgbp(`1.004${zeros}9`, `0.995${zeros}1`))).toEqual([]);
+    expect(decide(eurgbp('1', `0.994${zeros}9`))).toEqual(['EURGBP']);
+  });
+
   /** EURGBP with two rows per hour, the given highs in file order, and optionally an invalid third row. */
   const dup = (first: string, second: string, invalid?: string) => {
     const rows = [HEADER];

@@ -40,9 +40,11 @@ function exact(text: string): Exact | null {
     // Trailing zeros only make the numbers larger: they are dropped from the digits and the scale.
     let digits = (m[1] + m[2]).replace(/^0+/, '');
     let s = m[2].length - Number(m[3] ?? 0);
-    const kept = digits.replace(/0+$/, '');
-    s -= digits.length - kept.length;
-    digits = kept;
+    // One backward scan: a regular expression for the trailing zeros would retry every inner run of zeros.
+    let end = digits.length;
+    while (end > 0 && digits.charCodeAt(end - 1) === 48) end--;
+    s -= digits.length - end;
+    digits = digits.slice(0, end);
     if (digits === '') return { c: 0n, s: 0 };
     let c = BigInt(digits);
     if (s < 0) {
