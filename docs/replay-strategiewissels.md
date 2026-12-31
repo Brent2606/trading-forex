@@ -152,6 +152,21 @@ hash. Eén bestand controleer je met de naam tussen enkele aanhalingstekens, ook
 volledige hash, het aantal bars en de eerste en laatste tijd. Staat er `hash unavailable`, dan waren er geen bytes te lezen: een
 map, een link zonder doel of een onleesbaar bestand. Dan helpen alleen het nummer en eventueel het paar.
 
+**Kruisparen tegen de dollarparen.** Vóór de replay vergelijkt het commando elk paar zonder dollar
+met zijn twee dollarparen, bijvoorbeeld CADJPY met USDCAD en USDJPY (CADJPY = USDJPY / USDCAD). Een
+uur wijkt af als de high van het kruispaar méér dan 0,5% boven, of de low méér dan 0,5% onder, wat de
+highs en lows van de twee dollarparen toelaten; precies 0,5% mag. Heeft één UTC-kalendermaand 24 of
+meer afwijkende uren, dan wordt niets gedraaid en eindigt het commando met exitcode 1 en één melding
+met het paar, zijn twee dollarparen, het aantal maanden en de slechtste maand met haar uren. De check
+kan niet zeggen welk bestand fout is. Koersen worden exact vergeleken zoals ze in het bestand staan,
+ook met meer cijfers dan een getal kan bevatten. Elk uur dat alle drie bestanden hebben telt mee, ook
+buiten `--from` en `--to`. Ontbreekt een dollarbestand of hebben de drie bestanden geen enkel uur
+gemeen, dan meldt stderr dat het paar niet vergeleken is en draait de replay gewoon; de bestaande eis
+dat de replay elk resultaat naar USD kan omrekenen blijft gelden. Wie `runReplay` vanuit code aanroept,
+moet de check zelf doen, met beide delen van `readPrices`: `const { series, written } = readPrices(map)`
+en daarna `checkCrossRates(series, written)` uit `src/replay/crossRates.ts`. De getallen in de candles
+alleen zijn niet genoeg, want daarin zijn de cijfers voorbij de precisie van een getal al verloren.
+
 **Uitvoermap.** Geef een map die nog niet bestaat (ook tussenliggende mappen worden gemaakt) of een
 echte, lege map, zonder verborgen bestanden. Een bestand, een link of een map met iets erin geeft
 meteen exitcode 1, nog vóór de koersen gelezen worden. Bestaande bestanden worden nooit overschreven of
