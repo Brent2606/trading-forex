@@ -58,10 +58,7 @@ export function parseDateTime(dateRaw: string, timeRaw = ''): number | null {
   const z = rest.match(/\s*(?:GMT|UTC)?\s*(Z|[+-]\d{2}:?\d{2})$/i);
   if (z && /\d/.test(rest.slice(0, rest.length - z[0].length))) {
     if (z[1].toUpperCase() !== 'Z') {
-      const sign = z[1][0] === '-' ? -1 : 1;
-      const digits = z[1].slice(1).replace(':', '');
-      const zoneH = +digits.slice(0, 2);
-      const zoneM = +digits.slice(2, 4);
+      const sign = z[1][0] === '-' ? -1 : 1, digits = z[1].slice(1).replace(':', ''), zoneH = +digits.slice(0, 2), zoneM = +digits.slice(2, 4);
       if (zoneH > 23 || zoneM > 59) return null;
       zoneMs = sign * (zoneH * 60 + zoneM) * 60_000;
     }
