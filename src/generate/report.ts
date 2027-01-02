@@ -1,4 +1,4 @@
-import { BAR_LIMIT, MAX_TRIES, PLAN_MAX_VARIANTS, reasonLabel, type DirectionState, type Lesson } from './rules';
+import { BAR_LIMIT, MAX_TRIES, PLAN_MAX_VARIANTS, reasonLabel, type DirectionState, type Lesson, type Mode } from './rules';
 import type { Generation, Outcome } from './plans';
 
 /**
@@ -39,9 +39,12 @@ const STATUS_TEXT = {
   active: 'active',
 } as const;
 
+const PRACTICE_CONFIRM = 'passed on invented prices: that says nothing about a real market';
+
 /** The status line of a direction. */
-export function statusText(s: Pick<DirectionState, 'status' | 'why'>): string {
+export function statusText(s: Pick<DirectionState, 'status' | 'why'>, mode: Mode = 'real'): string {
   const key = s.why === null ? s.status : `${s.status} ${s.why}`;
+  if (mode === 'practice' && key === 'confirm') return PRACTICE_CONFIRM;
   return Object.prototype.hasOwnProperty.call(STATUS_TEXT, key) ? STATUS_TEXT[key as keyof typeof STATUS_TEXT] : s.status;
 }
 
@@ -61,10 +64,15 @@ export const RULES = [
   'This tool runs no backtest, reads no prices and changes no strategy, lab, autopilot or bot.',
 ];
 
-export function renderPlans(generation: Generation): string {
+/** The first rule of a practice report; the others are those of research. */
+export const PRACTICE_FIRST_RULE = 'Lessons come only from tests on invented prices; a memory that holds a test on real prices or on unseen data is refused.';
+
+export function renderPlans(generation: Generation, mode: Mode = 'real'): string {
+  const practice = mode === 'practice';
   const lines: string[] = [
-    '# Next test plans',
+    practice ? '# Next practice plans' : '# Next test plans',
     '',
+    ...(practice ? ['- prices: invented; nothing here says anything about a real market'] : []),
     `- directions: ${fixed(generation.directions.length, 0)}`,
     `- plans: ${fixed(generation.plans.length, 0)}`,
     `- a direction holds at most ${fixed(MAX_TRIES, 0)} tries (luck bar ${fixed(BAR_LIMIT, 2)}); a plan holds at most ${fixed(PLAN_MAX_VARIANTS, 0)} variants, fixed before its run`,
@@ -104,13 +112,14 @@ export function renderPlans(generation: Generation): string {
         fixed(d.tests, 0),
         fixed(d.tries, 0),
         fixed(d.bar, 2),
-        statusText(d),
+        statusText(d, mode),
         lessonText(d.lesson),
         d.source === null ? DASH : cell(d.source),
         d.outcomes.length === 0 ? DASH : d.outcomes.map(outcomeText).join('; '),
       ]),
     );
   }
-  lines.push('', '## Rules', '', ...RULES.map((r) => `- ${r}`), '');
+  const rules = practice ? [PRACTICE_FIRST_RULE, ...RULES.slice(1)] : RULES;
+  lines.push('', '## Rules', '', ...rules.map((r) => `- ${r}`), '');
   return lines.join('\n');
 }

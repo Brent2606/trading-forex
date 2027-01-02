@@ -225,6 +225,76 @@ export function compareT(a: readonly Trade[], b: readonly Trade[], cluster: Clus
   return (sa > 0 ? magnitude : 0 - magnitude) as -1 | 0 | 1;
 }
 
+/** Whether a test part of a given length can be long enough for its target, projected from the trades seen before it. */
+export interface Outlook {
+  canShow: 'yes' | 'no' | 'unknown';
+  /**
+   * For yes: none. For no: the limits the test part falls short of. For unknown: why nothing can be said ('trades':
+   * fewer than 30 seen; 'spread': no computable spread). Always in the order trades, spread.
+   */
+  short: ('trades' | 'spread')[];
+  seenCount: number;
+  /** The trades expected in the test part at the pace seen, rounded down; null for unknown. */
+  expectedTrades: number | null;
+  /** The fewest whole days of test part for which the answer is yes; null for unknown. */
+  neededDays: number | null;
+}
+
+const ceilDiv = (a: bigint, b: bigint) => (a + b - 1n) / b;
+
+/**
+ * A whole number of at least 0 as a double, never rounded to the favourable side: down gives the largest double of at
+ * most x, up the smallest of at least x. Below 2^53 that is x itself.
+ */
+function toDouble(x: bigint, dir: 'down' | 'up'): number {
+  const d = Number(x);
+  if (!Number.isFinite(d)) return dir === 'down' ? Number.MAX_VALUE : d;
+  const off = BigInt(d) - x;
+  if ((dir === 'down' && off <= 0n) || (dir === 'up' && off >= 0n)) return d;
+  // Number(x) is the nearest double, so the one wanted is its neighbour; d > 0 here, so a step of the bits is one ulp.
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, d);
+  view.setBigUint64(0, view.getBigUint64(0) + (dir === 'up' ? 1n : -1n));
+  return view.getFloat64(0);
+}
+
+/**
+ * Whether a test part of `testMs` milliseconds, at the pace and spread of the `seen` trades over `seenMs`, would hold at
+ * least 30 trades and 2.8 standard errors of its mean after costs of at most `targetR`. Results and target are whole
+ * micro-R, as in analyse; the decision is made on whole numbers only. Predicts no verdict: the mean plays no part.
+ */
+export function outlook(seen: readonly Pick<Trade, 'time' | 'rAfter'>[], seenMs: number, testMs: number, targetR: number, cluster: Cluster = 'day'): Outlook {
+  // Every whole double is exact as a BigInt, also beyond 2^53, so whole durations of any size are taken as they are.
+  if (!Number.isInteger(seenMs) || seenMs <= 0 || !Number.isInteger(testMs) || testMs < 0 || !Number.isFinite(targetR)) {
+    throw new RangeError('outlook: whole positive seenMs, whole testMs of at least 0 and a finite target are needed');
+  }
+  const e = exact(seen.map((x) => ({ time: x.time, u: units(x.rAfter) })), cluster);
+  const unknown: ('trades' | 'spread')[] = [];
+  if (e.n < MIN_TRADES) unknown.push('trades');
+  if (!computable(e)) unknown.push('spread');
+  if (unknown.length > 0) return { canShow: 'unknown', short: unknown, seenCount: e.n, expectedTrades: null, neededDays: null };
+  const n = BigInt(e.n);
+  const G = BigInt(e.G);
+  const Q = e.Q;
+  const T = BigInt(units(targetR));
+  const B = BigInt(seenMs);
+  const A = BigInt(testMs);
+  const forTrades = ceilDiv(BigInt(MIN_TRADES) * B, n);
+  const short: ('trades' | 'spread')[] = [];
+  if (A < forTrades) short.push('trades');
+  // A target of at most zero can never be met by a spread that is computable (Q > 0).
+  const forSpread = T > 0n ? ceilDiv(784n * G * Q * B, 100n * T * T * (G - 1n) * n * n * n * n) : null;
+  if (forSpread === null || A < forSpread) short.push('spread');
+  const needed = forSpread === null ? null : forSpread > forTrades ? forSpread : forTrades;
+  return {
+    canShow: short.length === 0 ? 'yes' : 'no',
+    short,
+    seenCount: e.n,
+    expectedTrades: toDouble((n * A) / B, 'down'),
+    neededDays: needed === null ? null : toDouble(ceilDiv(needed, BigInt(DAY)), 'up'),
+  };
+}
+
 /** A positive finite double as exactly q / r with whole q and r (r a power of two when the value has a fraction). */
 export function dyadic(x: number): { q: bigint; r: bigint } {
   const view = new DataView(new ArrayBuffer(8));

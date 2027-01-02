@@ -10,7 +10,7 @@ import type { TradeFinancing } from '../../src/core/financing';
 import { normalize, similarSignal, type Genome } from '../../src/core/genome';
 import { LOT_UNITS } from '../../src/core/instruments';
 import { convFn, type QuoteConv } from '../../src/core/lab';
-import { analyse, compareT, toResultRecord, type Analysis, type Trade } from '../../src/diagnosis/analyse';
+import { analyse, compareT, outlook, toResultRecord, type Analysis, type Outlook, type Trade } from '../../src/diagnosis/analyse';
 import { fixed } from '../../src/diagnosis/report';
 import { compareText, directionKey, directionStates, LAST_CYCLE_DAY } from '../../src/generate/rules';
 import { genomeFingerprint } from '../../src/memory/fingerprint';
@@ -19,7 +19,7 @@ import type { Memory, ResultRecord, StrategyRecord, TestRecord } from '../../src
 import { runPair, type PairMeta } from '../holdout/backtest';
 import { microR } from '../holdout/decision';
 import { sha256, TEST_COSTS } from '../holdout/protocol';
-import { checkPeriod, parsePrices, periodOf, type InputCode, type PeriodCode } from './input';
+import { checkPeriod, parsePrices, periodOf, type CycleInput, type InputCode, type PeriodCode } from './input';
 
 export type PlanCode =
   | 'test-unknown'
@@ -292,34 +292,11 @@ export function noteOf(chosen: string, inputSha256: string, s: CycleSummary): st
  * and the diagnosis of its test part. The first failing check is the answer. The memory and the bytes stay as they were.
  */
 export function runCycle(memory: Memory, testId: string, bytes: Uint8Array): CycleResult | Refused {
-  const problem = planProblem(memory, testId);
-  if (problem !== null) return { ok: false, code: problem };
-  const test = memory.byId.get(testId) as TestRecord;
-  const judge = test.judge!;
-  if (sha256(bytes) !== judge.inputSha256) return { ok: false, code: 'input-hash' };
-  const parsed = parsePrices(bytes);
-  if (!parsed.ok) return parsed;
-  const input = parsed.input;
-  if (input.invented !== test.data.synthetic) return { ok: false, code: 'input-kind' };
-  const { start, split, end } = periodOf(test.data.from, judge.testFrom, test.data.to);
-  const period = checkPeriod(input, { start, split, end });
-  if (!period.ok) return period;
+  const c = choose(memory, testId, bytes);
+  if (!c.ok) return c;
+  const { test, judge, input, conv, start, split, end, selection, chosen, fallback } = c;
 
-  const ids = [...test.strategies].sort(compareText);
-  const selection: VariantSelection[] = [];
-  for (const id of ids) {
-    const genome = strategyOf(memory, id)!.genome!;
-    const run = runVariant(genome, input.pairs, period.conv, start, split, 'selection');
-    if (!run.ok) return run;
-    const diag = run.trades.map(toDiagnosis);
-    const stats = analyse({ tries: 1, targetR: judge.targetMilliR / 1000, checksFailed: false, trades: diag }, 'week').selectionAfter;
-    selection.push({ id, count: run.trades.length, meanAfterR: stats.meanR, t: stats.t, eligible: isEligible(diag), trades: run.trades });
-  }
-  const choice = chooseVariant(selection.map((v) => ({ id: v.id, trades: v.trades.map(toDiagnosis) })));
-  const fallback = choice.fallback;
-  const chosen = selection[choice.index];
-
-  const full = runVariant(strategyOf(memory, chosen.id)!.genome!, input.pairs, period.conv, start, split, 'test');
+  const full = runVariant(strategyOf(memory, chosen.id)!.genome!, input.pairs, conv, start, split, 'test');
   if (!full.ok) return full;
   const tries = directionStates(memory).find((s) => directionKey(s.direction) === directionKey(test.direction))!.tries;
   const analysis = analyse({ tries, targetR: judge.targetMilliR / 1000, checksFailed: false, trades: [...chosen.trades, ...full.trades].map(toDiagnosis) }, 'week');
@@ -346,6 +323,93 @@ export function runCycle(memory: Memory, testId: string, bytes: Uint8Array): Cyc
     summary,
     note: noteOf(chosen.id, judge.inputSha256, summary),
   };
+}
+
+export interface CyclePreview {
+  ok: true;
+  testId: string;
+  invented: boolean;
+  from: string;
+  to: string;
+  testFrom: string;
+  /** The length of the test part in days (it may hold a fraction only in theory: periods are whole UTC days). */
+  testDays: number;
+  /** The target after costs, in R. */
+  targetR: number;
+  chosen: string;
+  fallback: boolean;
+  outlook: Outlook;
+}
+
+/**
+ * Whether the test part of the plan of test `testId` is long enough for its target, projected from the selection
+ * trades of the variant the cycle would choose. The same checks as runCycle, in the same order, and the same
+ * selection; no variant ever runs on a bar at or after the split, so the prices of the test part cannot change the
+ * answer once the input as a whole is accepted.
+ */
+export function previewCycle(memory: Memory, testId: string, bytes: Uint8Array): CyclePreview | Refused {
+  const c = choose(memory, testId, bytes);
+  if (!c.ok) return c;
+  const targetR = c.judge.targetMilliR / 1000;
+  const testMs = c.end - c.split;
+  return {
+    ok: true,
+    testId,
+    invented: c.input.invented,
+    from: c.test.data.from,
+    to: c.test.data.to,
+    testFrom: c.judge.testFrom,
+    testDays: testMs / 86_400_000,
+    targetR,
+    chosen: c.chosen.id,
+    fallback: c.fallback,
+    outlook: outlook(c.chosen.trades.map(toDiagnosis), c.split - c.start, testMs, targetR, 'week'),
+  };
+}
+
+interface Choice {
+  ok: true;
+  test: TestRecord;
+  judge: NonNullable<TestRecord['judge']>;
+  input: CycleInput;
+  conv: QuoteConv[];
+  start: number;
+  split: number;
+  end: number;
+  selection: VariantSelection[];
+  chosen: VariantSelection;
+  fallback: boolean;
+}
+
+/** The checks of the plan, the hash, the input and its period, then every variant on the bars before the split and the choice. */
+function choose(memory: Memory, testId: string, bytes: Uint8Array): Choice | Refused {
+  const problem = planProblem(memory, testId);
+  if (problem !== null) return { ok: false, code: problem };
+  const test = memory.byId.get(testId) as TestRecord;
+  const judge = test.judge!;
+  if (sha256(bytes) !== judge.inputSha256) return { ok: false, code: 'input-hash' };
+  const parsed = parsePrices(bytes);
+  if (!parsed.ok) return parsed;
+  const input = parsed.input;
+  if (input.invented !== test.data.synthetic) return { ok: false, code: 'input-kind' };
+  const { start, split, end } = periodOf(test.data.from, judge.testFrom, test.data.to);
+  const period = checkPeriod(input, { start, split, end });
+  if (!period.ok) return period;
+
+  const ids = [...test.strategies].sort(compareText);
+  const selection: VariantSelection[] = [];
+  for (const id of ids) {
+    const genome = strategyOf(memory, id)!.genome!;
+    const run = runVariant(genome, input.pairs, period.conv, start, split, 'selection');
+    if (!run.ok) return run;
+    const diag = run.trades.map(toDiagnosis);
+    const stats = analyse({ tries: 1, targetR: judge.targetMilliR / 1000, checksFailed: false, trades: diag }, 'week').selectionAfter;
+    selection.push({ id, count: run.trades.length, meanAfterR: stats.meanR, t: stats.t, eligible: isEligible(diag), trades: run.trades });
+  }
+  const choice = chooseVariant(selection.map((v) => ({ id: v.id, trades: v.trades.map(toDiagnosis) })));
+  const fallback = choice.fallback;
+  const chosen = selection[choice.index];
+  return { ok: true, test, judge, input, conv: period.conv, start, split, end, selection, chosen, fallback };
 }
 
 /** The result record of a cycle, checked as the next line of `memory`, or only result-invalid. */

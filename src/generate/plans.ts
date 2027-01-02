@@ -22,6 +22,7 @@ import {
   type ActiveLesson,
   type DirectionState,
   type Drop,
+  type Mode,
 } from './rules';
 
 /**
@@ -113,7 +114,9 @@ export const planId = (source: string, action: Action, target: Direction): strin
 
 type Attempt = { ok: true; plan: Plan } | { ok: false; drop: Drop };
 
-function attempt(memory: Memory, withdrawn: ReadonlySet<string>, byKey: ReadonlyMap<string, DirectionState>, d: DirectionState, lesson: ActiveLesson, action: Action): Attempt {
+const DATA_TEXT: Readonly<Record<Mode, string>> = { real: 'real prices', practice: 'invented prices, practice only' };
+
+function attempt(memory: Memory, withdrawn: ReadonlySet<string>, byKey: ReadonlyMap<string, DirectionState>, d: DirectionState, lesson: ActiveLesson, action: Action, mode: Mode): Attempt {
   const D = d.direction;
   let T: Direction = D;
   if (action === 'longer') {
@@ -166,7 +169,7 @@ function attempt(memory: Memory, withdrawn: ReadonlySet<string>, byKey: Readonly
   const planText =
     `Plan ${id} (targeted generation v1). Action: ${action}. Lesson: ${reasonLabel(lesson)} in test ${S.id} (${D.info} / ${D.timescale} / ${D.market}). ` +
     `Hypothesis: ${hypothesis} Variants fixed before the run (${variants.length}): ${variants.map((v) => v.id).join(' ')}. Region: ${region}. ` +
-    `Data: real prices, not unseen, not overlapping ${S.data.from} to ${S.data.to}${longer}. Judge with tries = ${triesAfter} (luck bar ${barAfter.toFixed(2)}).`;
+    `Data: ${DATA_TEXT[mode]}, not unseen, not overlapping ${S.data.from} to ${S.data.to}${longer}. Judge with tries = ${triesAfter} (luck bar ${barAfter.toFixed(2)}).`;
   return {
     ok: true,
     plan: {
@@ -207,9 +210,12 @@ export function comparePlans(a: Plan, b: Plan): number {
   );
 }
 
-/** The directions with what each active one leads to, and every plan, best first. The memory stays as it was. */
-export function generate(memory: Memory): Generation {
-  const states = directionStates(memory);
+/**
+ * The directions with what each active one leads to, and every plan, best first. The memory stays as it was. In
+ * practice mode the lessons come from tests on invented prices only; the rules, ranking and plan IDs stay the same.
+ */
+export function generate(memory: Memory, mode: Mode = 'real'): Generation {
+  const states = directionStates(memory, mode);
   const withdrawn = withdrawnIds(memory);
   const byKey = new Map<string, DirectionState>();
   for (const s of states) byKey.set(directionKey(s.direction), s);
@@ -218,7 +224,7 @@ export function generate(memory: Memory): Generation {
     const outcomes: Outcome[] = [];
     if (s.status === 'active' && isActiveLesson(s.lesson) && s.source !== null) {
       for (const action of ACTIONS_FOR[s.lesson]) {
-        const a = attempt(memory, withdrawn, byKey, s, s.lesson, action);
+        const a = attempt(memory, withdrawn, byKey, s, s.lesson, action, mode);
         if (a.ok) {
           plans.push(a.plan);
           outcomes.push({ action, plan: a.plan.id, drop: null });
@@ -238,11 +244,16 @@ export type PlanRecords =
 /**
  * The records that write `plan` down before its run: a strategy record for every new variant, in order, then the
  * test record with the fixed list of variants, its tries counting from then on and its judge (target, split and
- * input hash) committed. Each is checked as the next line of the memory; the data period may not overlap any earlier
- * real test of the same strategy and market, and for more-data it must be longer than the source test's. Only an
+ * input hash) committed. Each is checked as the next line of the memory; the test is on invented prices exactly when
+ * its source test is, and its data period may not overlap any earlier test of that same kind of prices, strategy and
+ * market, and for more-data it must be longer than the source test's. Only an
  * hourly plan whose data ends on or before LAST_CYCLE_DAY can be written: the learning cycle runs nothing else.
  */
 export function planRecords(memory: Memory, plan: Plan, data: { source: unknown; from: unknown; to: unknown; judge: unknown }, at: string): PlanRecords {
+  // The kind of prices comes from the source test in the memory, never from the plan ID or the data file: a plan
+  // from a test on invented prices is practice, one from a test on real prices is research.
+  const source = memory.byId.get(plan.source);
+  const synthetic = source !== undefined && source.kind === 'test' && source.data.synthetic === true;
   const values: unknown[] = [];
   for (const v of plan.variants) {
     if (!v.isNew) continue;
@@ -256,7 +267,7 @@ export function planRecords(memory: Memory, plan: Plan, data: { source: unknown;
     retrospective: false,
     plan: plan.planText,
     direction: { info: plan.direction.info, timescale: plan.direction.timescale, market: plan.direction.market },
-    data: { synthetic: false, source: data.source, from: data.from, to: data.to, unseen: false },
+    data: { synthetic, source: data.source, from: data.from, to: data.to, unseen: false },
     tries: plan.variants.length,
     strategies: plan.variants.map((v) => v.id),
     code: null,
@@ -272,7 +283,7 @@ export function planRecords(memory: Memory, plan: Plan, data: { source: unknown;
   }
   const test = records[records.length - 1] as TestRecord;
   for (const r of memory.records) {
-    if (r.kind !== 'test' || r.data.synthetic || r.direction.info !== test.direction.info || r.direction.market !== test.direction.market) continue;
+    if (r.kind !== 'test' || r.data.synthetic !== synthetic || r.direction.info !== test.direction.info || r.direction.market !== test.direction.market) continue;
     if (test.data.from <= r.data.to && r.data.from <= test.data.to) return { ok: false, kind: 'data', rule: 'overlaps-source' };
   }
   if (plan.action === 'more-data' && plan.longerThanDays !== null && days(test.data.to) - days(test.data.from) <= plan.longerThanDays) {

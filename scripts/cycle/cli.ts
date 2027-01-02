@@ -1,5 +1,6 @@
 /**
- * W-19B: one learning-cycle round from the command line, on invented prices only (PAPER research only). `show`
+ * W-19B: one learning-cycle round from the command line, on invented prices only (PAPER research only). `preview`
+ * (W-21) says from the selection part alone whether the test part is long enough for its target; `show`
  * prints the report of the round, `record` prints its result record as one JSON line; adding that line to the
  * memory stays a separate step with the memory command. It reads each named input once and writes no file.
  * Diagnostics come from fixed strings, line numbers, schema fields and codes only: never a path, raw input, a
@@ -10,8 +11,8 @@ import { fileURLToPath } from 'node:url';
 import { parseMemory, serializeRecord } from '../../src/memory/store';
 import type { MemoryError } from '../../src/memory/types';
 import { MAX_PRICE_FILE_BYTES } from '../holdout/protocol';
-import { renderCycle } from './report';
-import { resultRecord, runCycle } from './run';
+import { renderCycle, renderPreview } from './report';
+import { previewCycle, resultRecord, runCycle } from './run';
 
 export interface CliIo {
   stdout?: (s: string) => void;
@@ -22,6 +23,9 @@ export interface CliIo {
 const MAX_MEMORY_BYTES = 32 * 1024 * 1024;
 
 const USAGE = `Usage:
+  preview MEMORY_FILE TEST_ID PRICE_FILE
+      print whether the test part of test TEST_ID is long enough for its target, from the variant show would choose;
+      no variant runs on a bar of the test part
   show MEMORY_FILE TEST_ID PRICE_FILE
       print the report of one learning-cycle round of test TEST_ID on the prices in PRICE_FILE
   record MEMORY_FILE TEST_ID PRICE_FILE RESULT_ID DATE
@@ -33,7 +37,7 @@ Build and run it with:
   node <folder>/cli.js <command> ...
 `;
 
-const ARITY: Record<string, number> = { show: 3, record: 5 };
+const ARITY: Record<string, number> = { preview: 3, show: 3, record: 5 };
 
 type Outcome = { ok: true; text: string } | { ok: false; message: string };
 
@@ -113,6 +117,11 @@ function run(command: string, args: readonly string[]): Outcome {
 
   const priceBytes = readBytes(priceFile, MAX_PRICE_FILE_BYTES);
   if (priceBytes === null) return cannotRead('price');
+  if (command === 'preview') {
+    const preview = previewCycle(memory, testId, priceBytes);
+    if (!preview.ok) return refused(preview.code);
+    return { ok: true, text: renderPreview(preview) };
+  }
   const result = runCycle(memory, testId, priceBytes);
   if (!result.ok) return refused(result.code);
   if (command === 'show') return { ok: true, text: renderCycle(result) };
