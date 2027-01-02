@@ -279,8 +279,10 @@ interface Coverage {
   drops: Set<string>;
   writes: number;
   followUps: number;
+  /** Distinct written plans whose result taught a lesson that a later generation acts on. */
   lessonsFromWritten: number;
-  thirdWrites: number;
+  /** byWrites[k]: histories that wrote exactly k plans. */
+  byWrites: number[];
 }
 
 /** Compares the twins, their generations and reports, and returns both generations. */
@@ -338,11 +340,17 @@ function history(seed: number, cov: Coverage): void {
     if (rng.next() < 0.08) tw = push(tw, { kind: 'other', record: { kind: 'correction', id: `c-${seed}-${k}`, at: '2020-07-01', corrects: id, note: 'Withdrawn.' } });
   }
   // Up to four successive writes of a generated plan, each followed by a result, a withdrawal or nothing.
+  // A refused period takes an attempt but no write; at most eight attempts.
   const writtenIds = new Set<string>();
-  for (let w = 0; w < 4; w++) {
+  const taught = new Set<string>();
+  const learn = (g: { practice: Generation }) => {
+    for (const p of g.practice.plans) if (writtenIds.has(p.source)) taught.add(p.source);
+  };
+  let writes = 0;
+  for (let w = 0; w < 8 && writes < 4; w++) {
     const g = compare(tw, cov);
-    cov.lessonsFromWritten +=g.practice.plans.filter((p) => writtenIds.has(p.source)).length;
-    if (g.practice.plans.length === 0) return;
+    learn(g);
+    if (g.practice.plans.length === 0) break;
     const index = int(rng, 0, g.practice.plans.length - 1);
     const pp = g.practice.plans[index];
     const rp = g.research.plans[index];
@@ -359,8 +367,9 @@ function history(seed: number, cov: Coverage): void {
     expect(a.records.map(normalRecord)).toEqual(b.records.map(normalRecord));
     const written = a.records[a.records.length - 1] as TestRecord;
     expect([written.id, written.data.synthetic, written.data.unseen]).toEqual([pp.id, true, false]);
+    expect(writtenIds.has(pp.id)).toBe(false);
     writtenIds.add(pp.id);
-    if (w >= 2) cov.thirdWrites++;
+    writes++;
     expect((b.records[b.records.length - 1] as TestRecord).data.synthetic).toBe(false);
     cov.writes++;
     for (let i = 0; i < a.records.length; i++) tw = { practice: withRecord(tw.practice, a.records[i]), research: withRecord(tw.research, b.records[i]) };
@@ -372,18 +381,24 @@ function history(seed: number, cov: Coverage): void {
     }
     else if (u < 0.85) tw = push(tw, { kind: 'other', record: { kind: 'correction', id: `c-${seed}-w${w}`, at: '2020-09-01', corrects: pp.id, note: 'Withdrawn.' } });
   }
-  compare(tw, cov);
+  learn(compare(tw, cov));
+  cov.lessonsFromWritten += taught.size;
+  cov.byWrites[writes]++;
 }
 
 describe('practice: the same rules as research', () => {
-  it('gives the same directions, plans, records, refusals and reports for 300 paired histories', () => {
-    const cov: Coverage = { status: new Set(), actions: new Set(), drops: new Set(), writes: 0, followUps: 0, lessonsFromWritten: 0, thirdWrites: 0 };
-    for (let seed = 1; seed <= 300; seed++) history(seed, cov);
+  it('gives the same directions, plans, records, refusals and reports for 600 paired histories', () => {
+    const cov: Coverage = { status: new Set(), actions: new Set(), drops: new Set(), writes: 0, followUps: 0, lessonsFromWritten: 0, byWrites: [0, 0, 0, 0, 0] };
+    // 600 rather than 300 histories: only then do some reach four successful writes.
+    for (let seed = 1; seed <= 600; seed++) history(seed, cov);
     expect(cov.writes).toBeGreaterThan(50);
     // The histories learn from the results of generated plans and go on writing after that.
     expect(cov.followUps).toBeGreaterThan(30);
     expect(cov.lessonsFromWritten).toBeGreaterThan(10);
-    expect(cov.thirdWrites).toBeGreaterThan(5);
+    // Histories that wrote three and four plans in succession, counted by successful writes, not attempts.
+    expect(cov.byWrites[3]).toBeGreaterThan(5);
+    expect(cov.byWrites[4]).toBeGreaterThan(2);
+    expect(cov.byWrites.reduce((s, n) => s + n, 0)).toBe(600);
     expect([...cov.actions].sort()).toEqual(['longer', 'more-data', 'other-period', 'wider']);
     // over-budget needs a direction just below its budget: the explicit cases below reach it.
     expect([...cov.drops].sort()).toEqual(['already-written', 'no-genomes', 'no-longer-timescale', 'no-variants', 'target-tested']);
