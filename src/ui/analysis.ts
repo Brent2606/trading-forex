@@ -119,11 +119,15 @@ export function initAnalysis(app: App) {
   function renderStrength(): void {
     const lb = Number(lbSel.value) || 24;
     const s = currencyStrength(INSTRUMENTS, (sym) => app.market.series(sym, 'H1'), lb);
-    const sorted = [...CURRENCIES].sort((a, b) => s[b] - s[a]);
-    const max = Math.max(0.05, ...CURRENCIES.map((c) => Math.abs(s[c])));
+    // Currencies without a complete lookback (NaN) follow every available score, in CURRENCIES order.
+    const available = CURRENCIES.filter((c) => Number.isFinite(s[c]));
+    const unavailable = CURRENCIES.filter((c) => !Number.isFinite(s[c]));
+    const sorted = [...available.sort((a, b) => s[b] - s[a]), ...unavailable];
+    const max = Math.max(0.05, ...available.map((c) => Math.abs(s[c])));
     $('strength').innerHTML = sorted
       .map((c) => {
         const v = s[c];
+        if (!Number.isFinite(v)) return `<div class="str"><b>${c}</b><span class="track"></span><span class="val dim">—</span></div>`;
         const w = (Math.abs(v) / max) * 50;
         return `<div class="str"><b>${c}</b><span class="track"><span class="fill ${v >= 0 ? 'up' : 'down'}" style="width:${w.toFixed(1)}%"></span></span><span class="val ${v >= 0 ? 'pos' : 'neg'}">${v >= 0 ? '+' : ''}${v.toFixed(2)}%</span></div>`;
       })
