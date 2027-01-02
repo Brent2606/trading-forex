@@ -5,6 +5,7 @@ import { parseMemory, serializeRecord } from '../memory/store';
 import type { MemoryError } from '../memory/types';
 import { generate, planRecords } from './plans';
 import { renderPlans } from './report';
+import { practiceOnly, type Mode } from './rules';
 
 /**
  * The targeted generation command. `show` prints the ranked next test plans; `write` appends the records of one plan
@@ -34,6 +35,11 @@ const USAGE = `Usage:
       append the records of plan PLAN_ID (its new strategies, then its test) to the memory file; DATA_FILE holds one
       JSON object {"source", "from", "to", "judge"} with the data the test will use and its judge
       {"targetMilliR", "testFrom", "inputSha256"}, DATE (YYYY-MM-DD) is the date of the records
+  practice MEMORY_FILE
+      print the ranked next practice plans of a memory file that holds tests on invented prices only, none on unseen
+      data, spelled exactly as the add command of src/memory/cli.ts writes it
+  practice-write MEMORY_FILE PLAN_ID DATA_FILE DATE
+      append the records of practice plan PLAN_ID to such a memory file, as write does; its test is on invented prices
 Only an hourly plan whose data ends on or before 2018-12-31 can be written.
 Writing a plan counts its tries at once: they count from the moment write appends the plan records, also if the
 test never runs. Running the test remains a separate decision.
@@ -43,7 +49,9 @@ Build and run it with:
   node <folder>/cli.js <command> ...
 `;
 
-const ARITY: Record<string, number> = { show: 1, write: 4 };
+const ARITY: Record<string, number> = { show: 1, write: 4, practice: 1, 'practice-write': 4 };
+const NOT_CANONICAL = 'practice needs a memory file as the add command writes it\n';
+const NOT_PRACTICE = 'practice needs a memory file with tests on invented prices only, and none on unseen data\n';
 const DATA_KEYS = ['source', 'from', 'to', 'judge'] as const;
 const DATA_RULES = {
   'overlaps-source': 'the data overlaps the data of an earlier test of this strategy and market\n',
@@ -211,13 +219,20 @@ export async function main(argv: readonly string[], io: CliIo = {}): Promise<num
     const parsed = parseMemory(input.text);
     if (!parsed.ok) return fail(parsed.errors.map(errorLine).join(''));
     const memory = parsed.memory;
-    const generation = generate(memory);
-    if (command === 'show') {
-      stdout(renderPlans(generation));
+    const mode: Mode = command === 'practice' || command === 'practice-write' ? 'practice' : 'real';
+    if (mode === 'practice') {
+      // Only the very lines the add command writes: the cycle command refuses any other spelling, so a plan from it
+      // could never run. Then only tests on invented prices, withdrawn ones included, and none on unseen data.
+      if (memory.records.map((r) => serializeRecord(r) + '\n').join('') !== input.text) return fail(NOT_CANONICAL);
+      if (!practiceOnly(memory)) return fail(NOT_PRACTICE);
+    }
+    const generation = generate(memory, mode);
+    if (command === 'show' || command === 'practice') {
+      stdout(renderPlans(generation, mode));
       return 0;
     }
 
-    // write MEMORY_FILE PLAN_ID DATA_FILE DATE
+    // write or practice-write MEMORY_FILE PLAN_ID DATA_FILE DATE
     const plan = generation.plans.find((p) => p.id === planIdArg);
     if (plan === undefined) return fail('no such plan\n');
     const dataInput = readInput(dataFile, MAX_DATA);

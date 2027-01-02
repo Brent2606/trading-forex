@@ -103,8 +103,23 @@ interface Group {
   results: ResultRecord[];
 }
 
-/** One state per direction any test (withdrawn ones included) has, most tries first. */
-export function directionStates(memory: Memory): DirectionState[] {
+/** Which tests a generation learns from: research on real prices, or practice on invented prices only. */
+export type Mode = 'real' | 'practice';
+
+/**
+ * Whether practice may learn from this memory: every test record, withdrawn ones included, is on invented prices and
+ * not on unseen data. An empty memory qualifies.
+ */
+export function practiceOnly(memory: Memory): boolean {
+  return memory.records.every((r) => r.kind !== 'test' || (r.data.synthetic === true && r.data.unseen === false));
+}
+
+/**
+ * One state per direction any test (withdrawn ones included) has, most tries first. Lessons, evidence and closure come
+ * only from tests whose prices are of the kind of `mode` (real for research, invented for practice); every test still
+ * counts its tries.
+ */
+export function directionStates(memory: Memory, mode: Mode = 'real'): DirectionState[] {
   const withdrawn = withdrawnIds(memory);
   const groups = new Map<string, Group>();
   const testGroup = new Map<string, Group>();
@@ -140,16 +155,16 @@ export function directionStates(memory: Memory): DirectionState[] {
     let last: ResultRecord | undefined;
     for (const result of g.results) {
       const test = tests.get(result.test)!;
-      const real = !test.data.synthetic;
+      const ofMode = test.data.synthetic === (mode === 'practice');
       const lesson = lessonOf(result);
-      if (real && !test.retrospective) {
+      if (ofMode && !test.retrospective) {
         if (test.data.unseen && result.outcome === 'passed') evidence = true;
         if (result.outcome === 'failed' && !result.border) {
           if (lesson === 'no-signal-before-costs') closedNoSignal = true;
           if (lesson === 'selection-luck') closedLuck = true;
         }
       }
-      if (real && !test.data.unseen && result.outcome !== 'aborted') last = result;
+      if (ofMode && !test.data.unseen && result.outcome !== 'aborted') last = result;
     }
     const lesson = last === undefined ? null : lessonOf(last);
     const waiting = g.counted.some((t) => !resolved.has(t.id));
