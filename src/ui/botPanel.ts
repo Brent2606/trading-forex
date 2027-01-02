@@ -94,6 +94,11 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
   /** When it came in. */
   let receivedAt = 0;
   let connected = false;
+  /**
+   * The connection's generation. stop() moves it on, so an answer to a request of an earlier
+   * connection (or of one that was ended) changes nothing when it comes in late.
+   */
+  let generation = 0;
 
   const base = () => urlIn.value.trim().replace(/\/+$/, '');
 
@@ -148,15 +153,18 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
     }
   }
 
-  async function poll(): Promise<void> {
+  async function poll(g: number): Promise<void> {
     try {
-      last = await call('/api/status');
+      const s = await call('/api/status');
+      if (g !== generation) return;
+      last = s;
       receivedAt = Date.now();
       connected = true;
       setText(stateEl, `Connected · updated ${clock(Date.now())}`);
       stateEl.className = 'ph-note pos';
       render();
     } catch (e) {
+      if (g !== generation) return;
       setText(stateEl, e instanceof Error ? e.message : String(e));
       stateEl.className = 'ph-note neg';
       if (!last) view.hidden = true;
@@ -165,18 +173,30 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
     setText($('cnt-bot'), connected && last ? (last.autopilot.enabled ? 'ON' : 'OFF') : '—');
   }
 
+  /** Forgets the status of the connection that ended: nothing of it stays visible. */
+  function reset(): void {
+    last = null;
+    receivedAt = 0;
+    connected = false;
+    view.hidden = true;
+    setText($('cnt-bot'), '—');
+  }
+
   function start(): void {
     stop();
+    reset();
+    const g = generation;
     if (!link) save('bot', { url: base(), token: tokenIn.value.trim(), connected: true } satisfies Saved);
     $('bot-connect').hidden = true;
     $('bot-disconnect').hidden = false;
     setText(stateEl, 'Connecting...');
     stateEl.className = 'ph-note';
-    void poll();
-    timer = setInterval(() => void poll(), POLL_MS);
+    void poll(g);
+    timer = setInterval(() => void poll(g), POLL_MS);
   }
 
   function stop(): void {
+    generation++;
     if (timer) clearInterval(timer);
     timer = null;
   }
@@ -197,25 +217,26 @@ export function initBotPanel(app: App, link: BotLink | null = null): { render():
   });
   $('bot-disconnect').addEventListener('click', () => {
     stop();
-    connected = false;
-    last = null;
+    reset();
     save('bot', { url: base(), token: tokenIn.value.trim(), connected: false } satisfies Saved);
-    view.hidden = true;
     $('bot-connect').hidden = false;
     $('bot-disconnect').hidden = true;
     setText(stateEl, 'Disconnected');
     stateEl.className = 'ph-note';
-    setText($('cnt-bot'), '—');
   });
   urlIn.addEventListener('input', note);
 
   async function control(c: BotControl): Promise<void> {
+    const g = generation;
     try {
-      last = await call('/api/control', { method: 'POST', body: JSON.stringify(c) });
+      const s = await call('/api/control', { method: 'POST', body: JSON.stringify(c) });
+      if (g !== generation) return;
+      last = s;
       receivedAt = Date.now();
       app.log(`24/7 bot: ${c.auto !== undefined ? `autopilot ${c.auto ? 'ON' : 'OFF'}` : `lab ${c.lab ? 'ON' : 'OFF'}`}`, 'ok');
       render();
     } catch (e) {
+      if (g !== generation) return;
       app.toast('Bot', e instanceof Error ? e.message : String(e), 'err');
       render();
     }
