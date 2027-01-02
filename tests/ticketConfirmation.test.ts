@@ -718,3 +718,93 @@ describe('pending entry price stays tied to the selected pair', () => {
     }
   });
 });
+
+describe('market ticket SL preview matches the paper fill with trailing stops', () => {
+  // Synthetic PAPER/DEMO quotes (not real market prices) with a fixed quote time. Expected prices are
+  // literal: buy SL = higher of (ask − fixed, bid − trail), sell SL = lower of (bid + fixed, ask + trail);
+  // TP stays relative to the entry (ask for buys, bid for sells).
+  const buyPv = (ctx: Ctx) => ctx.el('pv-buy').textContent;
+  const sellPv = (ctx: Ctx) => ctx.el('pv-sell').textContent;
+
+  interface StopCase {
+    name: string;
+    prefs: Partial<UiPrefs['ticket']>;
+    buy: string;
+    sell: string;
+  }
+  const cases: StopCase[] = [
+    { name: 'trailing-only 10 pips', prefs: { sl: 0, trailOn: true, trail: 10 }, buy: 'SL 1.09900 · TP 1.10410', sell: 'SL 1.10110 · TP 1.09600' },
+    { name: 'fixed 20 + trailing 10 (trailing is tighter)', prefs: { sl: 20, trailOn: true, trail: 10 }, buy: 'SL 1.09900 · TP 1.10410', sell: 'SL 1.10110 · TP 1.09600' },
+    { name: 'fixed 7 + trailing 10 (fixed is tighter)', prefs: { sl: 7, trailOn: true, trail: 10 }, buy: 'SL 1.09940 · TP 1.10410', sell: 'SL 1.10070 · TP 1.09600' },
+    { name: 'fixed 20, trailing off', prefs: { sl: 20, trailOn: false, trail: 10 }, buy: 'SL 1.09810 · TP 1.10410', sell: 'SL 1.10200 · TP 1.09600' },
+  ];
+
+  it.each(cases)('EURUSD $name renders the fill-time SL', (tc) => {
+    const ctx = setup(tc.prefs);
+    ctx.tk.tick();
+    expect(buyPv(ctx)).toBe(tc.buy);
+    expect(sellPv(ctx)).toBe(tc.sell);
+    expect(ctx.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('fixed 20 + trailing 10 keeps the $20.70 · 0.21% risk and submits the original pip distances', () => {
+    const ctx = setup({ sl: 20, trailOn: true, trail: 10 });
+    ctx.tk.tick();
+    expect(ctx.el('pv-risk').textContent).toBe('$20.70 · 0.21%');
+    expect(buyPv(ctx)).toBe('SL 1.09900 · TP 1.10410');
+    expect(sellPv(ctx)).toBe('SL 1.10110 · TP 1.09600');
+    expectFreshSubmit(ctx, intentOf({ side: 'buy', slPips: 20, trailPips: 10 }));
+  });
+
+  it('a new quote followed by tick() recomputes the trailing-only SL from the current quote', () => {
+    const ctx = setup({ sl: 0, trailOn: true, trail: 10 });
+    ctx.tk.tick();
+    expect(buyPv(ctx)).toBe('SL 1.09900 · TP 1.10410');
+    expect(sellPv(ctx)).toBe('SL 1.10110 · TP 1.09600');
+    ctx.setQuote({ bid: 1.1002, ask: 1.1004, mid: 1.1003, spread: 2, t: 1_000_500 });
+    ctx.tk.tick();
+    expect(buyPv(ctx)).toBe('SL 1.09920 · TP 1.10440');
+    expect(sellPv(ctx)).toBe('SL 1.10140 · TP 1.09620');
+  });
+
+  it.each([
+    { sl: 20, buy: 'SL 1.09810 · TP 1.10410', sell: 'SL 1.10200 · TP 1.09600' },
+    { sl: 0, buy: 'SL — · TP 1.10410', sell: 'SL — · TP 1.09600' },
+  ])('disabling trailing with fixed SL $sl updates the preview immediately', (tc) => {
+    const ctx = setup({ sl: tc.sl, trailOn: true, trail: 10 });
+    ctx.tk.tick();
+    expect(buyPv(ctx)).toBe('SL 1.09900 · TP 1.10410');
+    expect(sellPv(ctx)).toBe('SL 1.10110 · TP 1.09600');
+    ctx.toggle('tk-trail-on', false);
+    expect(ctx.app.prefs.ticket.trailOn).toBe(false);
+    ctx.tk.tick();
+    expect(buyPv(ctx)).toBe(tc.buy);
+    expect(sellPv(ctx)).toBe(tc.sell);
+  });
+
+  it('USDJPY trailing-only 10 pips uses the 0.01 pip and three decimals', () => {
+    const ctx = setup({ sl: 0, trailOn: true, trail: 10 });
+    ctx.setSymbolQuote('USDJPY', 150.2, 150.21, 150.205, 1);
+    ctx.select('USDJPY');
+    ctx.tk.tick();
+    expect(buyPv(ctx)).toBe('SL 150.100 · TP 150.610');
+    expect(sellPv(ctx)).toBe('SL 150.310 · TP 149.800');
+  });
+
+  it.each([
+    { type: 'limit' as const, price: '1.09500', sl: 20, buy: 'SL 1.09300 · TP 1.09900', sell: 'SL 1.09700 · TP 1.09100' },
+    { type: 'limit' as const, price: '1.09500', sl: 0, buy: 'SL 1.09400 · TP 1.09900', sell: 'SL 1.09600 · TP 1.09100' },
+    { type: 'stop' as const, price: '1.10200', sl: 20, buy: 'SL 1.10000 · TP 1.10600', sell: 'SL 1.10400 · TP 1.09800' },
+    { type: 'stop' as const, price: '1.10200', sl: 0, buy: 'SL 1.10100 · TP 1.10600', sell: 'SL 1.10300 · TP 1.09800' },
+  ])('pending $type at $price with fixed SL $sl + trailing 10 keeps the entry-relative fixed-first preview', (tc) => {
+    const ctx = setup({ type: tc.type, sl: tc.sl, trailOn: true, trail: 10 });
+    ctx.input('tk-price', tc.price);
+    ctx.tk.tick();
+    expect(buyPv(ctx)).toBe(tc.buy);
+    expect(sellPv(ctx)).toBe(tc.sell);
+    ctx.setQuote({ bid: 1.1002, ask: 1.1004, mid: 1.1003, spread: 2, t: 1_000_500 });
+    ctx.tk.tick();
+    expect(buyPv(ctx)).toBe(tc.buy);
+    expect(sellPv(ctx)).toBe(tc.sell);
+  });
+});

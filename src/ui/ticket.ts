@@ -335,7 +335,19 @@ export function initTicket(app: App): Ticket {
       const e = t.type === 'market' ? (side === 'buy' ? q.ask : q.bid) : Number(priceIn.value);
       if (!Number.isFinite(e) || e <= 0) return '—';
       const dir = side === 'buy' ? 1 : -1;
-      const sl = stop ? fmtPrice(roundPrice(e - dir * stop * inst.pip, inst.digits), inst.digits) : '—';
+      let slPx: number | null;
+      if (t.type === 'market') {
+        // Same as the paper fill (TradingEngine.stopsFor): the trailing stop trails the exit price
+        // (bid for buys, ask for sells) and replaces the fixed stop when it is tighter.
+        slPx = o.slPips ? roundPrice(e - dir * o.slPips * inst.pip, inst.digits) : null;
+        if (o.trailPips) {
+          const trail = roundPrice(side === 'buy' ? q.bid - o.trailPips * inst.pip : q.ask + o.trailPips * inst.pip, inst.digits);
+          if (slPx === null || (side === 'buy' ? trail > slPx : trail < slPx)) slPx = trail;
+        }
+      } else {
+        slPx = stop ? roundPrice(e - dir * stop * inst.pip, inst.digits) : null;
+      }
+      const sl = slPx === null ? '—' : fmtPrice(slPx, inst.digits);
       const tp = o.tpPips ? fmtPrice(roundPrice(e + dir * o.tpPips * inst.pip, inst.digits), inst.digits) : '—';
       return `SL ${sl} · TP ${tp}`;
     };
