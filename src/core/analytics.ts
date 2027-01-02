@@ -6,6 +6,11 @@ import { CURRENCIES, type Ccy, type Instrument } from './instruments';
 /**
  * Currency strength: for each currency, the average % change over the lookback of every
  * pair that contains it (sign-flipped when it is the quote currency).
+ *
+ * Only complete lookbacks count: a pair whose series has fewer than `lookback + 1` candles is
+ * skipped and adds to neither the sum nor the count of its currencies. An eligible pair measures
+ * from the close exactly `lookback` candles before the latest close to the latest close. Every
+ * currency in CURRENCIES is present in the result; it is NaN when no eligible pair contains it.
  */
 export function currencyStrength(
   instruments: readonly Instrument[],
@@ -16,8 +21,8 @@ export function currencyStrength(
   const cnt = Object.fromEntries(CURRENCIES.map((c) => [c, 0])) as Record<Ccy, number>;
   for (const inst of instruments) {
     const s = series(inst.symbol);
-    if (s.length < 2) continue;
-    const from = s[Math.max(0, s.length - 1 - lookback)].c;
+    if (s.length < lookback + 1) continue;
+    const from = s[s.length - 1 - lookback].c;
     const to = s[s.length - 1].c;
     const pct = ((to - from) / from) * 100;
     sum[inst.base] += pct;
@@ -26,7 +31,7 @@ export function currencyStrength(
     cnt[inst.quote]++;
   }
   const out = {} as Record<Ccy, number>;
-  for (const c of CURRENCIES) out[c] = cnt[c] ? sum[c] / cnt[c] : 0;
+  for (const c of CURRENCIES) out[c] = cnt[c] ? sum[c] / cnt[c] : NaN;
   return out;
 }
 
